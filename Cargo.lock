@@ -164,7 +164,7 @@ dependencies = [
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=47cb8c226d726e6437055c66b09ecf594e97d079#47cb8c226d726e6437055c66b09ecf594e97d079"
+source = "git+https://github.com/GetBusbar/busbar?rev=2a6da437f16325e810abf2be367ca1853019af0f#2a6da437f16325e810abf2be367ca1853019af0f"
 dependencies = [
  "async-trait",
  "aws-lc-sys",
@@ -194,8 +194,8 @@ dependencies = [
 
 [[package]]
 name = "busbar-plugin-loader"
-version = "1.5.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=47cb8c226d726e6437055c66b09ecf594e97d079#47cb8c226d726e6437055c66b09ecf594e97d079"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=2a6da437f16325e810abf2be367ca1853019af0f#2a6da437f16325e810abf2be367ca1853019af0f"
 dependencies = [
  "arc-swap",
  "busbar-contract",
@@ -212,6 +212,7 @@ dependencies = [
  "tar",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
