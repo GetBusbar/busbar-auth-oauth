@@ -36,11 +36,11 @@ repository = "https://github.com/GetBusbar/busbar-auth-oauth"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "6cf28e64e5a3102ca4a31d7d7e0d3ced49d9bc83" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "6cf28e64e5a3102ca4a31d7d7e0d3ced49d9bc83" }
-"busbar-core-connector" = { "features" = ["test-support"], git = "https://github.com/GetBusbar/busbar", rev = "6cf28e64e5a3102ca4a31d7d7e0d3ced49d9bc83" }
-"busbar-transport-http" = { git = "https://github.com/GetBusbar/busbar-transport-http", rev = "0311c3e68f36c439e03a41dfdb3739e75e2629e1" }
-"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "5b88c8bcc7402827442c3202a1ca38b555e27b00" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "11c8af9d4c4baa57bd46ceee031c413771c2f1a2" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "11c8af9d4c4baa57bd46ceee031c413771c2f1a2" }
+"busbar-core-connector" = { "features" = ["test-support"], git = "https://github.com/GetBusbar/busbar", rev = "11c8af9d4c4baa57bd46ceee031c413771c2f1a2" }
+"busbar-transport-http" = { git = "https://github.com/GetBusbar/busbar-transport-http", rev = "bd2a0a794e17e461bfe9de8978aaa2fa4c7f0056" }
+"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "b1038a07848c69f112ede18f4d18c22351d0fb55" }
 # busbar's root [workspace.dependencies], third-party rows, at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
 arc-swap = "1"
 async-trait = "0.1"
