@@ -148,10 +148,12 @@ fn oauth_client_credentials_mints_on_tick_and_honours_the_expired_token_rule() {
     let host = TestHost::new();
     let w = Arc::new(Scripted::default());
     let o = instance(&w);
+    // A synthetic secret made at test time, ending in the form's own `&`.
+    let secret = crate::test_credentials::synthetic_secret("instance");
     let h = open(
         &o,
         style::OAUTH_CLIENT_CREDENTIALS,
-        "client-abc:s3cr&t",
+        &format!("client-abc:{secret}&t"),
         r#"{"token_url":"https://login.example.com/tenant/oauth2/v2.0/token","scope":"https://cognitiveservices.azure.com/.default"}"#,
     );
 
@@ -192,7 +194,7 @@ fn oauth_client_credentials_mints_on_tick_and_honours_the_expired_token_rule() {
         );
         assert_eq!(
             sent[0].2,
-            "grant_type=client_credentials&client_id=client-abc&client_secret=s3cr%26t&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
+            format!("grant_type=client_credentials&client_id=client-abc&client_secret={secret}%26t&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default")
         );
     }
     capture("oauth-client-credentials.json", &w);
@@ -250,7 +252,7 @@ fn jwt_bearer_mints_on_tick() {
     let o = instance(&w);
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();
@@ -261,9 +263,14 @@ fn jwt_bearer_mints_on_tick() {
         let sent = w.sent.lock().unwrap();
         assert_eq!(sent[0].0, "https://oauth2.googleapis.com/token");
         assert!(
-            sent[0].2.starts_with(
-                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."
-            ),
+            sent[0].2.starts_with(&format!(
+                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}.",
+                {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(r#"{"alg":"RS256","typ":"JWT"}"#)
+                }
+            )),
             "{}",
             sent[0].2
         );
@@ -285,7 +292,7 @@ fn jwt_bearer_settings_reach_the_assertion_claims() {
     let o = instance(&w);
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();
@@ -373,7 +380,7 @@ fn jwt_bearer_signs_at_the_hosts_wall_clock() {
     let o = Oauth::with_wire(1, Some(Box::new(Pinned(w.clone(), HOST_WALL))));
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();
