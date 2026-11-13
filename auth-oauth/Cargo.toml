@@ -43,6 +43,10 @@ jsonschema = { workspace = true }
 # (`test-seal`, dev-only) and hold them to `serde_urlencoded`'s.
 busbar-contract = { workspace = true, features = ["test-seal"] }
 serde_urlencoded = { workspace = true }
+# The tests' RSA-2048 key is generated at test time (`src/tests/test_credentials.rs`), not committed:
+# `ring` cannot generate RSA keys, so the primes and CRT components are computed with `num-bigint`,
+# already in the closure through busbar-contract (no new crate in the lock).
+num-bigint = { workspace = true }
 # Standard formatting records refusal/outage events; the loader supplies real host tables.
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }

@@ -573,7 +573,6 @@ mod mint_door {
 
     const TOKEN_URL: &str = "https://login.example.com/tenant/oauth2/v2.0/token";
     const SCOPE: &str = "https://cognitiveservices.azure.com/.default";
-    const CREDENTIAL: &str = "oracle-client-0001:oracle:secret:with:colons";
     static SEALED_REQUIRED: AtomicBool = AtomicBool::new(false);
 
     // SAFETY CONTRACT: installed only in the real auth fields slot and forwarded unchanged.
@@ -1160,8 +1159,11 @@ mod mint_door {
             assert_eq!(token_url.1.target_from, "settings.token_url");
             assert_eq!(token_url.2.as_deref(), Some(TOKEN_URL), "pinned to it");
         }
+        // A synthetic secret made at test time; the credential's later colons stay in the secret.
+        let secret = super::test_credentials::synthetic_secret("oracle");
+        let credential = format!("oracle-client-0001:{secret}:with:colons");
         let handle = instance
-            .open_outbound("oauth-client-credentials", CREDENTIAL.as_bytes(), &settings)
+            .open_outbound("oauth-client-credentials", credential.as_bytes(), &settings)
             .expect("the binding opens");
 
         let request = FieldsRequest::default();
@@ -1250,9 +1252,10 @@ mod mint_door {
 
         let opened = table.opened.lock().unwrap();
         assert_eq!(opened.len(), 2, "the mint and the refresh: {opened:?}");
-        let form = "grant_type=client_credentials&client_id=oracle-client-0001&client_secret=\
-                oracle%3Asecret%3Awith%3Acolons&scope=https%3A%2F%2Fcognitiveservices.azure.com\
-                %2F.default";
+        let form = format!(
+            "grant_type=client_credentials&client_id=oracle-client-0001&client_secret=\
+             {secret}%3Awith%3Acolons&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
+        );
         for sent in opened.iter() {
             assert_eq!(
                 sent,
@@ -1268,7 +1271,7 @@ mod mint_door {
                         ),
                         ("accept".to_string(), "*/*".to_string())
                     ],
-                    form.to_string(),
+                    form.clone(),
                 )
             );
         }
@@ -1304,6 +1307,12 @@ fn built_plugin_image() -> std::path::PathBuf {
 
 #[path = "support/oauth_grants.rs"]
 mod oauth_grants;
+
+// The test-only RSA key (and synthetic secrets), generated at test time; shared with auth-oauth's
+// unit tests, so this crate uses only part of the module.
+#[allow(dead_code)]
+#[path = "../../auth-oauth/src/tests/test_credentials.rs"]
+mod test_credentials;
 
 static RESTATED: std::sync::atomic::AtomicPtr<Door> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());

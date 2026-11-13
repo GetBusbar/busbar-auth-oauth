@@ -192,15 +192,17 @@ fn jwt_claims_escape_hostile_values() {
     );
 }
 
-/// A test-only 2048-bit PKCS#8 RSA private key (generated for this test suite only; not used
-/// anywhere else and grants no real access) so [`Signer::request`] can actually sign an assertion
-/// and exercise the exchange against a scripted token endpoint.
-const TEST_PRIVATE_KEY_PEM: &str = include_str!("fixtures/test_sa_key.pem");
+/// A test-only 2048-bit PKCS#8 RSA private key, generated when the tests run (never committed;
+/// grants no access) so [`Signer::request`] can actually sign an assertion and exercise the
+/// exchange against a scripted token endpoint.
+fn test_private_key_pem() -> &'static str {
+    crate::test_credentials::rsa_pkcs8_pem()
+}
 
 pub(crate) fn test_signer(token_uri: &str, subject: Option<&str>) -> Signer {
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": TEST_PRIVATE_KEY_PEM,
+        "private_key": test_private_key_pem(),
         "token_uri": token_uri,
     })
     .to_string();
@@ -216,13 +218,44 @@ fn assertion(signer: &Signer, now: u64) -> String {
         .to_string()
 }
 
+/// 1.5.5's RFC 7523 JOSE header and claims for `test_signer` at `iat = 1_700_000_000`, byte for
+/// byte (the JSON 1.5.5 base64url-encoded into its assertion's first two segments).
+const HEADER_1_5_5: &str = r#"{"alg":"RS256","typ":"JWT"}"#;
+const CLAIMS_1_5_5: &str = concat!(
+    r#"{"aud":"https://oauth2.googleapis.com/token","exp":1700003600,"iat":1700000000,"#,
+    r#""iss":"svc@proj.iam.gserviceaccount.com","#,
+    r#""scope":"https://www.googleapis.com/auth/cloud-platform"}"#
+);
+
+/// The signing input 1.5.5 wrote for those: `b64url(header) "." b64url(claims)`, unpadded.
+fn signing_input_1_5_5() -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!("{}.{}", b64.encode(HEADER_1_5_5), b64.encode(CLAIMS_1_5_5))
+}
+
+/// Holds `assertion` to 1.5.5's: the same signing input byte for byte, then the RS256 signature
+/// over it. RSASSA-PKCS1-v1_5 is deterministic, so with the key generated per run the signature is
+/// pinned by verifying it under that key's public half (a 2048-bit key's 256 bytes, unpadded
+/// base64url) rather than by committed bytes.
+fn assert_is_the_1_5_5_assertion(assertion: &str) {
+    use base64::Engine as _;
+    let (input, signature) = assertion.rsplit_once('.').expect("header.claims.signature");
+    assert_eq!(input, signing_input_1_5_5());
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signature)
+        .expect("an unpadded base64url signature");
+    assert_eq!(signature.len(), 256);
+    assert!(
+        crate::test_credentials::verify_rs256(input.as_bytes(), &signature),
+        "the assertion is RS256-signed by the service account's key"
+    );
+}
+
 #[test]
 fn the_rfc_7523_assertion_is_byte_identical_to_1_5_5() {
     let signer = test_signer("https://oauth2.googleapis.com/token", None);
-    assert_eq!(
-        assertion(&signer, 1_700_000_000),
-        include_str!("fixtures/jwt_assertion_1_5_5.txt").trim_end()
-    );
+    assert_is_the_1_5_5_assertion(&assertion(&signer, 1_700_000_000));
 }
 
 /// The token request for that assertion: a form POST to the SA's `token_uri`, the grant type and
@@ -239,13 +272,11 @@ fn the_token_request_is_the_form_1_5_5_posted() {
             ("accept", "*/*"),
         ]
     );
-    assert_eq!(
-        crate::test_support::form_text(&req.body),
-        format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}",
-            include_str!("fixtures/jwt_assertion_1_5_5.txt").trim_end()
-        )
-    );
+    let form = crate::test_support::form_text(&req.body);
+    let assertion = form
+        .strip_prefix("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=")
+        .expect("the grant type, then the assertion");
+    assert_is_the_1_5_5_assertion(assertion);
 }
 
 /// THE PRIVATE KEY'S OWN BYTES MUST NOT REACH THE `config/validate` RESPONSE.
@@ -367,7 +398,7 @@ fn the_private_key_is_read_into_one_wiped_buffer_with_every_escape_resolved() {
 fn a_key_file_path_is_refused_with_the_file_secret_form_and_its_json_bytes_build() {
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": TEST_PRIVATE_KEY_PEM,
+        "private_key": test_private_key_pem(),
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();
@@ -408,7 +439,7 @@ fn an_assertion_at_an_overflowing_time_is_refused() {
 
 #[test]
 fn an_escaped_private_key_member_opens_the_same_signing_identity() {
-    let ordinary = serde_json::json!({"client_email":"svc@proj.iam.gserviceaccount.com", "private_key":TEST_PRIVATE_KEY_PEM, "token_uri":"https://oauth2.googleapis.com/token"}).to_string();
+    let ordinary = serde_json::json!({"client_email":"svc@proj.iam.gserviceaccount.com", "private_key":test_private_key_pem(), "token_uri":"https://oauth2.googleapis.com/token"}).to_string();
     let escaped = ordinary.replace("\"private_key\"", r#""private\u005fkey""#);
     assert_ne!(ordinary, escaped);
     assert!(build(&ordinary, None, None).is_ok());
@@ -423,7 +454,7 @@ fn token_endpoint_owner_marks_the_assertion_security_requirement() {
         ("http://127.0.0.1/token", false),
     ] {
         let account = serde_json::json!({"client_email": "account@example.com",
-            "private_key": TEST_PRIVATE_KEY_PEM, "token_uri": target})
+            "private_key": test_private_key_pem(), "token_uri": target})
         .to_string();
         let signer = build(&account, None, None).unwrap();
         assert_eq!(signer.key.secure_required(), required);

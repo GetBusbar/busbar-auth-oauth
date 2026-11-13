@@ -35,10 +35,19 @@ fn validate_credential_rejects_malformed_and_accepts_well_formed() {
 
 #[test]
 fn build_accepts_a_secret_containing_a_colon() {
-    let c = build("client-abc:secret:with:colons", "https://t", Some("s")).unwrap();
+    // A synthetic secret made at test time; only the credential's FIRST colon splits id from secret.
+    let secret = crate::test_credentials::synthetic_secret("colon");
+    let c = build(
+        &format!("client-abc:{secret}:with:colons"),
+        "https://t",
+        Some("s"),
+    )
+    .unwrap();
     assert_eq!(
         crate::test_support::form_text(&c.request().body),
-        "grant_type=client_credentials&client_id=client-abc&client_secret=secret%3Awith%3Acolons&scope=s"
+        format!(
+            "grant_type=client_credentials&client_id=client-abc&client_secret={secret}%3Awith%3Acolons&scope=s"
+        )
     );
 }
 
@@ -46,8 +55,10 @@ fn build_accepts_a_secret_containing_a_colon() {
 /// reqwest's `.form()` did, POSTed to `token_url` with the form content type.
 #[test]
 fn the_token_request_is_the_form_1_5_5_posted() {
+    // A synthetic secret made at test time, ending in the form's own `&` and `=`.
+    let secret = crate::test_credentials::synthetic_secret("form");
     let c = build(
-        "my id:s3cr&t=",
+        &format!("my id:{secret}&t="),
         "https://login.example.com/tenant/oauth2/v2.0/token",
         Some("https://cognitiveservices.azure.com/.default"),
     )
@@ -66,7 +77,9 @@ fn the_token_request_is_the_form_1_5_5_posted() {
     );
     assert_eq!(
         crate::test_support::form_text(&req.body),
-        "grant_type=client_credentials&client_id=my+id&client_secret=s3cr%26t%3D&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
+        format!(
+            "grant_type=client_credentials&client_id=my+id&client_secret={secret}%26t%3D&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
+        )
     );
 }
 

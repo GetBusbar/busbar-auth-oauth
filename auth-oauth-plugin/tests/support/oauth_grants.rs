@@ -203,10 +203,26 @@ fn client_credentials_case() -> OAuthGrant {
         )
     }
 }
+/// `conformance.json`'s jwt-bearer service account, its `private_key` placeholder replaced by the
+/// RSA key generated at test time (no key is committed).
+fn jwt_bearer_credential() -> String {
+    let case =
+        serde_json::from_str::<serde_json::Value>(include_str!("../conformance.json")).unwrap();
+    let credential = case["auth"]["outbound"][1]["credential"].as_str().unwrap();
+    let placeholder = "<generated at test time: a test-only RSA-2048 PKCS#8 key>";
+    assert_eq!(
+        credential.matches(placeholder).count(),
+        1,
+        "the case's key placeholder"
+    );
+    let pem = serde_json::to_string(super::test_credentials::rsa_pkcs8_pem()).unwrap();
+    credential.replace(placeholder, &pem[1..pem.len() - 1])
+}
+
 fn jwt_bearer_case() -> OAuthGrant {
     OAuthGrant {
         style: "jwt-bearer".into(),
-        credential: Some(serde_json::from_str::<serde_json::Value>(include_str!("../conformance.json")).unwrap()["auth"]["outbound"][1]["credential"].as_str().unwrap().as_bytes().to_vec()),
+        credential: Some(jwt_bearer_credential().into_bytes()),
         settings: concat!("{\"token_uri\":\"https://oauth2.conformance.invalid/token\",\"scope\":\"https",
         "://www.googleapis.com/auth/cloud-platform\"}").as_bytes().to_vec(),
         head: Head {
