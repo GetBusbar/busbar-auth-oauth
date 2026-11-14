@@ -49,3 +49,5 @@ busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 
 [package.metadata.busbar.test-contexts]
 door_steps = [{ path = "tests/root/door_steps.rs" }]
+[lints]
+workspace = true
