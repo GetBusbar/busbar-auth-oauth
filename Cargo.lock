@@ -140,6 +140,7 @@ dependencies = [
  "base64",
  "busbar-contract",
  "busbar-plugin-loader",
+ "foldhash",
  "http",
  "jsonschema",
  "ring",
