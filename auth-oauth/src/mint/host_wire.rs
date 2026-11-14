@@ -10,7 +10,10 @@
 //!
 //! THE REPLAY RULE (`busbar_contract::abi::sdk::conn`): every service carries the next completion
 //! handle of the op's ticket. The exchange runs on the instance's DRIVER ticket, inside `tick` and
-//! the `drive`s between ticks. The host forgets a ticket's kept answers only at a tick that
+//! the `drive`s between ticks. In a kept cycle (something was held at the tick's start) the host
+//! refuses a handle already issued in the cycle as FAULT (`Held::call`) without reaching the
+//! table, so a pending reply read a `tick` re-issues and the host refuses stays pending on its
+//! handle (`advance_read`) for the `drive` its wake brings. The host forgets a ticket's kept answers only at a tick that
 //! starts with nothing held, so the handle count is the instance's for the ticket's life, never
 //! reset: no service is ever answered from another's kept result.
 
@@ -343,6 +346,7 @@ impl Wire for HostWire<'_> {
         buf: &mut [u8],
         state: &mut Option<Box<PendingRead>>,
     ) -> Result<Got, ConnError> {
+        let reissue = state.is_some();
         let pending = state.get_or_insert_with(|| {
             Box::new(PendingRead {
                 host: *self.host,
@@ -354,6 +358,12 @@ impl Wire for HostWire<'_> {
         let mut slot = ReplyPiece::default();
         let answer = c.read_reply(conn.0, buf, &mut slot);
         self.issued.fetch_max(c.issued(), Ordering::AcqRel);
+        // A re-issued pending handle the host refuses as FAULT (a `tick` of a kept cycle:
+        // `Held::call` refuses a handle already issued in the cycle) never reached the table, so
+        // the read stays pending on that handle for the `drive` its wake brings.
+        if reissue && matches!(&answer, Poll::Ready(Err(ConnFailure::Fault))) {
+            return Err(ConnError::Pending);
+        }
         if !answer.is_pending() {
             *state = None;
         }
