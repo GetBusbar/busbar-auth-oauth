@@ -22,7 +22,6 @@
 use std::sync::Arc;
 
 use busbar_contract::abi::sdk::cred::{Cred, FormBody};
-use zeroize::Zeroizing;
 
 use super::TokenRequest;
 
@@ -78,20 +77,13 @@ pub(crate) fn build(
     let secure = token_url
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a binding takes its own copy of its settings once, when it is opened"
-    )]
-    let exchange = Exchange {
-        subject_token: Cred::captured(Zeroizing::new(subject_token.as_bytes().to_vec()))
-            .require_secure_if(secure),
-        subject_token_type: subject_token_type.to_string(),
-        token_url: Arc::from(token_url),
-        resource: resource.to_string(),
+    Exchange {
+        subject_token: crate::cold::captured(subject_token.as_bytes()).require_secure_if(secure),
+        subject_token_type: crate::cold::owned_text(subject_token_type),
+        token_url: crate::cold::shared_text(token_url),
+        resource: crate::cold::owned_text(resource),
         binding: [0; 32],
-    };
-    exchange
+    }
 }
 
 /// ONE SCOPE's exchange: the binding's material and the scope this cell's token is asked for.
@@ -103,14 +95,9 @@ pub(crate) struct Scoped {
 impl Scoped {
     /// The exchange of `exchange` for `scope`.
     pub(crate) fn new(exchange: Arc<Exchange>, scope: &str) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: a scope's cell owns its scope text, copied once when the cell is first made (a cache miss for a new scope), never per call"
-        )]
-        let owned = scope.to_string();
         Self {
             exchange,
-            scope: owned,
+            scope: crate::cold::owned_text(scope),
         }
     }
 

@@ -71,24 +71,18 @@ pub(crate) fn build(
     subject: Option<&str>,
 ) -> Result<Signer, String> {
     let (sa, key) = parse_service_account(credential)?;
-    // busbar:expect(bp::into_alloc, reason = "config: a binding's signer takes its own copy of its settings once, when it is opened")
-    let token_uri: Arc<str> = Arc::from(&*sa.token_uri);
+    let token_uri: Arc<str> = crate::cold::shared_text(&sa.token_uri);
     let secure = token_uri
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a binding's signer takes its own copy of its settings once, when it is opened"
-    )]
-    let signer = Signer {
+    Ok(Signer {
         key: key.require_secure_if(secure),
         issuer: sa.client_email,
         endpoint: Arc::clone(&token_uri),
         token_uri,
-        scope: scope_override.unwrap_or(DEFAULT_SCOPE).to_string(),
-        subject: subject.map(str::to_string),
-    };
-    Ok(signer)
+        scope: crate::cold::owned_text(scope_override.unwrap_or(DEFAULT_SCOPE)),
+        subject: crate::cold::owned_opt(subject),
+    })
 }
 
 /// Parse + fully validate a `jwt-bearer` credential: read the SA JSON (inline; the host resolves a key file) and parse
@@ -107,12 +101,8 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
         serde_json::from_str(&sa_json).map_err(json_error("service-account JSON is invalid"))?;
     let key = private_key(&sa_json)?;
     let key = Cred::captured(pem_to_pkcs8_der(&key)?);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's text is built once, when the credential is refused"
-    )]
     key.rsa_pkcs8_check()
-        .map_err(|e| format!("service-account private_key is not a valid PKCS#8 RSA key: {e}"))?;
+        .map_err(|e| crate::cold::key_not_pkcs8(&e))?;
     Ok((sa, key))
 }
 
@@ -123,18 +113,9 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
 /// # Errors
 /// The document's `private_key` is not a string (the decode has already refused a missing one).
 pub(crate) fn private_key(json: &str) -> Result<Zeroizing<String>, String> {
-    const NOT_TEXT: &str = "service-account JSON is invalid: a field is missing or has the wrong \
-                            type (the decoder's text is withheld)";
     match crate::token_response::wiped_member(json, b"private_key") {
         Some(key) => Ok(key),
-        None => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refusal's text is built once, when the credential is refused"
-            )]
-            let why = NOT_TEXT.to_string();
-            Err(why)
-        }
+        None => Err(crate::cold::sa_field_missing()),
     }
 }
 
@@ -181,8 +162,7 @@ impl Signer {
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
         );
-        // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
-        self.endpoint = Arc::from(endpoint);
+        self.endpoint = crate::cold::shared_text(endpoint);
         self
     }
 
@@ -253,12 +233,7 @@ fn write_claims(
         sub: subject,
     };
     if let Err(e) = serde_json::to_writer(out, &claims) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure's text is built once, when the claims cannot be written"
-        )]
-        let why = format!("serializing JWT claims failed: {e}");
-        return Err(why);
+        return Err(crate::cold::claims_unserializable(&e));
     }
     Ok(())
 }
@@ -279,22 +254,9 @@ fn write_claims(
 /// behind (auth material is zeroised).
 fn read_credential(credential: &str) -> Result<Zeroizing<String>, String> {
     if credential.trim_start().starts_with('{') {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: the credential's JSON is copied once into a buffer wiped on drop, when a binding is opened"
-        )]
-        let owned = Zeroizing::new(credential.to_string());
-        return Ok(owned);
+        return Ok(crate::cold::wiped_text(credential));
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's text is built once, when the credential is refused"
-    )]
-    let why = "service-account JSON is invalid: the credential is not inline JSON (this plugin \
-               opens no file: configure a key file as `api_key: {file: <path>}`, which the host \
-               reads at config time and delivers as the service-account JSON)"
-        .to_string();
-    Err(why)
+    Err(crate::cold::sa_not_inline())
 }
 
 /// Strip the PEM armor from a PKCS#8 private key and base64-decode the body to DER.
@@ -329,12 +291,7 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         busbar_contract::secure::append_str(&mut body, c.encode_utf8(&mut [0; 4]));
     }
     if body.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the credential is refused"
-        )]
-        let why = "service-account private_key is empty or not PEM-armored".to_string();
-        return Err(why);
+        return Err(crate::cold::sa_key_not_pem());
     }
     let mut der = Zeroizing::new(Vec::with_capacity(body.len() / 4 * 3 + 3));
     base64::engine::general_purpose::STANDARD
@@ -355,16 +312,7 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
                 }
                 base64::DecodeError::InvalidPadding => "its `=` padding is absent or malformed",
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refusal's text is built once, when the credential is refused"
-            )]
-            let refused = format!(
-                "service-account private_key base64 is invalid: {why}. (The offending byte and its \
-                 offset are withheld deliberately: they are key material, and this message is \
-                 returned to read-scope callers of config/validate.)"
-            );
-            refused
+            crate::cold::pem_base64_invalid(why)
         })
 }
 

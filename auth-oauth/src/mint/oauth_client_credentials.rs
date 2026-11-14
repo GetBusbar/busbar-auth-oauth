@@ -20,7 +20,6 @@
 use std::sync::Arc;
 
 use busbar_contract::abi::sdk::cred::{Cred, FormBody};
-use zeroize::Zeroizing;
 
 use super::TokenRequest;
 
@@ -47,19 +46,12 @@ pub(crate) fn build(
     let secure = token_url
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a binding takes its own copy of its settings once, when it is opened"
-    )]
-    let creds = ClientCreds {
-        client_id: client_id.to_string(),
-        client_secret: Cred::captured(Zeroizing::new(client_secret.as_bytes().to_vec()))
-            .require_secure_if(secure),
-        token_url: Arc::from(token_url),
-        scope: scope.map(str::to_string),
-    };
-    Ok(creds)
+    Ok(ClientCreds {
+        client_id: crate::cold::owned_text(client_id),
+        client_secret: crate::cold::captured(client_secret.as_bytes()).require_secure_if(secure),
+        token_url: crate::cold::shared_text(token_url),
+        scope: crate::cold::owned_opt(scope),
+    })
 }
 
 /// Split + check a `client_id:client_secret` credential (the first `:` splits, so a secret may contain
@@ -70,13 +62,7 @@ fn split_credential(credential: &str) -> Result<(&str, &str), String> {
         .split_once(':')
         .ok_or("oauth-client-credentials key must be `client_id:client_secret`")?;
     if client_id.is_empty() || client_secret.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the credential is refused"
-        )]
-        let why =
-            "oauth-client-credentials key has an empty client_id or client_secret".to_string();
-        return Err(why);
+        return Err(crate::cold::client_credential_empty());
     }
     Ok((client_id, client_secret))
 }
