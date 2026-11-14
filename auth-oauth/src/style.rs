@@ -600,7 +600,7 @@ fn open_jwt_bearer(
     let signer = mint::jwt_bearer::build(cred, scope.as_deref(), subject.as_deref())
         .map_err(|e| vec![Refusal::Credential(Cow::Owned(e))])?;
     let signer = match judged {
-        Some(endpoint) => signer.dialling(endpoint),
+        Some(endpoint) => signer.dialling(&endpoint),
         None => signer,
     };
     let key = cache.key(&[

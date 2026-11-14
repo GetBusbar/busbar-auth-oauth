@@ -117,11 +117,7 @@ pub(crate) fn exchange_failed_diag(e: &str) -> String {
 /// else described (an endpoint's text is never echoed beyond that).
 #[cold]
 #[inline(never)]
-fn shown(t: &str) -> Cow<'static, str> {
-    let plain = !t.is_empty()
-        && t.len() <= 64
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/:".contains(&b));
+fn shown(t: &str, plain: bool) -> Cow<'static, str> {
     if plain {
         Cow::Owned(format!("`{t}`"))
     } else {
@@ -131,7 +127,7 @@ fn shown(t: &str) -> Cow<'static, str> {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn not_bearer(t: &str) -> String {
+pub(crate) fn not_bearer(t: &str, plain: bool) -> String {
     if t == "N_A" {
         text_of(
             &"token endpoint returned token_type N_A: the exchange issued no bearer token (RFC \
@@ -141,18 +137,18 @@ pub(crate) fn not_bearer(t: &str) -> String {
         format!(
             "token endpoint returned token_type {}, not a bearer token (RFC 6749 §7.1); it is \
              not presented",
-            shown(t)
+            shown(t, plain)
         )
     }
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn not_access_token(t: &str) -> String {
+pub(crate) fn not_access_token(t: &str, plain: bool) -> String {
     format!(
         "token endpoint returned issued_token_type {}, neither an access token nor a JWT (RFC \
          8693 §2.2.1); it is not presented",
-        shown(t)
+        shown(t, plain)
     )
 }
 

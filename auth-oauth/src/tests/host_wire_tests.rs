@@ -490,7 +490,7 @@ fn host_wire_from(door: busbar_contract::abi::sdk::door::MacroDoor) -> HostedWir
     let p = load_linked::<Auth>(
         &LinkedRow::of_macro(door).unwrap(),
         Bind {
-            instance: Arc::from("wire-test"),
+            instance: crate::cold::shared_text("wire-test"),
             max_inflight_cap: 64,
             sink: Arc::new(NoSink),
             dispatcher: d.adopter(),
@@ -565,7 +565,7 @@ fn the_host_clock_reads_whole_wall_seconds() {
 fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
     let req = TokenRequest {
         need: 0,
-        target: std::sync::Arc::from("https://idp.example/tenant/token?x=1#frag"),
+        target: crate::cold::shared_text("https://idp.example/tenant/token?x=1#frag"),
         fields: vec![("content-type", "application/x-www-form-urlencoded")],
         body: busbar_contract::abi::sdk::cred::FormBody::new(),
     };
@@ -583,7 +583,7 @@ fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
     );
     assert_eq!(piece.timeout_ms, 30_000);
     let bad = TokenRequest {
-        target: std::sync::Arc::from("not a url"),
+        target: crate::cold::shared_text("not a url"),
         ..req
     };
     assert_eq!(head_text(&bad, 0).err(), Some(ConnError::Refused));
@@ -689,7 +689,7 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
         };
         let req = TokenRequest {
             need: 1,
-            target: std::sync::Arc::from("https://oauth2.googleapis.com/token"),
+            target: crate::cold::shared_text("https://oauth2.googleapis.com/token"),
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new(),
         };
@@ -726,7 +726,7 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
             ));
         }
         issued.store(connector.issued(), std::sync::atomic::Ordering::Release);
-        let mut buf = [0_u8; 1024];
+        let mut buf = vec![0_u8; 1024];
         let got = wire.read(ConnId(stream), &mut buf).expect("the head");
         assert_eq!(
             (got.kind, got.status, got.retry_after),
@@ -889,12 +889,12 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
         };
         let request = || TokenRequest {
             need: 1,
-            target: std::sync::Arc::from("https://oauth2.googleapis.com/token"),
+            target: crate::cold::shared_text("https://oauth2.googleapis.com/token"),
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new().sealed(
                 "client_secret",
                 &busbar_contract::abi::sdk::test_support::chip::cred("pending-secret")
-                    .require_secure(),
+                    .require_secure_if(true),
             ),
         };
         reset();

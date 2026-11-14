@@ -156,13 +156,13 @@ impl Signer {
     /// `token_uri` setting its need is pinned to); the assertion's `aud` stays the service
     /// account's own `token_uri`.
     #[must_use]
-    pub(crate) fn dialling(mut self, endpoint: String) -> Self {
+    pub(crate) fn dialling(mut self, endpoint: &str) -> Self {
         self.key = self.key.require_secure_if(
             endpoint
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
         );
-        self.endpoint = crate::cold::shared_text(&endpoint);
+        self.endpoint = crate::cold::shared_text(endpoint);
         self
     }
 

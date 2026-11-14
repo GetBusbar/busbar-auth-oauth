@@ -468,10 +468,10 @@ fn token_endpoint_owner_marks_the_assertion_security_requirement() {
         .to_string();
         let signer = build(&account, None, None).unwrap();
         assert_eq!(signer.key.secure_required(), required);
-        let signer = signer.dialling("https://judged/token".into());
+        let signer = signer.dialling("https://judged/token");
         assert!(signer.key.secure_required());
         assert!(signer
-            .dialling("http://127.0.0.1/token".into())
+            .dialling("http://127.0.0.1/token")
             .key
             .secure_required());
     }
