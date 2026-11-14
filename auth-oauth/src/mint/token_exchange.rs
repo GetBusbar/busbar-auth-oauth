@@ -41,7 +41,7 @@ pub(crate) struct Exchange {
     /// Busbar's own subject token: the chip's, written only into the token request's form.
     subject_token: Cred,
     subject_token_type: String,
-    token_url: String,
+    token_url: Arc<str>,
     resource: String,
     /// The cache key of the binding this material is (`ExchangeBinding`'s): a binding re-opened
     /// with the same credential and settings has the same key, so its scope cells are its own.
@@ -69,18 +69,23 @@ pub(crate) fn build(
     subject_token_type: &str,
     resource: &str,
 ) -> Exchange {
-    Exchange {
+    let secure = token_url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a binding takes its own copy of its settings once, when it is opened"
+    )]
+    let exchange = Exchange {
         subject_token: Cred::captured(Zeroizing::new(subject_token.as_bytes().to_vec()))
-            .require_secure_if(
-                token_url
-                    .split_once("://")
-                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
-            ),
+            .require_secure_if(secure),
         subject_token_type: subject_token_type.to_string(),
-        token_url: token_url.to_string(),
+        token_url: Arc::from(token_url),
         resource: resource.to_string(),
         binding: [0; 32],
-    }
+    };
+    exchange
 }
 
 /// ONE SCOPE's exchange: the binding's material and the scope this cell's token is asked for.
@@ -92,9 +97,14 @@ pub(crate) struct Scoped {
 impl Scoped {
     /// The exchange of `exchange` for `scope`.
     pub(crate) fn new(exchange: Arc<Exchange>, scope: &str) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: a scope's cell owns its scope text, copied once when the cell is first made (a cache miss for a new scope), never per call"
+        )]
+        let owned = scope.to_string();
         Self {
             exchange,
-            scope: scope.to_string(),
+            scope: owned,
         }
     }
 
@@ -119,7 +129,7 @@ impl Scoped {
         } else {
             form.public("scope", &self.scope)
         };
-        TokenRequest::form(super::need::TOKEN_URL, x.token_url.clone(), form)
+        TokenRequest::form(super::need::TOKEN_URL, Arc::clone(&x.token_url), form)
     }
 }
 

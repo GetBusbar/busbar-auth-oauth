@@ -94,7 +94,7 @@ fn error_of(f: &ConnFailure) -> ConnError {
 }
 
 /// Preserve pending as a resumable answer.
-fn now<T>(a: Poll<Result<T, ConnFailure>>) -> Result<T, ConnError> {
+fn settled<T>(a: Poll<Result<T, ConnFailure>>) -> Result<T, ConnError> {
     match a {
         Poll::Ready(Ok(v)) => Ok(v),
         Poll::Ready(Err(f)) => Err(error_of(&f)),
@@ -112,10 +112,15 @@ const fn span(offset: usize, len: usize) -> FrameSpan {
 /// The request's head words and field block, as `WRITE_REQUEST`'s head piece names them: the
 /// method `POST`, the target's path and query (no fragment: a client never sends one), then each
 /// field.
-fn head(req: &TokenRequest, timeout_ms: u64) -> Result<(Vec<u8>, RequestPiece), ConnError> {
+fn head(
+    req: &TokenRequest,
+    timeout_ms: u64,
+    bytes: &mut Vec<u8>,
+) -> Result<RequestPiece, ConnError> {
     let url = busbar_contract::net::parse_url(&req.target).map_err(|_| ConnError::Refused)?;
     let words = url.path.split('#').next().unwrap_or("/");
-    let mut bytes = b"POST".to_vec();
+    bytes.clear();
+    bytes.extend_from_slice(b"POST");
     bytes.extend_from_slice(words.as_bytes());
     let block_at = bytes.len();
     for (name, value) in &req.fields {
@@ -132,7 +137,7 @@ fn head(req: &TokenRequest, timeout_ms: u64) -> Result<(Vec<u8>, RequestPiece), 
         fields: span(block_at, bytes.len() - block_at),
         timeout_ms,
     };
-    Ok((bytes, piece))
+    Ok(piece)
 }
 
 /// The `retry-after` of a reply head whose field block the host wrote in the first
@@ -160,6 +165,8 @@ pub(crate) struct Opening {
     stream: Option<u64>,
     stage: OpenStage,
     pending: Option<u32>,
+    /// The request's head piece, built once and kept while the opening is pending.
+    head: Vec<u8>,
 }
 
 impl Opening {
@@ -224,6 +231,7 @@ impl Wire for HostWire<'_> {
                 stream: None,
                 stage: OpenStage::Establish,
                 pending: None,
+                head: Vec::new(),
             })
         });
         loop {
@@ -240,13 +248,13 @@ impl Wire for HostWire<'_> {
             });
             let mut c = opening.host.connector_from(opening.ticket, seq);
             let answer = match opening.stage {
-                OpenStage::Establish => c.establish(req.need, Some(&req.target), ""),
+                OpenStage::Establish => c.establish(req.need, Some(&*req.target), ""),
                 OpenStage::Head => {
-                    let (bytes, piece) = head(req, timeout_ms)?;
-                    c.write_request(opening.stream.unwrap(), &piece, &bytes)
+                    let piece = head(req, timeout_ms, &mut opening.head)?;
+                    c.write_request(opening.stream.unwrap(), &piece, &opening.head)
                         .map(|r| {
                             r.and_then(|n| {
-                                if n == bytes.len() {
+                                if n == opening.head.len() {
                                     Ok(0)
                                 } else {
                                     Err(ConnFailure::Fault)
@@ -305,7 +313,7 @@ impl Wire for HostWire<'_> {
             {
                 opening.stream = None;
             }
-            let value = now(answer)?;
+            let value = settled(answer)?;
             opening.stage = match opening.stage {
                 OpenStage::Establish => {
                     opening.stream = Some(value);

@@ -225,7 +225,7 @@ fn a_jwt_binding_dials_the_judged_token_uri_setting() {
         fn cell(&self, _key: [u8; 32], minter: Minter, max: usize) -> Arc<Minted> {
             let target = minter
                 .request(1_700_000_000)
-                .map(|r| r.target)
+                .map(|r| String::from(&*r.target))
                 .unwrap_or_default();
             self.0.lock().unwrap().push(target);
             Arc::new(Minted::new(minter, max))

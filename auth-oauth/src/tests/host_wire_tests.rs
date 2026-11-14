@@ -422,7 +422,7 @@ impl SafeSlot for CaptureHost {
         input: Lent<'_, OutboundReadyIn>,
         out: Out<'_, OutboundReadyOut>,
     ) -> Outcome {
-        CAPTURED.with(|slot| *slot.borrow_mut() = instance.get().unwrap().host().cloned());
+        CAPTURED.with(|slot| *slot.borrow_mut() = instance.get().unwrap().host().copied());
         OutboundReadySlot::<crate::instance::Oauth>::call(instance, input, out)
     }
 }
@@ -529,7 +529,7 @@ fn the_host_clock_reads_whole_wall_seconds() {
 fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
     let req = TokenRequest {
         need: 0,
-        target: "https://idp.example/tenant/token?x=1#frag".to_string(),
+        target: std::sync::Arc::from("https://idp.example/tenant/token?x=1#frag"),
         fields: vec![("content-type", "application/x-www-form-urlencoded")],
         body: busbar_contract::abi::sdk::cred::FormBody::new(),
     };
@@ -547,7 +547,7 @@ fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
     );
     assert_eq!(piece.timeout_ms, 30_000);
     let bad = TokenRequest {
-        target: "not a url".to_string(),
+        target: std::sync::Arc::from("not a url"),
         ..req
     };
     assert_eq!(head(&bad, 0).err(), Some(ConnError::Refused));
@@ -653,7 +653,7 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
         };
         let req = TokenRequest {
             need: 1,
-            target: "https://oauth2.googleapis.com/token".to_owned(),
+            target: std::sync::Arc::from("https://oauth2.googleapis.com/token"),
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new(),
         };
@@ -853,7 +853,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
         };
         let request = || TokenRequest {
             need: 1,
-            target: "https://oauth2.googleapis.com/token".into(),
+            target: std::sync::Arc::from("https://oauth2.googleapis.com/token"),
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new().sealed(
                 "client_secret",
