@@ -47,11 +47,6 @@ pub(crate) fn build(
     let secure = token_url
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a binding takes its own copy of its settings once, when it is opened"
-    )]
     let creds = ClientCreds {
         client_id: client_id.to_string(),
         client_secret: Cred::captured(Zeroizing::new(client_secret.as_bytes().to_vec()))
@@ -70,10 +65,7 @@ fn split_credential(credential: &str) -> Result<(&str, &str), String> {
         .split_once(':')
         .ok_or("oauth-client-credentials key must be `client_id:client_secret`")?;
     if client_id.is_empty() || client_secret.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the credential is refused"
-        )]
+        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
         let why =
             "oauth-client-credentials key has an empty client_id or client_secret".to_string();
         return Err(why);
