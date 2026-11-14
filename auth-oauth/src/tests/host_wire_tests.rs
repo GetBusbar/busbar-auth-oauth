@@ -997,3 +997,175 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
         );
     });
 }
+
+// ---- hammer-fix/oauth-mint-fault red tests (scratch, kept as evidence/red-tests.patch) ----
+
+fn reset_script(secure: bool, replies: &[(ReplyPiece, Vec<u8>)]) {
+    let mut s = SCRIPT.lock().unwrap();
+    s.established.clear();
+    s.deadlines.clear();
+    s.opened.clear();
+    s.replies = replies.iter().cloned().collect();
+    s.closed = 0;
+    s.security_pending = false;
+    s.secure = secure;
+}
+
+fn token_reply() -> Vec<(ReplyPiece, Vec<u8>)> {
+    vec![
+        (
+            ReplyPiece {
+                kind: REPLY_HEAD,
+                code: 200,
+                ..ReplyPiece::default()
+            },
+            Vec::new(),
+        ),
+        (
+            ReplyPiece {
+                kind: REPLY_BODY,
+                ..ReplyPiece::default()
+            },
+            br#"{"access_token":"tok-loopback","token_type":"Bearer","expires_in":3600}"#.to_vec(),
+        ),
+        (
+            ReplyPiece {
+                kind: REPLY_END,
+                ..ReplyPiece::default()
+            },
+            Vec::new(),
+        ),
+    ]
+}
+
+/// L1: a client-credentials token minted over a plaintext loopback token endpoint (config admits
+/// it for a private/loopback host) must be presentable over that same plaintext network.
+#[test]
+fn a_token_minted_over_a_loopback_http_endpoint_is_presentable_over_plaintext() {
+    let _case = CASE.lock().unwrap();
+    reset_script(false, &token_reply());
+    let hosted = host_wire();
+    hosted._plugin.test_in_host_operation(|| {
+        let issued = AtomicU32::new(0);
+        let driver = hosted._dispatcher.driver(&hosted._plugin, 0).unwrap();
+        let wire = HostWire::new(&hosted.host, driver, &issued);
+        let minter = crate::mint::Minter::ClientCredentials(
+            crate::mint::oauth_client_credentials::build(
+                "id:secret",
+                "http://127.0.0.1:9/token",
+                Some("s"),
+            )
+            .unwrap(),
+        );
+        let minted = crate::mint::Minted::new(minter, 4096);
+        let (_, report) = minted.tick(17, WALL_NS / NS, Some(&wire));
+        assert_eq!(
+            report,
+            Some(crate::mint::Report::Minted),
+            "minted over plaintext"
+        );
+        let requires = minted.read(WALL_NS / NS, |r| match r {
+            crate::mint::Read::Header(c) => c.secure_required(),
+            _ => panic!("no header to present"),
+        });
+        assert!(
+            !requires,
+            "a token minted over a plaintext loopback endpoint is sealed require_secure, so the \
+             connector refuses to present it to the plaintext upstream (AuthRefused)"
+        );
+    });
+}
+
+/// L2, through the real worker: a `tick` that lands while the token reply's read is PENDING is a
+/// kept cycle (worker.rs, `Action::Start` on a driver entry: something is held, so
+/// `held.enter(ticket, kept_cycle = true)`). The mint must not fail there: the reply that has
+/// landed is read by the `drive` its wake brings.
+#[test]
+fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
+    use busbar_contract::abi::auth::{OpenOutboundIn, OpenOutboundOut};
+    use busbar_contract::abi::mechanism::call::{
+        AbiStr, Blob, BLOB_JSON, BLOB_OCTETS, BLOB_SECRET,
+    };
+    use busbar_contract::abi::sdk::test_support::zeroed;
+
+    let _case = CASE.lock().unwrap();
+    reset_script(false, &[]);
+    let hosted = host_wire();
+    let (style, cred) = (
+        b"oauth-client-credentials".as_slice(),
+        b"hammer-client:hammer-secret".as_slice(),
+    );
+    let settings = br#"{"token_url":"http://127.0.0.1:9/token","scope":"s"}"#.as_slice();
+    let mut bind: Frame<OpenOutboundIn, OpenOutboundOut> = Frame::new(zeroed(), zeroed());
+    bind.input.head = in_head();
+    bind.out.head = out_head();
+    bind.input.style = AbiStr::over(style);
+    bind.input.credential = Blob {
+        ptr: cred.as_ptr(),
+        len: cred.len(),
+        fmt: BLOB_OCTETS,
+        flags: BLOB_SECRET,
+    };
+    bind.input.settings = Blob {
+        ptr: settings.as_ptr(),
+        len: settings.len(),
+        fmt: BLOB_JSON,
+        flags: 0,
+    };
+    assert_eq!(
+        hosted
+            ._plugin
+            .call(busbar_contract::abi::auth::slot::OPEN_OUTBOUND, &mut bind)
+            .outcome,
+        Outcome::Ready,
+        "the client-credentials binding opens"
+    );
+    let (d, p) = (&hosted._dispatcher, &hosted._plugin);
+    let driver = d.driver(p, 0).expect("a driver ticket");
+    let tick = |now: u64| {
+        d.tick(p, driver, now)
+            .wait(std::time::Duration::from_secs(10))
+            .expect("the tick settles")
+            .frame
+            .expect("the tick's frame")
+            .out
+            .next_tick_ns
+    };
+    let poll = crate::mint::IN_FLIGHT_POLL_NS;
+
+    let t1 = 1_000;
+    assert_eq!(
+        tick(t1),
+        t1 + poll,
+        "the token request went out and its reply's read pends"
+    );
+    assert_eq!(SCRIPT.lock().unwrap().opened.len(), 1);
+
+    // The reply lands; the next tick comes before the drive its wake brings.
+    SCRIPT.lock().unwrap().replies = token_reply().into_iter().collect();
+    let t2 = t1 + poll;
+    let next = tick(t2);
+    assert_eq!(
+        SCRIPT.lock().unwrap().replies.len(),
+        3,
+        "the kept-cycle tick reached the table"
+    );
+    assert_eq!(
+        next,
+        t2 + poll,
+        "the kept-cycle tick failed the mint (next tick {} s on: the retry): it re-issued the \
+         pending READ_REPLY handle, the host refused it as FAULT (held.rs Held::call) without \
+         reaching the table, and the plugin reported 'token endpoint request failed: fault'",
+        next.saturating_sub(t2) / NS
+    );
+
+    hosted.host.wake(driver);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !SCRIPT.lock().unwrap().replies.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the drive the wake brings never read the landed reply"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
