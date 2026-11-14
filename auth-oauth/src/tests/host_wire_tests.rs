@@ -1112,6 +1112,71 @@ fn a_token_minted_over_a_loopback_http_endpoint_is_presentable_over_plaintext() 
     });
 }
 
+/// Mint one token with `minter` over a scripted wire whose connection is `secure` or not, and
+/// answer whether the token is sealed to require a secured connection.
+fn minted_requires_secure(minter: crate::mint::Minter, secure: bool) -> bool {
+    reset_script(secure, &token_reply());
+    let hosted = host_wire();
+    hosted._plugin.test_in_host_operation(|| {
+        let issued = AtomicU32::new(0);
+        let driver = hosted._dispatcher.driver(&hosted._plugin, 0).unwrap();
+        let wire = HostWire::new(&hosted.host, driver, &issued);
+        let minted = crate::mint::Minted::new(minter, 4096);
+        let (_, report) = minted.tick(17, WALL_NS / NS, Some(&wire));
+        assert_eq!(report, Some(crate::mint::Report::Minted), "the token mints");
+        minted.read(WALL_NS / NS, |r| match r {
+            crate::mint::Read::Header(c) => c.secure_required(),
+            _ => panic!("no header to present"),
+        })
+    })
+}
+
+fn client_credentials(token_url: &str) -> crate::mint::Minter {
+    crate::mint::Minter::ClientCredentials(
+        crate::mint::oauth_client_credentials::build("id:secret", token_url, Some("s")).unwrap(),
+    )
+}
+
+fn jwt_bearer(token_uri: &str) -> crate::mint::Minter {
+    let sa = serde_json::json!({
+        "client_email": "svc@proj.iam.gserviceaccount.com",
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
+        "token_uri": token_uri,
+    })
+    .to_string();
+    crate::mint::Minter::JwtBearer(Box::new(
+        crate::mint::jwt_bearer::build(&sa, None, None).unwrap(),
+    ))
+}
+
+#[test]
+fn a_token_minted_over_https_still_refuses_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        minted_requires_secure(client_credentials("https://127.0.0.1:9/token"), true),
+        "a token minted over https must require a secured connection"
+    );
+}
+
+#[test]
+fn a_jwt_bearer_token_minted_over_a_loopback_http_token_uri_is_presentable_over_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        !minted_requires_secure(jwt_bearer("http://127.0.0.1:9/token"), false),
+        "a jwt-bearer token minted over a plaintext loopback token_uri must be presentable over \
+         plaintext"
+    );
+}
+
+#[test]
+fn a_jwt_bearer_token_minted_over_https_still_refuses_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        minted_requires_secure(jwt_bearer("https://127.0.0.1:9/token"), true),
+        "a jwt-bearer token minted over https must require a secured connection"
+    );
+}
+
 /// L2, through the real worker: a `tick` that lands while the token reply's read is PENDING is a
 /// kept cycle (worker.rs, `Action::Start` on a driver entry: something is held, so
 /// `held.enter(ticket, kept_cycle = true)`). The mint must not fail there: the reply that has
