@@ -491,7 +491,7 @@ fn a_mint_landing_between_the_read_and_the_park_is_not_a_lost_wake() {
         arrived.recv().unwrap();
         w.ok(r#"{"access_token":"tok-2","expires_in":3600}"#);
         let wire = Shared(Arc::clone(&w));
-        let report = cell.tick(u64::MAX / 2, o.wall_secs(), Some(&wire)).1;
+        let report = cell.tick(u64::MAX / 2, o.wall_secs(), Some(&wire), true).1;
         let unparked = o.waiters.lock().unwrap().is_empty();
         release.send(()).unwrap();
         assert_eq!(report, Some(Report::Minted));
@@ -1454,8 +1454,13 @@ fn a_resumed_mint_call_that_can_answer_forgets_its_parked_ticket() {
     wire.ok(r#"{"access_token":"resumed","expires_in":3600}"#);
 
     assert_eq!(
-        cell.tick(u64::MAX / 2, oauth.wall_secs(), Some(&Shared(wire.clone())))
-            .1,
+        cell.tick(
+            u64::MAX / 2,
+            oauth.wall_secs(),
+            Some(&Shared(wire.clone())),
+            true
+        )
+        .1,
         Some(Report::Minted)
     );
     assert!(oauth.waiters.lock().unwrap().contains(&call));
