@@ -758,7 +758,7 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
         let o = crate::instance::Oauth::new(1);
         let sa = serde_json::json!({
             "client_email": "svc@proj.iam.gserviceaccount.com",
-            "private_key": include_str!("fixtures/test_sa_key.pem"),
+            "private_key": crate::test_credentials::rsa_pkcs8_pem(),
             "token_uri": "https://oauth2.googleapis.com/token",
         })
         .to_string();
