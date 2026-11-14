@@ -438,12 +438,41 @@ mod host_bridge {
         fields:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::FieldsSlot<crate::instance::Oauth>>,
     }, }
 }
+/// The production door (`auth_outbound_door!`: `tick` and `drive` are the outbound slots), its
+/// `outbound_ready` capturing the host as [`host_bridge`] does.
+mod driving_bridge {
+    busbar_contract::plugin_door! { ops:busbar_contract::abi::auth::Ops, statement:crate::STATEMENT,
+    lifecycle:{
+        validate:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Validate<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        open:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Open<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        refresh:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Refresh<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        retire:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Retire<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        tick:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OutboundTick<crate::instance::Oauth, busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        drive:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OutboundDrive<crate::instance::Oauth, busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        cancel:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OutboundCancel<crate::instance::Oauth, busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        release:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Release<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+        close:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Close<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
+    },
+    kind_ops:{
+        verify:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::NotServed<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>,busbar_contract::abi::auth::VerifyIn,busbar_contract::abi::auth::IdentifyOut>>,
+        begin_login:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::NotServed<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>,busbar_contract::abi::auth::BeginLoginIn,busbar_contract::abi::auth::BeginLoginOut>>,
+        complete_login:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::NotServed<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>,busbar_contract::abi::auth::CompleteLoginIn,busbar_contract::abi::auth::IdentifyOut>>,
+        open_outbound:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OpenOutboundSlot<crate::instance::Oauth>>,
+        outbound_ready:busbar_contract::abi::sdk::Safe<super::CaptureHost>,
+        fields:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::FieldsSlot<crate::instance::Oauth>>,
+    }, }
+}
 struct HostedWire {
     host: Host<busbar_contract::plugin::markers::AuthKind>,
     _plugin: Plugin<Auth>,
     _dispatcher: Dispatcher,
 }
 fn host_wire() -> HostedWire {
+    host_wire_from(host_bridge::MACRO_DOOR)
+}
+
+/// The harness over `door`: the real loader, its dispatcher and the scripted table.
+fn host_wire_from(door: busbar_contract::abi::sdk::door::MacroDoor) -> HostedWire {
     use busbar_contract::abi::sdk::test_support::zeroed;
     let provider = Arc::new(WireEndpoint::default());
     let d = Dispatcher::with_services(
@@ -452,7 +481,7 @@ fn host_wire() -> HostedWire {
         busbar_contract::services::test_caller_binding(),
     );
     let p = load_linked::<Auth>(
-        &LinkedRow::of_macro(host_bridge::MACRO_DOOR).unwrap(),
+        &LinkedRow::of_macro(door).unwrap(),
         Bind {
             instance: Arc::from("wire-test"),
             max_inflight_cap: 64,
@@ -1090,7 +1119,7 @@ fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
 
     let _case = CASE.lock().unwrap();
     reset_script(false, &[]);
-    let hosted = host_wire();
+    let hosted = host_wire_from(driving_bridge::MACRO_DOOR);
     let (style, cred) = (
         b"oauth-client-credentials".as_slice(),
         b"hammer-client:hammer-secret".as_slice(),
