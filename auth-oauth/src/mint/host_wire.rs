@@ -9,11 +9,8 @@
 //! head's code, its body, its terminal piece).
 //!
 //! THE REPLAY RULE (`busbar_contract::abi::sdk::conn`): every service carries the next completion
-//! handle of the op's ticket. The exchange runs on the instance's DRIVER ticket: a `tick` starts it
-//! (and advances it while nothing pends), and the `drive`s its pending services wake carry it on.
-//! A `tick` never re-issues a pending handle: in a kept cycle (something was held at the tick's
-//! start) the host refuses a handle already issued in the cycle as FAULT (`Held::call`), so the
-//! pending service is resumed only by the `drive` its wake brings ([`Opening::pends`]). The host forgets a ticket's kept answers only at a tick that
+//! handle of the op's ticket. The exchange runs on the instance's DRIVER ticket, inside `tick` and
+//! the `drive`s between ticks. The host forgets a ticket's kept answers only at a tick that
 //! starts with nothing held, so the handle count is the instance's for the ticket's life, never
 //! reset: no service is ever answered from another's kept result.
 
@@ -169,12 +166,6 @@ impl Opening {
     /// The response owner has closed the stream, or an immediate caller takes custody.
     pub(crate) fn release(&mut self) {
         self.stream = None;
-    }
-
-    /// Whether a service of this opening is pending on a handle issued earlier: only the `drive`
-    /// its wake brings may re-issue it (a `tick` of a kept cycle would be refused FAULT).
-    pub(crate) fn pends(&self) -> bool {
-        self.pending.is_some()
     }
 }
 
