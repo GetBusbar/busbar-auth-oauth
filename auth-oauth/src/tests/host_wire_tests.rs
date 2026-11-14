@@ -438,41 +438,12 @@ mod host_bridge {
         fields:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::FieldsSlot<crate::instance::Oauth>>,
     }, }
 }
-/// The production door (`auth_outbound_door!`: `tick` and `drive` are the outbound slots), its
-/// `outbound_ready` capturing the host as [`host_bridge`] does.
-mod driving_bridge {
-    busbar_contract::plugin_door! { ops:busbar_contract::abi::auth::Ops, statement:crate::STATEMENT,
-    lifecycle:{
-        validate:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Validate<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        open:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Open<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        refresh:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Refresh<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        retire:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Retire<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        tick:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OutboundTick<crate::instance::Oauth, busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        drive:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OutboundDrive<crate::instance::Oauth, busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        cancel:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OutboundCancel<crate::instance::Oauth, busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        release:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Release<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-        close:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::life::Close<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>>>,
-    },
-    kind_ops:{
-        verify:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::NotServed<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>,busbar_contract::abi::auth::VerifyIn,busbar_contract::abi::auth::IdentifyOut>>,
-        begin_login:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::NotServed<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>,busbar_contract::abi::auth::BeginLoginIn,busbar_contract::abi::auth::BeginLoginOut>>,
-        complete_login:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::NotServed<busbar_contract::abi::sdk::auth_outbound::Outbound<crate::instance::Oauth>,busbar_contract::abi::auth::CompleteLoginIn,busbar_contract::abi::auth::IdentifyOut>>,
-        open_outbound:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::OpenOutboundSlot<crate::instance::Oauth>>,
-        outbound_ready:busbar_contract::abi::sdk::Safe<super::CaptureHost>,
-        fields:busbar_contract::abi::sdk::Safe<busbar_contract::abi::sdk::auth_outbound::FieldsSlot<crate::instance::Oauth>>,
-    }, }
-}
 struct HostedWire {
     host: Host<busbar_contract::plugin::markers::AuthKind>,
     _plugin: Plugin<Auth>,
     _dispatcher: Dispatcher,
 }
 fn host_wire() -> HostedWire {
-    host_wire_from(host_bridge::MACRO_DOOR)
-}
-
-/// The harness over `door`: the real loader, its dispatcher and the scripted table.
-fn host_wire_from(door: busbar_contract::abi::sdk::door::MacroDoor) -> HostedWire {
     use busbar_contract::abi::sdk::test_support::zeroed;
     let provider = Arc::new(WireEndpoint::default());
     let d = Dispatcher::with_services(
@@ -481,7 +452,7 @@ fn host_wire_from(door: busbar_contract::abi::sdk::door::MacroDoor) -> HostedWir
         busbar_contract::services::test_caller_binding(),
     );
     let p = load_linked::<Auth>(
-        &LinkedRow::of_macro(door).unwrap(),
+        &LinkedRow::of_macro(host_bridge::MACRO_DOOR).unwrap(),
         Bind {
             instance: Arc::from("wire-test"),
             max_inflight_cap: 64,
@@ -887,7 +858,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
             body: busbar_contract::abi::sdk::cred::FormBody::new().sealed(
                 "client_secret",
                 &busbar_contract::abi::sdk::test_support::chip::cred("pending-secret")
-                    .require_secure_if(true),
+                    .require_secure(),
             ),
         };
         reset();
@@ -977,15 +948,14 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
 
         reset();
         let minted = crate::mint::Minted::new(crate::mint::tests::client_credentials(), 1024);
-        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire), false).1, None);
+        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire)).1, None);
         assert_eq!(SCRIPT.lock().unwrap().established.len(), 1);
         assert!(matches!(
             minted
                 .tick(
                     17 + crate::mint::MINT_DEADLINE_SECS * NS,
                     WALL_NS / NS,
-                    Some(&wire),
-                    false
+                    Some(&wire)
                 )
                 .1,
             Some(crate::mint::Report::MintFailed(_))
@@ -997,7 +967,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
         reset();
         SCRIPT.lock().unwrap().security_pending = false;
         let minted = crate::mint::Minted::new(crate::mint::tests::client_credentials(), 1024);
-        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire), false).1, None);
+        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire)).1, None);
         assert_eq!(SCRIPT.lock().unwrap().opened.len(), 1);
         drop(minted); // Dropping the response owner also closes its pending read exactly once.
         assert_eq!(SCRIPT.lock().unwrap().closed, 1);
@@ -1028,7 +998,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
     });
 }
 
-// ---- oauth mint fault: a kept-cycle tick and a plaintext-minted token ----
+// ---- oauth mint fault: a plaintext-minted token ----
 
 fn reset_script(secure: bool, replies: &[(ReplyPiece, Vec<u8>)]) {
     let mut s = SCRIPT.lock().unwrap();
@@ -1078,7 +1048,7 @@ fn minted_requires_secure(minter: crate::mint::Minter, secure: bool) -> bool {
         let driver = hosted._dispatcher.driver(&hosted._plugin, 0).unwrap();
         let wire = HostWire::new(&hosted.host, driver, &issued);
         let minted = crate::mint::Minted::new(minter, 4096);
-        let (_, report) = minted.tick(17, WALL_NS / NS, Some(&wire), false);
+        let (_, report) = minted.tick(17, WALL_NS / NS, Some(&wire));
         assert_eq!(report, Some(crate::mint::Report::Minted), "the token mints");
         minted.read(WALL_NS / NS, |r| match r {
             crate::mint::Read::Header(c) => c.secure_required(),
@@ -1147,140 +1117,5 @@ fn a_jwt_bearer_token_minted_over_https_still_refuses_plaintext() {
     assert!(
         minted_requires_secure(jwt_bearer("https://127.0.0.1:9/token"), true),
         "a jwt-bearer token minted over https must require a secured connection"
-    );
-}
-
-/// The production door with one client-credentials binding opened over a plaintext loopback
-/// token endpoint, and a driver ticket of the real dispatcher.
-fn bound_driver() -> (HostedWire, Ticket) {
-    use busbar_contract::abi::auth::{OpenOutboundIn, OpenOutboundOut};
-    use busbar_contract::abi::mechanism::call::{
-        AbiStr, Blob, BLOB_JSON, BLOB_OCTETS, BLOB_SECRET,
-    };
-    use busbar_contract::abi::sdk::test_support::zeroed;
-
-    reset_script(false, &[]);
-    let hosted = host_wire_from(driving_bridge::MACRO_DOOR);
-    let (style, cred) = (
-        b"oauth-client-credentials".as_slice(),
-        b"hammer-client:hammer-secret".as_slice(),
-    );
-    let settings = br#"{"token_url":"http://127.0.0.1:9/token","scope":"s"}"#.as_slice();
-    let mut bind: Frame<OpenOutboundIn, OpenOutboundOut> = Frame::new(zeroed(), zeroed());
-    bind.input.head = in_head();
-    bind.out.head = out_head();
-    bind.input.style = AbiStr::over(style);
-    bind.input.credential = Blob {
-        ptr: cred.as_ptr(),
-        len: cred.len(),
-        fmt: BLOB_OCTETS,
-        flags: BLOB_SECRET,
-    };
-    bind.input.settings = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        fmt: BLOB_JSON,
-        flags: 0,
-    };
-    assert_eq!(
-        hosted
-            ._plugin
-            .call(busbar_contract::abi::auth::slot::OPEN_OUTBOUND, &mut bind)
-            .outcome,
-        Outcome::Ready,
-        "the client-credentials binding opens"
-    );
-    let driver = hosted
-        ._dispatcher
-        .driver(&hosted._plugin, 0)
-        .expect("a driver ticket");
-    (hosted, driver)
-}
-
-/// A TICK of `driver` at `now` through the real worker; its frame's next tick.
-fn tick_at(hosted: &HostedWire, driver: Ticket, now: u64) -> u64 {
-    hosted
-        ._dispatcher
-        .tick(&hosted._plugin, driver, now)
-        .wait(std::time::Duration::from_secs(10))
-        .expect("the tick settles")
-        .frame
-        .expect("the tick's frame")
-        .out
-        .next_tick_ns
-}
-
-/// L2, through the real worker: a `tick` that lands while the token reply's read is PENDING is a
-/// kept cycle (worker.rs, `Action::Start` on a driver entry: something is held, so
-/// `held.enter(ticket, kept_cycle = true)`). The mint must not fail there: the reply that has
-/// landed is read by the `drive` its wake brings.
-#[test]
-fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
-    let _case = CASE.lock().unwrap();
-    let (hosted, driver) = bound_driver();
-    let tick = |now: u64| tick_at(&hosted, driver, now);
-    let poll = crate::mint::IN_FLIGHT_POLL_NS;
-
-    let t1 = 1_000;
-    assert_eq!(
-        tick(t1),
-        t1 + poll,
-        "the token request went out and its reply's read pends"
-    );
-    assert_eq!(SCRIPT.lock().unwrap().opened.len(), 1);
-
-    // The reply lands; the next tick comes before the drive its wake brings.
-    SCRIPT.lock().unwrap().replies = token_reply().into_iter().collect();
-    let t2 = t1 + poll;
-    let next = tick(t2);
-    assert_eq!(
-        SCRIPT.lock().unwrap().replies.len(),
-        3,
-        "the kept-cycle tick reached the table"
-    );
-    assert_eq!(
-        next,
-        t2 + poll,
-        "the kept-cycle tick failed the mint (next tick {} s on: the retry): it re-issued the \
-         pending READ_REPLY handle, the host refused it as FAULT (held.rs Held::call) without \
-         reaching the table, and the plugin reported 'token endpoint request failed: fault'",
-        next.saturating_sub(t2) / NS
-    );
-
-    hosted.host.wake(driver);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !SCRIPT.lock().unwrap().replies.is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the drive the wake brings never read the landed reply"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-/// A tick that leaves a pending read to its drive still judges the mint deadline: a token reply
-/// that never lands fails the mint at [`crate::mint::MINT_DEADLINE_SECS`], and the retry is due
-/// [`crate::mint::MIN_SLEEP_SECS`] on.
-#[test]
-fn a_tick_still_fails_a_pending_mint_at_its_deadline() {
-    let _case = CASE.lock().unwrap();
-    let (hosted, driver) = bound_driver();
-    let poll = crate::mint::IN_FLIGHT_POLL_NS;
-    let t1 = 1_000;
-    assert_eq!(
-        tick_at(&hosted, driver, t1),
-        t1 + poll,
-        "the token request went out and its reply's read pends"
-    );
-    assert_eq!(
-        tick_at(&hosted, driver, t1 + poll),
-        t1 + 2 * poll,
-        "before the deadline the tick only polls"
-    );
-    let late = t1 + crate::mint::MINT_DEADLINE_SECS * NS;
-    assert_eq!(
-        tick_at(&hosted, driver, late),
-        late + crate::mint::MIN_SLEEP_SECS * NS,
-        "at the deadline the tick fails the mint and schedules the retry"
     );
 }

@@ -683,7 +683,7 @@ impl Oauth {
 
         let mut settled = false;
         for (key, cell) in cells {
-            let (due, report) = cell.tick(now_ns, wall, wire, at.is_none());
+            let (due, report) = cell.tick(now_ns, wall, wire);
             if cell.on_demand() {
                 next = next.min(due);
                 self.settle_exchange(key, &cell, report, host, diags);
