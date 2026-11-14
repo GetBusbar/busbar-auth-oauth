@@ -327,7 +327,7 @@ fn lossy_wiped(b: &[u8]) -> Zeroizing<String> {
     for c in b.utf8_chunks() {
         busbar_contract::secure::append_str(&mut out, c.valid());
         if !c.invalid().is_empty() {
-            busbar_contract::secure::append_str(&mut out, ('\u{FFFD}').encode_utf8(&mut [0; 4]));
+            busbar_contract::secure::append_str(&mut out, '\u{FFFD}'.encode_utf8(&mut [0; 4]));
         }
     }
     out
