@@ -19,6 +19,13 @@ use busbar_contract::conn::ConnError;
 use super::*;
 use crate::mint::{RetryAfter, TokenRequest};
 
+/// The head piece and the bytes it names, built into a fresh buffer.
+fn head_text(req: &TokenRequest, timeout_ms: u64) -> Result<(Vec<u8>, RequestPiece), ConnError> {
+    let mut bytes = Vec::new();
+    let piece = head(req, timeout_ms, &mut bytes)?;
+    Ok((bytes, piece))
+}
+
 /// The host's wall clock, in nanoseconds: 2027-01-15T08:00:00.999999999Z.
 const WALL_NS: u64 = 1_800_000_000_999_999_999;
 
@@ -533,7 +540,7 @@ fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
         fields: vec![("content-type", "application/x-www-form-urlencoded")],
         body: busbar_contract::abi::sdk::cred::FormBody::new(),
     };
-    let (bytes, piece) = head(&req, 30_000).expect("a head");
+    let (bytes, piece) = head_text(&req, 30_000).expect("a head");
     let at = |s: FrameSpan| {
         let o = usize::try_from(s.offset).unwrap();
         String::from_utf8(bytes[o..o + usize::try_from(s.len).unwrap()].to_vec()).unwrap()
@@ -550,7 +557,7 @@ fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
         target: std::sync::Arc::from("not a url"),
         ..req
     };
-    assert_eq!(head(&bad, 0).err(), Some(ConnError::Refused));
+    assert_eq!(head_text(&bad, 0).err(), Some(ConnError::Refused));
 }
 
 /// EACH HOST REFUSAL'S CONNECTION ERROR: the named failures map one to one; a failure or refusal
@@ -657,7 +664,7 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new(),
         };
-        let (bytes, piece) = head(&req, 0).unwrap();
+        let (bytes, piece) = head_text(&req, 0).unwrap();
         assert!(matches!(
             connector.write_request(stream, &piece, &bytes),
             std::task::Poll::Ready(Ok(_))
