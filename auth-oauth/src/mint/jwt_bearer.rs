@@ -320,7 +320,7 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         .flat_map(|l| l.chars())
         .filter(|c| !c.is_whitespace())
     {
-        body.push(c);
+        busbar_contract::secure::append_str(&mut body, c.encode_utf8(&mut [0; 4]));
     }
     if body.is_empty() {
         #[expect(
