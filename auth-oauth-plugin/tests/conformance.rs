@@ -1160,9 +1160,8 @@ mod mint_door {
             assert_eq!(token_url.1.target_from, "settings.token_url");
             assert_eq!(token_url.2.as_deref(), Some(TOKEN_URL), "pinned to it");
         }
-        // A synthetic secret made at test time; the credential's later colons stay in the secret.
-        let secret = "fake-test-secret";
-        let credential = format!("oracle-client-0001:{secret}:with:colons");
+        // The credential's later colons stay in the secret.
+        let credential = CREDENTIAL;
         let handle = instance
             .open_outbound("oauth-client-credentials", credential.as_bytes(), &settings)
             .expect("the binding opens");
