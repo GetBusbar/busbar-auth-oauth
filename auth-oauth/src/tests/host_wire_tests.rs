@@ -880,6 +880,10 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
             script.security_pending = true;
             script.secure = true;
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test secret pinned to a secured connection"
+        )]
         let request = || TokenRequest {
             need: 1,
             target: "https://oauth2.googleapis.com/token".into(),
@@ -977,14 +981,15 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
 
         reset();
         let minted = crate::mint::Minted::new(crate::mint::tests::client_credentials(), 1024);
-        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire)).1, None);
+        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire), false).1, None);
         assert_eq!(SCRIPT.lock().unwrap().established.len(), 1);
         assert!(matches!(
             minted
                 .tick(
                     17 + crate::mint::MINT_DEADLINE_SECS * NS,
                     WALL_NS / NS,
-                    Some(&wire)
+                    Some(&wire),
+                    false
                 )
                 .1,
             Some(crate::mint::Report::MintFailed(_))
@@ -996,7 +1001,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
         reset();
         SCRIPT.lock().unwrap().security_pending = false;
         let minted = crate::mint::Minted::new(crate::mint::tests::client_credentials(), 1024);
-        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire)).1, None);
+        assert_eq!(minted.tick(17, WALL_NS / NS, Some(&wire), false).1, None);
         assert_eq!(SCRIPT.lock().unwrap().opened.len(), 1);
         drop(minted); // Dropping the response owner also closes its pending read exactly once.
         assert_eq!(SCRIPT.lock().unwrap().closed, 1);
@@ -1067,57 +1072,97 @@ fn token_reply() -> Vec<(ReplyPiece, Vec<u8>)> {
     ]
 }
 
-/// L1: a client-credentials token minted over a plaintext loopback token endpoint (config admits
-/// it for a private/loopback host) must be presentable over that same plaintext network.
-#[test]
-fn a_token_minted_over_a_loopback_http_endpoint_is_presentable_over_plaintext() {
-    let _case = CASE.lock().unwrap();
-    reset_script(false, &token_reply());
+/// Mint once through `minter` over the real host `HostWire`, the scripted table's connection
+/// `secure` or not, and answer whether the minted token may go out only on a secured connection.
+fn minted_requires_secure(minter: crate::mint::Minter, secure: bool) -> bool {
+    reset_script(secure, &token_reply());
     let hosted = host_wire();
     hosted._plugin.test_in_host_operation(|| {
         let issued = AtomicU32::new(0);
         let driver = hosted._dispatcher.driver(&hosted._plugin, 0).unwrap();
         let wire = HostWire::new(&hosted.host, driver, &issued);
-        let minter = crate::mint::Minter::ClientCredentials(
-            crate::mint::oauth_client_credentials::build(
-                "id:secret",
-                "http://127.0.0.1:9/token",
-                Some("s"),
-            )
-            .unwrap(),
-        );
         let minted = crate::mint::Minted::new(minter, 4096);
-        let (_, report) = minted.tick(17, WALL_NS / NS, Some(&wire));
-        assert_eq!(
-            report,
-            Some(crate::mint::Report::Minted),
-            "minted over plaintext"
-        );
-        let requires = minted.read(WALL_NS / NS, |r| match r {
+        let (_, report) = minted.tick(17, WALL_NS / NS, Some(&wire), false);
+        assert_eq!(report, Some(crate::mint::Report::Minted), "the token mints");
+        minted.read(WALL_NS / NS, |r| match r {
             crate::mint::Read::Header(c) => c.secure_required(),
             _ => panic!("no header to present"),
-        });
-        assert!(
-            !requires,
-            "a token minted over a plaintext loopback endpoint is sealed require_secure, so the \
-             connector refuses to present it to the plaintext upstream (AuthRefused)"
-        );
-    });
+        })
+    })
 }
 
-/// L2, through the real worker: a `tick` that lands while the token reply's read is PENDING is a
-/// kept cycle (worker.rs, `Action::Start` on a driver entry: something is held, so
-/// `held.enter(ticket, kept_cycle = true)`). The mint must not fail there: the reply that has
-/// landed is read by the `drive` its wake brings.
+fn client_credentials(token_url: &str) -> crate::mint::Minter {
+    crate::mint::Minter::ClientCredentials(
+        crate::mint::oauth_client_credentials::build("id:secret", token_url, Some("s")).unwrap(),
+    )
+}
+
+fn jwt_bearer(token_uri: &str) -> crate::mint::Minter {
+    let sa = serde_json::json!({
+        "client_email": "svc@proj.iam.gserviceaccount.com",
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
+        "token_uri": token_uri,
+    })
+    .to_string();
+    crate::mint::Minter::JwtBearer(Box::new(
+        crate::mint::jwt_bearer::build(&sa, None, None).unwrap(),
+    ))
+}
+
+/// L1: a client-credentials token minted over a plaintext loopback token endpoint (config admits
+/// it for a private/loopback host) must be presentable over that same plaintext network.
 #[test]
-fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
+fn a_token_minted_over_a_loopback_http_endpoint_is_presentable_over_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        !minted_requires_secure(client_credentials("http://127.0.0.1:9/token"), false),
+        "a token minted over a plaintext loopback endpoint is sealed require_secure, so the \
+         connector refuses to present it to the plaintext upstream (AuthRefused)"
+    );
+}
+
+/// The 1.6.0 anti-downgrade stands: a token an https endpoint minted never goes out over
+/// plaintext.
+#[test]
+fn a_token_minted_over_https_still_refuses_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        minted_requires_secure(client_credentials("https://127.0.0.1:9/token"), true),
+        "a token minted over https must require a secured connection"
+    );
+}
+
+/// L1 for jwt-bearer: the service account's plaintext loopback `token_uri` mints a token
+/// presentable over plaintext.
+#[test]
+fn a_jwt_bearer_token_minted_over_a_loopback_http_token_uri_is_presentable_over_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        !minted_requires_secure(jwt_bearer("http://127.0.0.1:9/token"), false),
+        "a jwt-bearer token minted over a plaintext loopback token_uri must be presentable over \
+         plaintext"
+    );
+}
+
+/// jwt-bearer over an https `token_uri`: its token still refuses plaintext.
+#[test]
+fn a_jwt_bearer_token_minted_over_https_still_refuses_plaintext() {
+    let _case = CASE.lock().unwrap();
+    assert!(
+        minted_requires_secure(jwt_bearer("https://127.0.0.1:9/token"), true),
+        "a jwt-bearer token minted over https must require a secured connection"
+    );
+}
+
+/// The production door with one client-credentials binding opened over a plaintext loopback
+/// token endpoint, and a driver ticket of the real dispatcher.
+fn bound_driver() -> (HostedWire, Ticket) {
     use busbar_contract::abi::auth::{OpenOutboundIn, OpenOutboundOut};
     use busbar_contract::abi::mechanism::call::{
         AbiStr, Blob, BLOB_JSON, BLOB_OCTETS, BLOB_SECRET,
     };
     use busbar_contract::abi::sdk::test_support::zeroed;
 
-    let _case = CASE.lock().unwrap();
     reset_script(false, &[]);
     let hosted = host_wire_from(driving_bridge::MACRO_DOOR);
     let (style, cred) = (
@@ -1149,17 +1194,35 @@ fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
         Outcome::Ready,
         "the client-credentials binding opens"
     );
-    let (d, p) = (&hosted._dispatcher, &hosted._plugin);
-    let driver = d.driver(p, 0).expect("a driver ticket");
-    let tick = |now: u64| {
-        d.tick(p, driver, now)
-            .wait(std::time::Duration::from_secs(10))
-            .expect("the tick settles")
-            .frame
-            .expect("the tick's frame")
-            .out
-            .next_tick_ns
-    };
+    let driver = hosted
+        ._dispatcher
+        .driver(&hosted._plugin, 0)
+        .expect("a driver ticket");
+    (hosted, driver)
+}
+
+/// A TICK of `driver` at `now` through the real worker; its frame's next tick.
+fn tick_at(hosted: &HostedWire, driver: Ticket, now: u64) -> u64 {
+    hosted
+        ._dispatcher
+        .tick(&hosted._plugin, driver, now)
+        .wait(std::time::Duration::from_secs(10))
+        .expect("the tick settles")
+        .frame
+        .expect("the tick's frame")
+        .out
+        .next_tick_ns
+}
+
+/// L2, through the real worker: a `tick` that lands while the token reply's read is PENDING is a
+/// kept cycle (worker.rs, `Action::Start` on a driver entry: something is held, so
+/// `held.enter(ticket, kept_cycle = true)`). The mint must not fail there: the reply that has
+/// landed is read by the `drive` its wake brings.
+#[test]
+fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
+    let _case = CASE.lock().unwrap();
+    let (hosted, driver) = bound_driver();
+    let tick = |now: u64| tick_at(&hosted, driver, now);
     let poll = crate::mint::IN_FLIGHT_POLL_NS;
 
     let t1 = 1_000;
@@ -1197,4 +1260,31 @@ fn a_tick_while_the_token_read_pends_does_not_fault_the_mint() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+/// A tick that leaves a pending read to its drive still judges the mint deadline: a token reply
+/// that never lands fails the mint at [`crate::mint::MINT_DEADLINE_SECS`], and the retry is due
+/// [`crate::mint::MIN_SLEEP_SECS`] on.
+#[test]
+fn a_tick_still_fails_a_pending_mint_at_its_deadline() {
+    let _case = CASE.lock().unwrap();
+    let (hosted, driver) = bound_driver();
+    let poll = crate::mint::IN_FLIGHT_POLL_NS;
+    let t1 = 1_000;
+    assert_eq!(
+        tick_at(&hosted, driver, t1),
+        t1 + poll,
+        "the token request went out and its reply's read pends"
+    );
+    assert_eq!(
+        tick_at(&hosted, driver, t1 + poll),
+        t1 + 2 * poll,
+        "before the deadline the tick only polls"
+    );
+    let late = t1 + crate::mint::MINT_DEADLINE_SECS * NS;
+    assert_eq!(
+        tick_at(&hosted, driver, late),
+        late + crate::mint::MIN_SLEEP_SECS * NS,
+        "at the deadline the tick fails the mint and schedules the retry"
+    );
 }

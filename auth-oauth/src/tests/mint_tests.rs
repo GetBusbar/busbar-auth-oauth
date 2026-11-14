@@ -179,17 +179,17 @@ fn next_refresh_never_sleeps_past_a_live_token_expiry() {
 
 #[test]
 fn a_cached_token_is_redacted_in_debug() {
-    let (t, invalid) = CachedToken::new(Zeroizing::new("super-secret-token".to_string()), 5);
+    let (t, invalid) = CachedToken::new(Zeroizing::new("super-secret-token".to_string()), 5, true);
     assert!(!invalid);
     assert!(!format!("{t:?}").contains("super-secret-token"));
 }
 
 #[test]
 fn a_cached_token_omits_the_header_for_bytes_invalid_in_a_header_value() {
-    let (t, invalid) = CachedToken::new(Zeroizing::new("tok\r\nen".to_string()), 5);
+    let (t, invalid) = CachedToken::new(Zeroizing::new("tok\r\nen".to_string()), 5, true);
     assert!(invalid);
     assert!(t.header().is_none());
-    let (t, invalid) = CachedToken::new(Zeroizing::new(String::new()), 0);
+    let (t, invalid) = CachedToken::new(Zeroizing::new(String::new()), 0, true);
     assert!(
         !invalid,
         "the pre-first-mint sentinel is not a reportable token"
@@ -203,12 +203,13 @@ fn a_cached_token_omits_the_header_for_bytes_invalid_in_a_header_value() {
 #[test]
 fn a_refused_or_malformed_response_is_named_in_1_5_5_words() {
     let long = "x".repeat(500);
-    let e = parse_response(401, long.as_bytes(), 0).unwrap_err();
+    let e = parse_response(401, long.as_bytes(), 0, true).unwrap_err();
     assert_eq!(e, "token endpoint returned 401 Unauthorized");
-    let e = parse_response(400, br#"{"error":"invalid_client","x":"SECRETX"}"#, 0).unwrap_err();
+    let e =
+        parse_response(400, br#"{"error":"invalid_client","x":"SECRETX"}"#, 0, true).unwrap_err();
     assert!(e.contains("invalid_client"), "{e}");
     assert!(!e.contains("SECRETX"), "{e}");
-    let e = parse_response(400, b"SECRETY", 0).unwrap_err();
+    let e = parse_response(400, b"SECRETY", 0, true).unwrap_err();
     assert!(!e.contains("SECRETY"), "{e}");
 
     for body in [
@@ -216,12 +217,18 @@ fn a_refused_or_malformed_response_is_named_in_1_5_5_words() {
         format!(r#"{{"error":"{}"}}"#, "SECRETZ".repeat(10)),
         r#"{"error":{"a":"SECRETZ"}}"#.to_string(),
     ] {
-        let e = parse_response(400, body.as_bytes(), 0).unwrap_err();
+        let e = parse_response(400, body.as_bytes(), 0, true).unwrap_err();
         assert!(!e.contains("SECRETZ"), "{e}");
     }
-    let e = parse_response(200, b"not json", 0).unwrap_err();
+    let e = parse_response(200, b"not json", 0, true).unwrap_err();
     assert!(e.starts_with("token response JSON invalid: "), "{e}");
-    let (t, _) = parse_response(200, br#"{"access_token":"a","expires_in":"7200"}"#, 10).unwrap();
+    let (t, _) = parse_response(
+        200,
+        br#"{"access_token":"a","expires_in":"7200"}"#,
+        10,
+        true,
+    )
+    .unwrap();
     assert_eq!(t.expires_at, 7210);
     assert_eq!(
         t.header().map(crate::test_support::bearer_text).as_deref(),
@@ -242,7 +249,7 @@ fn token_response_tolerates_expires_in_as_number_string_or_absent() {
         (r#"{"access_token":"a","expires_in":0.9}"#, 0),
         (r#"{"access_token":"a","expires_in":"3600.9"}"#, 3600),
     ] {
-        let (t, _) = parse_response(200, body.as_bytes(), 0).unwrap();
+        let (t, _) = parse_response(200, body.as_bytes(), 0, true).unwrap();
         assert_eq!(t.expires_at, want, "{body}");
     }
 }
@@ -252,9 +259,9 @@ fn token_response_preserves_exact_integer_expiry_and_saturates_the_deadline() {
     for ttl in [0, 1, 9_007_199_254_740_993, u64::MAX] {
         for literal in [ttl.to_string(), format!("\"{ttl}\"")] {
             let body = format!(r#"{{"access_token":"a","expires_in":{literal}}}"#);
-            let (token, _) = parse_response(200, body.as_bytes(), 0).unwrap();
+            let (token, _) = parse_response(200, body.as_bytes(), 0, true).unwrap();
             assert_eq!(token.expires_at, ttl, "{body}");
-            let (token, _) = parse_response(200, body.as_bytes(), 10).unwrap();
+            let (token, _) = parse_response(200, body.as_bytes(), 10, true).unwrap();
             assert_eq!(token.expires_at, ttl.saturating_add(10), "{body}");
         }
     }
@@ -279,7 +286,7 @@ fn token_response_refuses_an_expires_in_that_is_not_a_non_negative_number() {
         r#"{"access_token":"a","expires_in":{}}"#,
         r#"{"access_token":"a","expires_in":{"$serde_json::private::Number":"3600.0"}}"#,
     ] {
-        let e = parse_response(200, body.as_bytes(), 0)
+        let e = parse_response(200, body.as_bytes(), 0, true)
             .err()
             .unwrap_or_else(|| panic!("{body} minted a token"));
         assert!(
@@ -308,7 +315,7 @@ fn an_escaped_access_token_is_read_into_one_wiped_buffer_never_by_the_decoder() 
         read.capacity() <= body.len(),
         "sized once to the escaped length"
     );
-    let (t, invalid) = parse_response(200, body.as_bytes(), 0).expect("a minted token");
+    let (t, invalid) = parse_response(200, body.as_bytes(), 0, true).expect("a minted token");
     assert!(!invalid);
     assert_eq!(
         t.header().map(crate::test_support::bearer_text).as_deref(),
@@ -320,12 +327,12 @@ fn an_escaped_access_token_is_read_into_one_wiped_buffer_never_by_the_decoder() 
     assert_eq!(access_token(nested).expect("the token").as_str(), "yes\n");
 
     assert_eq!(
-        parse_response(200, br#"{"access_token":1}"#, 0).unwrap_err(),
+        parse_response(200, br#"{"access_token":1}"#, 0, true).unwrap_err(),
         "token response JSON invalid: a field is missing or has the wrong type (the decoder's \
          text is withheld)"
     );
 
-    let e = parse_response(200, br#"{"expires_in":60}"#, 0).unwrap_err();
+    let e = parse_response(200, br#"{"expires_in":60}"#, 0, true).unwrap_err();
     assert!(e.contains("missing field `access_token`"), "{e}");
 }
 
@@ -342,7 +349,7 @@ fn the_first_tick_mints_and_the_request_path_presents_it() {
         format!("Refuse({NO_TOKEN:?})"),
         "nothing minted yet: refuse locally rather than sending an anonymous request"
     );
-    let (due, report) = m.tick(1_000, now_epoch(), Some(&w));
+    let (due, report) = m.tick(1_000, now_epoch(), Some(&w), true);
     assert_eq!(report, Some(Report::Minted));
     assert!(m.is_ready());
     assert_eq!(m.read(now_epoch(), seen), "Header(\"Bearer tok-1\")");
@@ -363,7 +370,7 @@ fn a_huge_expires_in_schedules_no_overflowed_refresh() {
     let w = Scripted::default();
     w.ok(r#"{"access_token":"tok","expires_in":100000000000}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, report) = m.tick(1_000, now_epoch(), Some(&w));
+    let (due, report) = m.tick(1_000, now_epoch(), Some(&w), true);
     assert_eq!(report, Some(Report::Minted));
     assert_eq!(m.read(now_epoch(), seen), "Header(\"Bearer tok\")");
     assert_eq!(
@@ -384,8 +391,11 @@ fn a_pending_read_is_finished_on_a_later_tick() {
         Step::Done,
     ]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    assert_eq!(m.tick(0, now_epoch(), Some(&w)), (IN_FLIGHT_POLL_NS, None));
-    let (_, report) = m.tick(IN_FLIGHT_POLL_NS, now_epoch(), Some(&w));
+    assert_eq!(
+        m.tick(0, now_epoch(), Some(&w), true),
+        (IN_FLIGHT_POLL_NS, None)
+    );
+    let (_, report) = m.tick(IN_FLIGHT_POLL_NS, now_epoch(), Some(&w), true);
     assert_eq!(report, Some(Report::Minted));
 }
 
@@ -403,7 +413,7 @@ fn a_response_body_over_the_cap_is_refused() {
     steps.push(Step::Done);
     w.push(steps);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (_, report) = m.tick(0, now_epoch(), Some(&w));
+    let (_, report) = m.tick(0, now_epoch(), Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -421,7 +431,7 @@ fn a_dropped_or_refused_exchange_is_a_failure() {
     let w = Scripted::default();
     w.push(vec![Step::Head(200), Step::Fail(ConnError::Closed)]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, report) = m.tick(0, now_epoch(), Some(&w));
+    let (due, report) = m.tick(0, now_epoch(), Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -432,7 +442,7 @@ fn a_dropped_or_refused_exchange_is_a_failure() {
     );
     assert_eq!(due, MIN_SLEEP_SECS * S, "a failure retries at MIN_SLEEP");
     w.refuse(ConnError::Refused);
-    let (_, report) = m.tick(due, now_epoch(), Some(&w));
+    let (_, report) = m.tick(due, now_epoch(), Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -455,7 +465,7 @@ fn a_close_before_the_terminal_piece_is_an_outage() {
         Step::Fail(ConnError::Closed),
     ]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (_, report) = m.tick(0, now_epoch(), Some(&w));
+    let (_, report) = m.tick(0, now_epoch(), Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -474,8 +484,8 @@ fn an_exchange_past_the_mint_deadline_is_abandoned() {
     let w = Scripted::default();
     w.push(vec![Step::Pending, Step::Pending]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    m.tick(0, now_epoch(), Some(&w));
-    let (_, report) = m.tick(MINT_DEADLINE_SECS * S, now_epoch(), Some(&w));
+    m.tick(0, now_epoch(), Some(&w), true);
+    let (_, report) = m.tick(MINT_DEADLINE_SECS * S, now_epoch(), Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -494,7 +504,7 @@ fn an_empty_token_is_a_failure_not_a_token() {
     w.ok(r#"{"access_token":""}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     assert_eq!(
-        m.tick(0, now_epoch(), Some(&w)),
+        m.tick(0, now_epoch(), Some(&w), true),
         (MIN_SLEEP_SECS * S, Some(Report::EmptyToken))
     );
     assert!(!m.is_ready());
@@ -531,7 +541,7 @@ fn a_short_lived_exchanged_token_is_not_exchanged_again_before_the_floor() {
         "Wait",
         "no token yet: the exchange is armed"
     );
-    assert_eq!(cell.tick(0, wall, Some(&w)).1, Some(Report::Minted));
+    assert_eq!(cell.tick(0, wall, Some(&w), true).1, Some(Report::Minted));
     assert_eq!(cell.read(wall, seen), "Header(\"Bearer one\")");
     assert_eq!(
         cell.read(wall + 1, seen),
@@ -539,14 +549,15 @@ fn a_short_lived_exchanged_token_is_not_exchanged_again_before_the_floor() {
         "expired: never presented"
     );
     assert_eq!(
-        cell.tick(S, wall + 1, Some(&w)),
+        cell.tick(S, wall + 1, Some(&w), true),
         (MIN_MINT_INTERVAL_SECS * S, None),
         "the request armed the next exchange no sooner than the floor"
     );
     assert_eq!(w.sent.lock().unwrap().len(), 1);
     w.ok(r#"{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"two","token_type":"Bearer","expires_in":1}"#);
     assert_eq!(
-        cell.tick(MIN_MINT_INTERVAL_SECS * S, wall + 5, Some(&w)).1,
+        cell.tick(MIN_MINT_INTERVAL_SECS * S, wall + 5, Some(&w), true)
+            .1,
         Some(Report::Minted)
     );
     assert_eq!(cell.read(wall + 5, seen), "Header(\"Bearer two\")");
@@ -557,7 +568,7 @@ fn a_short_lived_exchanged_token_is_not_exchanged_again_before_the_floor() {
         r#"{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"three","token_type":"Bearer","expires_in":3}"#,
     );
     assert_eq!(cell.read(wall, seen), "Wait");
-    assert_eq!(cell.tick(0, wall, Some(&w)).1, Some(Report::Minted));
+    assert_eq!(cell.tick(0, wall, Some(&w), true).1, Some(Report::Minted));
     assert_eq!(
         cell.read(wall + 2, seen),
         "Header(\"Bearer three\")",
@@ -577,7 +588,7 @@ fn an_expired_token_is_never_presented_and_a_failed_refresh_fails_the_call_close
     let w = Scripted::default();
     w.ok(r#"{"access_token":"old","expires_in":60}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, _) = m.tick(0, wall, Some(&w));
+    let (due, _) = m.tick(0, wall, Some(&w), true);
     assert_eq!(
         due,
         30 * S,
@@ -591,7 +602,7 @@ fn an_expired_token_is_never_presented_and_a_failed_refresh_fails_the_call_close
     );
     assert!(!m.presents(later), "an expired token is not ready");
     w.push(vec![Step::Head(500), Step::Body(b"down".to_vec(), true)]);
-    let (due, report) = m.tick(MIN_MINT_INTERVAL_SECS * S, wall, Some(&w));
+    let (due, report) = m.tick(MIN_MINT_INTERVAL_SECS * S, wall, Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -602,7 +613,7 @@ fn an_expired_token_is_never_presented_and_a_failed_refresh_fails_the_call_close
     assert_eq!(due, (MIN_MINT_INTERVAL_SECS + MIN_SLEEP_SECS) * S);
     assert_eq!(m.read(later, seen), format!("Refuse({EXPIRED:?})"));
     assert_eq!(
-        m.tick(due - 1, wall, Some(&w)),
+        m.tick(due - 1, wall, Some(&w), true),
         (due, None),
         "the failed refresh keeps its back-off: a refused call does not bring it forward"
     );
@@ -613,7 +624,7 @@ fn an_expired_token_is_never_presented_and_a_failed_refresh_fails_the_call_close
         "not yet expired: served even while refreshes fail"
     );
     w.ok(r#"{"access_token":"new","expires_in":3600}"#);
-    assert_eq!(m.tick(due, wall, Some(&w)).1, Some(Report::Minted));
+    assert_eq!(m.tick(due, wall, Some(&w), true).1, Some(Report::Minted));
     assert_eq!(m.read(later - 1, seen), "Header(\"Bearer new\")");
 }
 
@@ -627,14 +638,14 @@ fn a_token_expired_across_a_host_suspend_is_refreshed_at_once_not_presented() {
     w.ok(r#"{"access_token":"stale","expires_in":3600}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     let wall = now_epoch();
-    let (due, _) = m.tick(0, wall, Some(&w));
+    let (due, _) = m.tick(0, wall, Some(&w), true);
     assert_eq!(due, (3600 - REFRESH_SKEW_SECS) * S);
     let resumed = wall + 7200;
     assert_eq!(m.read(resumed, seen), "Wait");
     w.ok(r#"{"access_token":"fresh","expires_in":3600}"#);
     let tick_clock = 60 * S;
     assert_eq!(
-        m.tick(tick_clock, resumed, Some(&w)).1,
+        m.tick(tick_clock, resumed, Some(&w), true).1,
         Some(Report::Minted),
         "the brought-forward refresh is due at once"
     );
@@ -672,7 +683,7 @@ fn a_token_of_a_second_or_two_is_reminted_no_more_often_than_the_floor() {
     w.ok(r#"{"access_token":"brief","token_type":"Bearer","expires_in":1}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     let wall = now_epoch();
-    let (due, report) = m.tick(0, wall, Some(&w));
+    let (due, report) = m.tick(0, wall, Some(&w), true);
     assert_eq!(report, Some(Report::Minted), "a 1 s token still mints");
     assert_eq!(due, MIN_MINT_INTERVAL_SECS * S, "not once a second");
     assert_eq!(
@@ -682,14 +693,15 @@ fn a_token_of_a_second_or_two_is_reminted_no_more_often_than_the_floor() {
     );
     assert_eq!(m.read(wall + 1, seen), "Wait", "expired: never presented");
     assert_eq!(
-        m.tick(S, wall + 1, Some(&w)),
+        m.tick(S, wall + 1, Some(&w), true),
         (MIN_MINT_INTERVAL_SECS * S, None),
         "a call after expiry does not bring the mint before the floor"
     );
     assert_eq!(w.sent.lock().unwrap().len(), 1);
     w.ok(r#"{"access_token":"next","token_type":"Bearer","expires_in":1}"#);
     assert_eq!(
-        m.tick(MIN_MINT_INTERVAL_SECS * S, wall + 5, Some(&w)).1,
+        m.tick(MIN_MINT_INTERVAL_SECS * S, wall + 5, Some(&w), true)
+            .1,
         Some(Report::Minted)
     );
     assert_eq!(m.read(wall + 5, seen), "Header(\"Bearer next\")");
@@ -705,7 +717,7 @@ fn a_reply_code_past_sixteen_bits_is_a_failure_not_a_token() {
         Step::Body(br#"{"access_token":"t","expires_in":3600}"#.to_vec(), true),
     ]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (_, report) = m.tick(0, now_epoch(), Some(&w));
+    let (_, report) = m.tick(0, now_epoch(), Some(&w), true);
     assert_eq!(
         report,
         Some(Report::MintFailed(
@@ -730,10 +742,10 @@ fn the_lossy_body_is_one_exactly_sized_string() {
 #[test]
 fn no_granted_need_mints_nothing() {
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, report) = m.tick(0, now_epoch(), None);
+    let (due, report) = m.tick(0, now_epoch(), None, true);
     assert!(matches!(report, Some(Report::MintFailed(_))));
     assert_eq!(due, MIN_SLEEP_SECS * S);
-    assert_eq!(m.tick(1, now_epoch(), None), (due, None));
+    assert_eq!(m.tick(1, now_epoch(), None, true), (due, None));
 }
 
 /// THE TOKEN ENDPOINT NEEDS ARE DECLARED IN THE `provider` EGRESS CLASS (commit 580ceb9): the
@@ -764,7 +776,7 @@ fn a_redirecting_token_endpoint_fails_the_mint() {
         ]);
         w.ok(r#"{"access_token":"never-asked-for","expires_in":3600}"#);
         let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-        let (_, report) = m.tick(0, now_epoch(), Some(&w));
+        let (_, report) = m.tick(0, now_epoch(), Some(&w), true);
         assert_eq!(
             report,
             Some(Report::MintFailed(format!(
@@ -812,7 +824,10 @@ fn an_exchange_in_flight_reserves_no_buffer_the_size_of_the_cap() {
         Step::Body(br#""t"}"#.to_vec(), true),
     ]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    assert_eq!(m.tick(0, now_epoch(), Some(&w)), (IN_FLIGHT_POLL_NS, None));
+    assert_eq!(
+        m.tick(0, now_epoch(), Some(&w), true),
+        (IN_FLIGHT_POLL_NS, None)
+    );
     let held = match &*m.attempt.lock().unwrap() {
         Attempt::InFlight { body, .. } => body.capacity(),
         Attempt::Idle { .. } | Attempt::Opening { .. } => panic!("the exchange is in flight"),
@@ -821,13 +836,16 @@ fn an_exchange_in_flight_reserves_no_buffer_the_size_of_the_cap() {
         held <= READ_BUF_BYTES,
         "an in-flight exchange holds {held} bytes for a {DEFAULT_MAX_RESPONSE_BYTES}-byte cap"
     );
-    let (_, report) = m.tick(IN_FLIGHT_POLL_NS, now_epoch(), Some(&w));
+    let (_, report) = m.tick(IN_FLIGHT_POLL_NS, now_epoch(), Some(&w), true);
     assert_eq!(report, Some(Report::Minted), "the body still reads whole");
 
     let w = Scripted::default();
     w.ok(r#"{"access_token":"t","expires_in":3600}"#);
     let m = Minted::new(client_credentials(), usize::MAX);
-    assert_eq!(m.tick(0, now_epoch(), Some(&w)).1, Some(Report::Minted));
+    assert_eq!(
+        m.tick(0, now_epoch(), Some(&w), true).1,
+        Some(Report::Minted)
+    );
 }
 
 /// AN ON-DEMAND READ NEVER PRESENTS A TOKEN SNAPSHOTTED BEFORE THE EXCHANGE LANDED: a read racing
@@ -855,7 +873,7 @@ fn an_on_demand_read_racing_the_exchange_never_presents_nothing() {
         let reader = threads.spawn(|| cell.read(now_epoch(), seen));
 
         arrived.recv().unwrap();
-        let report = cell.tick(1_000, now_epoch(), Some(&wire)).1;
+        let report = cell.tick(1_000, now_epoch(), Some(&wire), true).1;
         release.send(()).unwrap();
         assert_eq!(report, Some(Report::Minted));
         reader.join().unwrap()
@@ -880,7 +898,7 @@ fn no_mint_without_a_plausible_wall_clock() {
             )),
             DEFAULT_MAX_RESPONSE_BYTES,
         );
-        let (due, report) = m.tick(0, wall, Some(&w));
+        let (due, report) = m.tick(0, wall, Some(&w), true);
         assert!(
             matches!(&report, Some(Report::MintFailed(e)) if e.contains("wall clock")),
             "{wall}: {report:?}"
@@ -890,7 +908,7 @@ fn no_mint_without_a_plausible_wall_clock() {
             "{wall}: nothing was sent"
         );
         assert_eq!(due, MIN_SLEEP_SECS * S, "{wall}: it retries on schedule");
-        let (_, report) = m.tick(due, 1_767_225_600, Some(&w));
+        let (_, report) = m.tick(due, 1_767_225_600, Some(&w), true);
         assert_eq!(
             report,
             Some(Report::Minted),
@@ -905,9 +923,9 @@ fn each_failed_exchange_arm_is_named_and_judged_outage_or_not() {
         let w = Scripted::default();
         setup(&w);
         let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-        let (_, mut report) = m.tick(0, now_epoch(), Some(&w));
+        let (_, mut report) = m.tick(0, now_epoch(), Some(&w), true);
         if let Some(at) = later {
-            report = m.tick(at, now_epoch(), Some(&w)).1;
+            report = m.tick(at, now_epoch(), Some(&w), true).1;
         }
         let Some(Report::MintFailed(e)) = report else {
             panic!("a failed mint: {report:?}")
@@ -958,7 +976,7 @@ fn an_already_expired_token_is_a_failed_mint() {
     let w = Scripted::default();
     w.ok(r#"{"access_token":"stale","token_type":"Bearer","expires_in":0}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, report) = m.tick(0, now_epoch(), Some(&w));
+    let (due, report) = m.tick(0, now_epoch(), Some(&w), true);
     assert!(
         matches!(&report, Some(Report::MintFailed(e)) if e.contains("expires_in")),
         "{report:?}"
@@ -976,7 +994,7 @@ fn a_huge_expires_in_refreshes_within_24_hours() {
             r#"{{"access_token":"tok","token_type":"Bearer","expires_in":{expires_in}}}"#
         ));
         let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-        let (due, report) = m.tick(1_000, now_epoch(), Some(&w));
+        let (due, report) = m.tick(1_000, now_epoch(), Some(&w), true);
         assert_eq!(report, Some(Report::Minted), "{expires_in}");
         assert_eq!(
             due,
@@ -1029,7 +1047,7 @@ fn a_reply_that_never_ends_is_bounded_in_one_tick() {
         ..Endless::default()
     };
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (_, report) = m.tick(0, now_epoch(), Some(&clocked));
+    let (_, report) = m.tick(0, now_epoch(), Some(&clocked), true);
     assert!(
         matches!(&report, Some(Report::MintFailed(e)) if e.contains("mint deadline")),
         "{report:?}"
@@ -1041,7 +1059,7 @@ fn a_reply_that_never_ends_is_bounded_in_one_tick() {
 
     let bare = Endless::default();
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, report) = m.tick(0, now_epoch(), Some(&bare));
+    let (due, report) = m.tick(0, now_epoch(), Some(&bare), true);
     assert_eq!((due, report), (IN_FLIGHT_POLL_NS, None), "it yields");
     assert!(
         bare.reads.load(Ordering::Acquire) <= 10_000,
@@ -1057,7 +1075,7 @@ fn escaped_member_names_mint_the_exact_token_and_keep_error_redaction() {
     wire.ok(r#"{"access\u005ftoken":"a\/b\u00e9","expires_in":3600}"#);
     let cell = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     assert_eq!(
-        cell.tick(0, now_epoch(), Some(&wire)).1,
+        cell.tick(0, now_epoch(), Some(&wire), true).1,
         Some(Report::Minted)
     );
     assert_eq!(cell.read(now_epoch(), seen), "Header(\"Bearer a/bé\")");
@@ -1066,6 +1084,7 @@ fn escaped_member_names_mint_the_exact_token_and_keep_error_redaction() {
         400,
         br#"{"err\u006fr":"invalid_client","error_description":"never-echo-me"}"#,
         0,
+        true,
     )
     .unwrap_err();
     assert!(reason.contains("invalid_client"));
@@ -1089,7 +1108,7 @@ fn invalid_surrogate_pairs_never_become_a_different_minted_token() {
         let cell = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
         assert!(
             matches!(
-                cell.tick(0, now_epoch(), Some(&wire)).1,
+                cell.tick(0, now_epoch(), Some(&wire), true).1,
                 Some(Report::MintFailed(_))
             ),
             "invalid surrogate was minted: {escaped}"
@@ -1103,7 +1122,7 @@ fn invalid_surrogate_pairs_never_become_a_different_minted_token() {
         (r"\uD83D\uDE00", "😀"),
     ] {
         let body = format!(r#"{{"access_token":"{escaped}","expires_in":3600}}"#);
-        let (token, invalid) = parse_response(200, body.as_bytes(), 0).unwrap();
+        let (token, invalid) = parse_response(200, body.as_bytes(), 0, true).unwrap();
         assert!(!invalid);
         assert_eq!(
             seen(Read::Header(token.header().unwrap())),
@@ -1126,7 +1145,7 @@ fn response_cap_accepts_exact_length_and_refuses_the_next_byte_across_chunks() {
         steps.push(Step::Done);
         wire.push(steps);
         let cell = Minted::new(client_credentials(), CAP);
-        let report = cell.tick(0, now_epoch(), Some(&wire)).1;
+        let report = cell.tick(0, now_epoch(), Some(&wire), true).1;
         if accepted {
             assert_eq!(report, Some(Report::Minted));
             assert_eq!(cell.read(now_epoch(), seen), "Header(\"Bearer exact-cap\")");
@@ -1160,7 +1179,7 @@ fn a_closed_token_response_needs_its_protocol_end_and_a_head() {
         wire.push(steps);
         let cell = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
         assert!(matches!(
-            cell.tick(0, now_epoch(), Some(&wire)).1,
+            cell.tick(0, now_epoch(), Some(&wire), true).1,
             Some(Report::MintFailed(_))
         ));
         assert!(!cell.is_ready());
@@ -1181,7 +1200,7 @@ fn a_closed_token_response_needs_its_protocol_end_and_a_head() {
     ]);
     let cell = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     assert_eq!(
-        cell.tick(0, now_epoch(), Some(&wire)).1,
+        cell.tick(0, now_epoch(), Some(&wire), true).1,
         Some(Report::Minted)
     );
     assert_eq!(cell.read(now_epoch(), seen), "Header(\"Bearer ended\")");
@@ -1193,8 +1212,13 @@ fn a_closed_token_response_needs_its_protocol_end_and_a_head() {
 /// leaves the token as issued, and an error body is still read for its status line.
 #[test]
 fn a_byte_that_is_not_utf8_never_becomes_part_of_a_minted_token() {
-    let (_, invalid) =
-        parse_response(200, b"{\"access_token\":\"a\xffb\",\"expires_in\":3600}", 0).unwrap();
+    let (_, invalid) = parse_response(
+        200,
+        b"{\"access_token\":\"a\xffb\",\"expires_in\":3600}",
+        0,
+        true,
+    )
+    .unwrap();
     assert!(invalid, "a replaced byte in the token is not presented");
     let w = Scripted::default();
     w.push(vec![
@@ -1206,7 +1230,7 @@ fn a_byte_that_is_not_utf8_never_becomes_part_of_a_minted_token() {
     ]);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     assert_eq!(
-        m.tick(0, now_epoch(), Some(&w)).1,
+        m.tick(0, now_epoch(), Some(&w), true).1,
         Some(Report::TokenInvalidBytes)
     );
     assert!(!m.is_ready(), "nothing was stored");
@@ -1214,6 +1238,7 @@ fn a_byte_that_is_not_utf8_never_becomes_part_of_a_minted_token() {
         200,
         b"{\"access_token\":\"t\",\"note\":\"caf\xe9\",\"expires_in\":3600}",
         0,
+        true,
     )
     .unwrap();
     assert!(!invalid, "a bad byte outside the token leaves it as issued");
@@ -1225,12 +1250,13 @@ fn a_byte_that_is_not_utf8_never_becomes_part_of_a_minted_token() {
         200,
         "{\"access_token\":\"a\u{FFFD}b\",\"expires_in\":3600}".as_bytes(),
         0,
+        true,
     )
     .unwrap();
     assert!(!invalid, "a U+FFFD the endpoint sent is its token");
     assert!(t.header().is_some());
     assert_eq!(
-        parse_response(503, b"\xff", 0).err().as_deref(),
+        parse_response(503, b"\xff", 0, true).err().as_deref(),
         Some("token endpoint returned 503 Service Unavailable")
     );
 }
@@ -1312,7 +1338,7 @@ fn a_clock_that_fails_mid_read_still_bounds_the_read_loop() {
     let w = ClockFailsMidRead::default();
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
     assert_eq!(
-        m.tick(0, now_epoch(), Some(&w)),
+        m.tick(0, now_epoch(), Some(&w), true),
         (IN_FLIGHT_POLL_NS, None),
         "the tick yields, the exchange still in flight"
     );
@@ -1330,7 +1356,7 @@ fn a_success_reply_that_is_no_token_response_is_unusable() {
             Step::Body(b"<html>a proxy page</html>".to_vec(), true),
         ]);
         let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-        let (_, report) = m.tick(0, now_epoch(), Some(&w));
+        let (_, report) = m.tick(0, now_epoch(), Some(&w), true);
         assert!(matches!(report, Some(Report::MintFailed(_))), "{report:?}");
         assert_eq!((m.unusable(), m.outage()), (unusable, false), "{status}");
     }
@@ -1343,7 +1369,10 @@ fn a_landed_token_keeps_none_of_the_replys_type_words() {
     let w = Scripted::default();
     w.ok(r#"{"access_token":"t","token_type":"Bearer","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","expires_in":3600}"#);
     let m = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    assert_eq!(m.tick(0, now_epoch(), Some(&w)).1, Some(Report::Minted));
+    assert_eq!(
+        m.tick(0, now_epoch(), Some(&w), true).1,
+        Some(Report::Minted)
+    );
     let held = m.current();
     assert_eq!(
         (
@@ -1373,7 +1402,7 @@ fn an_on_demand_read_inside_the_back_off_does_not_rearm_the_exchange() {
     );
     let now = now_epoch();
     assert!(matches!(
-        cell.tick(0, now, Some(&w)).1,
+        cell.tick(0, now, Some(&w), true).1,
         Some(Report::MintFailed(_))
     ));
     assert!(
@@ -1382,7 +1411,7 @@ fn an_on_demand_read_inside_the_back_off_does_not_rearm_the_exchange() {
     );
     assert_eq!(cell.read(now, seen), "Wait");
     assert_eq!(
-        cell.tick(1, now, Some(&w)),
+        cell.tick(1, now, Some(&w), true),
         (u64::MAX, None),
         "no exchange is re-armed inside the window"
     );
@@ -1390,7 +1419,7 @@ fn an_on_demand_read_inside_the_back_off_does_not_rearm_the_exchange() {
     assert_eq!(cell.read(now + MAX_BACKOFF_SECS, seen), "Wait");
     w.ok(r#"{"token_type":"Bearer","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"t","expires_in":3600}"#);
     assert_eq!(
-        cell.tick(2, now, Some(&w)).1,
+        cell.tick(2, now, Some(&w), true).1,
         Some(Report::Minted),
         "past the window a read re-arms the exchange"
     );
@@ -1403,7 +1432,7 @@ fn an_expired_token_waits_for_an_in_flight_refresh_without_starting_another() {
     let wire = Scripted::default();
     wire.ok(r#"{"access_token":"old","expires_in":60}"#);
     let cell = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    let (due, _) = cell.tick(0, wall, Some(&wire));
+    let (due, _) = cell.tick(0, wall, Some(&wire), true);
     wire.push(vec![
         Step::Pending,
         Step::Head(200),
@@ -1412,12 +1441,13 @@ fn an_expired_token_waits_for_an_in_flight_refresh_without_starting_another() {
             true,
         ),
     ]);
-    assert_eq!(cell.tick(due, wall + 60, Some(&wire)).1, None);
+    assert_eq!(cell.tick(due, wall + 60, Some(&wire), true).1, None);
     assert_eq!(cell.read(wall + 60, seen), "Wait");
     assert!(!cell.presents(wall + 60));
     assert_eq!(wire.sent.lock().unwrap().len(), 2);
     assert_eq!(
-        cell.tick(due + IN_FLIGHT_POLL_NS, wall + 60, Some(&wire)).1,
+        cell.tick(due + IN_FLIGHT_POLL_NS, wall + 60, Some(&wire), true)
+            .1,
         Some(Report::Minted)
     );
     assert_eq!(cell.read(wall + 60, seen), "Header(\"Bearer new\")");
@@ -1430,7 +1460,7 @@ fn pending_opening_keeps_the_request_and_original_deadline() {
     wire.refuse(ConnError::Pending);
     wire.ok(r#"{"access_token":"after-handshake","expires_in":3600}"#);
     let minted = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    assert_eq!(minted.tick(7, now_epoch(), Some(&wire)).1, None);
+    assert_eq!(minted.tick(7, now_epoch(), Some(&wire), true).1, None);
     let (request, sealed) = match &*minted.attempt.lock().unwrap() {
         Attempt::Opening {
             request,
@@ -1443,7 +1473,7 @@ fn pending_opening_keeps_the_request_and_original_deadline() {
         }
         _ => panic!("opening must remain pending"),
     };
-    assert_eq!(minted.tick(8, now_epoch(), None).1, None);
+    assert_eq!(minted.tick(8, now_epoch(), None, true).1, None);
     match &*minted.attempt.lock().unwrap() {
         Attempt::Opening {
             request: r,
@@ -1456,7 +1486,7 @@ fn pending_opening_keeps_the_request_and_original_deadline() {
         _ => panic!("opening must retain its request and sealed body"),
     }
     assert_eq!(
-        minted.tick(9, now_epoch(), Some(&wire)).1,
+        minted.tick(9, now_epoch(), Some(&wire), true).1,
         Some(Report::Minted)
     );
     assert_eq!(*wire.closed.lock().unwrap(), 1);
@@ -1464,9 +1494,9 @@ fn pending_opening_keeps_the_request_and_original_deadline() {
     let wire = Scripted::default();
     wire.refuse(ConnError::Pending);
     let minted = Minted::new(client_credentials(), DEFAULT_MAX_RESPONSE_BYTES);
-    assert_eq!(minted.tick(7, now_epoch(), Some(&wire)).1, None);
+    assert_eq!(minted.tick(7, now_epoch(), Some(&wire), true).1, None);
     let report = minted
-        .tick(7 + MINT_DEADLINE_SECS * NS, now_epoch(), None)
+        .tick(7 + MINT_DEADLINE_SECS * NS, now_epoch(), None, true)
         .1;
     assert!(matches!(report, Some(Report::MintFailed(_))));
     assert!(minted.outage());
@@ -1479,13 +1509,18 @@ fn pending_opening_keeps_the_request_and_original_deadline() {
 
 #[test]
 fn token_response_guarded_selection_rejects_duplicate_error_codes() {
-    let error =
-        parse_response(400, br#"{"error":"invalid_client","error":"CANARY"}"#, 0).unwrap_err();
+    let error = parse_response(
+        400,
+        br#"{"error":"invalid_client","error":"CANARY"}"#,
+        0,
+        true,
+    )
+    .unwrap_err();
     assert_eq!(error, "token endpoint returned 400 Bad Request");
     for body in [
         r#"{"access_token":"first","access\u005ftoken":"second"}"#,
         r#"{"access_token":"secret","ignored":"bad\q"}"#,
     ] {
-        assert!(parse_response(200, body.as_bytes(), 0).is_err());
+        assert!(parse_response(200, body.as_bytes(), 0, true).is_err());
     }
 }
