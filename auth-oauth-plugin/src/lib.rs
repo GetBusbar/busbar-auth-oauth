@@ -30,10 +30,6 @@ pub use busbar_auth_oauth::{door, MACRO_DOOR};
         clippy::allow_attributes_without_reason
     )
 )]
-#[expect(
-    unsafe_code,
-    reason = "the export macro emits the one no_mangle symbol"
-)]
 mod exported {
     busbar_contract::export_door!(busbar_auth_oauth::door);
 }
