@@ -78,6 +78,12 @@ pub(crate) fn validate_credential(credential: &str) -> Result<(), String> {
 }
 
 impl ClientCreds {
+    /// Whether the client secret, and so the tokens it mints, go out only on a secured connection
+    /// (the `token_url` is https).
+    pub(crate) fn secure(&self) -> bool {
+        self.client_secret.secure_required()
+    }
+
     /// The token request (RFC 6749 §4.4): the form as `serde_urlencoded` writes it, the client
     /// secret the chip's ([`FormBody`]), POSTed to `token_url`; `scope` only when one is set.
     pub(crate) fn request(&self) -> TokenRequest {
