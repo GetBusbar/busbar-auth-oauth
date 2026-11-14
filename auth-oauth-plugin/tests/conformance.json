@@ -68,7 +68,7 @@
       },
       {
         "style": "jwt-bearer",
-        "credential": "{\"type\": \"service_account\", \"client_email\": \"conformance@conformance.invalid\", \"private_key\": \"<generated at test time: a test-only RSA-2048 PKCS#8 key>\", \"token_uri\": \"https://oauth2.conformance.invalid/token\"}",
+        "credential": "{\"type\": \"service_account\", \"client_email\": \"conformance@conformance.invalid\", \"private_key\": \"<SYNTHETIC test-only key: auth-oauth/src/tests/test_credentials.rs puts it here at test time>\", \"token_uri\": \"https://oauth2.conformance.invalid/token\"}",
         "settings": {
           "token_uri": "https://oauth2.conformance.invalid/token",
           "scope": "https://www.googleapis.com/auth/cloud-platform"

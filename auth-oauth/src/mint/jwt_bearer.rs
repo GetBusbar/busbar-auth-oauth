@@ -71,10 +71,15 @@ pub(crate) fn build(
     subject: Option<&str>,
 ) -> Result<Signer, String> {
     let (sa, key) = parse_service_account(credential)?;
+    // busbar:expect(bp::into_alloc, reason = "config: a binding's signer takes its own copy of its settings once, when it is opened")
     let token_uri: Arc<str> = Arc::from(&*sa.token_uri);
     let secure = token_uri
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a binding's signer takes its own copy of its settings once, when it is opened"
+    )]
     let signer = Signer {
         key: key.require_secure_if(secure),
         issuer: sa.client_email,
@@ -102,7 +107,10 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
         serde_json::from_str(&sa_json).map_err(json_error("service-account JSON is invalid"))?;
     let key = private_key(&sa_json)?;
     let key = Cred::captured(pem_to_pkcs8_der(&key)?);
-    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's text is built once, when the credential is refused"
+    )]
     key.rsa_pkcs8_check()
         .map_err(|e| format!("service-account private_key is not a valid PKCS#8 RSA key: {e}"))?;
     Ok((sa, key))
@@ -120,7 +128,10 @@ pub(crate) fn private_key(json: &str) -> Result<Zeroizing<String>, String> {
     match crate::token_response::wiped_member(json, b"private_key") {
         Some(key) => Ok(key),
         None => {
-            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a refusal's text is built once, when the credential is refused"
+            )]
             let why = NOT_TEXT.to_string();
             Err(why)
         }
@@ -170,6 +181,7 @@ impl Signer {
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
         );
+        // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
         self.endpoint = Arc::from(endpoint);
         self
     }
@@ -241,7 +253,10 @@ fn write_claims(
         sub: subject,
     };
     if let Err(e) = serde_json::to_writer(out, &claims) {
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the failure's text is built once, when the claims cannot be written"
+        )]
         let why = format!("serializing JWT claims failed: {e}");
         return Err(why);
     }
@@ -264,10 +279,17 @@ fn write_claims(
 /// behind (auth material is zeroised).
 fn read_credential(credential: &str) -> Result<Zeroizing<String>, String> {
     if credential.trim_start().starts_with('{') {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: the credential's JSON is copied once into a buffer wiped on drop, when a binding is opened"
+        )]
         let owned = Zeroizing::new(credential.to_string());
         return Ok(owned);
     }
-    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's text is built once, when the credential is refused"
+    )]
     let why = "service-account JSON is invalid: the credential is not inline JSON (this plugin \
                opens no file: configure a key file as `api_key: {file: <path>}`, which the host \
                reads at config time and delivers as the service-account JSON)"
@@ -307,7 +329,10 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         busbar_contract::secure::append_str(&mut body, c.encode_utf8(&mut [0; 4]));
     }
     if body.is_empty() {
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the credential is refused"
+        )]
         let why = "service-account private_key is empty or not PEM-armored".to_string();
         return Err(why);
     }
@@ -330,7 +355,10 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
                 }
                 base64::DecodeError::InvalidPadding => "its `=` padding is absent or malformed",
             };
-            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a refusal's text is built once, when the credential is refused"
+            )]
             let refused = format!(
                 "service-account private_key base64 is invalid: {why}. (The offending byte and its \
                  offset are withheld deliberately: they are key material, and this message is \

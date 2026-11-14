@@ -229,7 +229,10 @@ impl CachedToken {
         if t.eq_ignore_ascii_case("bearer") {
             return None;
         }
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal's text is built once, on the mint's failure path"
+        )]
         let why = if t == "N_A" {
             "token endpoint returned token_type N_A: the exchange issued no bearer token (RFC \
              8693 §2.2.1); it is not presented"
@@ -251,7 +254,10 @@ impl CachedToken {
         if t == token_exchange::ACCESS_TOKEN_TYPE || t == token_exchange::JWT_TOKEN_TYPE {
             return None;
         }
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal's text is built once, on the mint's failure path"
+        )]
         let why = format!(
             "token endpoint returned issued_token_type {}, neither an access token nor a JWT (RFC \
              8693 §2.2.1); it is not presented",
@@ -274,7 +280,10 @@ fn shown(t: &str) -> Cow<'static, str> {
         && t.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/:".contains(&b));
     if plain {
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal's text is built once, on the mint's failure path"
+        )]
         let quoted = format!("`{t}`");
         Cow::Owned(quoted)
     } else {
@@ -342,7 +351,10 @@ pub(crate) fn access_token(json: &str) -> Result<Zeroizing<String>, String> {
     match wiped_member(json, b"access_token") {
         Some(token) => Ok(token),
         None => {
-            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal's text is built once, on the mint's failure path"
+            )]
             let why = "token response JSON invalid: a field is missing or has the wrong type (the \
                        decoder's text is withheld)"
                 .to_string();
@@ -403,7 +415,10 @@ pub(crate) fn parse_sealed(
     let replaced = std::str::from_utf8(body).is_err();
     let body = lossy_wiped(body);
     if !(200..300).contains(&status) {
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal's text is built once, on the mint's failure path"
+        )]
         let refused = match (http::StatusCode::from_u16(status), oauth_error_code(&body)) {
             (Ok(named), Some(code)) => {
                 format!("token endpoint returned {named}: {}", code.as_str())
@@ -794,7 +809,10 @@ impl Minted {
     /// while the cell backs off; `None` outside the window.
     pub(crate) fn backoff_reason(&self, now: u64) -> Option<String> {
         let (why, secs) = self.backoff(now)?;
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal's text is built once, on the failure path"
+        )]
         let reason = format!(
             "the RFC 8693 token exchange for this call's scope failed ({why}); it is not tried \
              again for {secs} s, and the call is refused rather than made unauthenticated"
@@ -810,7 +828,10 @@ impl Minted {
             return None;
         }
         let (why, secs) = self.backoff(now)?;
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal's text is built once, on the failure path"
+        )]
         let reason = format!(
             "the RFC 8693 token endpoint is down (an exchange for another scope failed: {why}); \
              no new scope is exchanged for {secs} s, and the call is refused rather than made \
@@ -840,7 +861,10 @@ impl Minted {
         if !self.on_demand {
             return;
         }
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the failure's text is kept once, on the failure path"
+        )]
         let kept = Some(why.to_string());
         *self
             .failure
@@ -979,7 +1003,10 @@ impl Minted {
                 return (due_ns, None);
             }
             let Some(_) = wire else {
-                // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the failure's text is built once, on the mint's failure path"
+                )]
                 return self.failed(
                     &mut ex,
                     now_ns,
@@ -991,7 +1018,10 @@ impl Minted {
                 );
             };
             if wall < WALL_FLOOR_SECS {
-                // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the failure's text is built once, on the mint's failure path"
+                )]
                 return self.failed(
                     &mut ex,
                     now_ns,
@@ -1012,7 +1042,10 @@ impl Minted {
             let body = match req.body.encoded() {
                 Ok(b) => b,
                 Err(r) => {
-                    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the failure's text is built once, on the mint's failure path"
+                    )]
                     return self.failed(
                         &mut ex,
                         now_ns,
@@ -1067,7 +1100,10 @@ impl Minted {
                 }
                 Err(ConnError::Pending) => return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None),
                 Err(e) => {
-                    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the failure's text is built once, on the mint's failure path"
+                    )]
                     return self.failed(
                         &mut ex,
                         now_ns,
@@ -1112,7 +1148,10 @@ impl Minted {
             };
             if now_ns.saturating_add(elapsed).saturating_sub(*started_ns) >= MINT_DEADLINE_SECS * NS
             {
-                // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the failure's text is built once, on the mint's failure path"
+                )]
                 let why =
                     "token endpoint response was not read before the mint deadline; refusing \
                            to parse a partial token response"
@@ -1134,7 +1173,10 @@ impl Minted {
                             break Err((e, Fail::Refused));
                         }
                         if body.len() > self.max_response_bytes {
-                            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "error: the failure's text is built once, on the mint's failure path"
+                            )]
                             let why = format!(
                                 "token endpoint response exceeded the {}-byte cap; refusing \
                                  to parse a truncated token response",
@@ -1146,7 +1188,10 @@ impl Minted {
                     if got.kind == PieceKind::Completion || (got.kind == PieceKind::Body && got.end)
                     {
                         let Some(status) = *status else {
-                            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "error: the failure's text is built once, on the mint's failure path"
+                            )]
                             let why = "token endpoint response ended without a response head; refusing to parse a partial token response".to_string();
                             break Err((why, Fail::Outage));
                         };
@@ -1155,14 +1200,20 @@ impl Minted {
                 }
                 Err(ConnError::Pending) => return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None),
                 Err(ConnError::Closed) => {
-                    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the failure's text is built once, on the mint's failure path"
+                    )]
                     let why = "token endpoint connection failed mid-response; refusing to parse a \
                                partial token response"
                         .to_string();
                     break Err((why, Fail::Outage));
                 }
                 Err(e) => {
-                    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the failure's text is built once, on the mint's failure path"
+                    )]
                     let why = format!("token endpoint request failed: {}", conn_cause(e));
                     break Err((why, Fail::of(endpoint_down(e))));
                 }
@@ -1175,7 +1226,10 @@ impl Minted {
         wire.close(conn);
         match finished.and_then(|(status, body)| answered(status, &body, wall)) {
             Ok((fresh, _)) if !fresh.token.is_empty() && fresh.expires_at <= wall => {
-                // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the failure's text is built once, on the mint's failure path"
+                )]
                 let why = "token endpoint returned an access token that has already expired \
                            (expires_in 0); it is not presented"
                     .to_string();
@@ -1188,7 +1242,10 @@ impl Minted {
                 if self.on_demand
                     && (fresh.token_type.is_none() || fresh.issued_token_type.is_none()) =>
             {
-                // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the failure's text is built once, on the mint's failure path"
+                )]
                 let why = "token exchange response requires token_type and issued_token_type; an \
                            untyped token is not presented"
                     .to_string();
@@ -1340,7 +1397,10 @@ fn answered(
     secure: bool,
 ) -> Result<(CachedToken, bool), (String, Fail)> {
     let Ok(code) = u16::try_from(status) else {
-        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the failure's text is built once, on the mint's failure path"
+        )]
         let why = format!("token endpoint returned status {status}, which is no HTTP status code");
         return Err((why, Fail::Unusable));
     };
@@ -1372,7 +1432,10 @@ fn append_wiped(
             .min(cap.saturating_add(READ_BUF_BYTES))
             .max(need);
         if spare.try_reserve_exact(want).is_err() {
-            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the failure's text is built once, on the mint's failure path"
+            )]
             let why = "token endpoint response could not be buffered; refusing to parse a partial \
                        token response"
                 .to_string();
