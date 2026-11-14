@@ -81,13 +81,19 @@ impl ExchangeBinding {
 
     /// The cache key of this binding's cell for `scope`: SHA-256 over the binding's own key and the
     /// scope, so two scopes never share a token and two bindings never share a scope's.
+    ///
+    /// Computed once per token-exchange call, so it goes through `ring`'s SHA-256, which uses the
+    /// CPU's SHA instructions (ARMv8 crypto, SHA-NI) where present; the digest is the same
+    /// SHA-256 bytes. Nothing hashed here is a credential (the binding key is already a keyed
+    /// derivation, the scope is the request's), so no wipe is lost.
     pub fn scope_key(&self, scope: &[u8]) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(self.key);
-        h.update([0]);
+        let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+        h.update(&self.key);
+        h.update(&[0]);
         h.update(scope);
-        h.finalize().into()
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(h.finish().as_ref());
+        key
     }
 
     /// What a new cell for `scope` mints with, and its response cap: built only when the cache
