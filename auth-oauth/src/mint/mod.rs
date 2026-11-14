@@ -10,11 +10,9 @@
 //!
 //! The cached token, the empty-token-is-a-failure rule and the refresh schedule
 //! ([`next_refresh_secs`], floored by [`MIN_MINT_INTERVAL_SECS`] for the scheduled styles) live
-//! here. The driver is a state machine started on `tick` ([`Minted::tick`]) over the plugin's own
+//! here. The driver is a state machine advanced on `tick` ([`Minted::tick`]) over the plugin's own
 //! need ([`Wire`], the host's connection table). Nothing here blocks: an exchange whose reply is
-//! not ready yet is read again by the `drive` its wake brings. A `tick` never re-issues a pending
-//! open, and a pending read it re-issues that the host refuses in a kept cycle (FAULT) stays
-//! pending for that drive; a tick always judges the mint deadline.
+//! not ready yet is read again by the next `drive` its wake brings, or the next `tick`.
 //!
 //! A minted token goes out only as securely as the secret that minted it ([`Minter::secure`]):
 //! a token from an https endpoint is never presented over plaintext, and a token from a private
@@ -195,9 +193,18 @@ impl CachedToken {
     /// Construct a `CachedToken`, capturing its credential without a plaintext header copy. The second value is whether the
     /// token holds bytes invalid in a header value, so it is never presented (the caller reports it). The token
     /// arrives already wiped on drop (a response's token is read into a wiped buffer and moved
-    /// here, [`access_token`]). `secure`: whether it may go out only on a secured connection, the
-    /// requirement of the secret that minted it ([`Minter::secure`]).
-    pub(crate) fn new(mut token: Zeroizing<String>, expires_at: u64, secure: bool) -> (Self, bool) {
+    /// here, [`access_token`]). It goes out only on a secured connection ([`CachedToken::sealed`]).
+    pub(crate) fn new(token: Zeroizing<String>, expires_at: u64) -> (Self, bool) {
+        Self::sealed(token, expires_at, true)
+    }
+
+    /// [`CachedToken::new`] for a token that goes out only on a secured connection when `secure`:
+    /// the requirement of the secret that minted it ([`Minter::secure`]).
+    pub(crate) fn sealed(
+        mut token: Zeroizing<String>,
+        expires_at: u64,
+        secure: bool,
+    ) -> (Self, bool) {
         let token = Cred::captured(Zeroizing::new(std::mem::take(&mut *token).into_bytes()))
             .require_secure_if(secure);
         let invalid = !token.is_field_value();
@@ -363,9 +370,20 @@ fn oauth_error_code(body: &str) -> Option<Zeroizing<String>> {
 
 /// Parse a finished token response: a non-2xx status is the endpoint's refusal, named with its
 /// status and error code only; otherwise the JSON token, with whether that token cannot be
-/// presented (it holds bytes invalid in a header value, or a byte the lossy decode replaced). The
-/// token goes out only on a secured connection when `secure` ([`CachedToken::new`]).
+/// presented (it holds bytes invalid in a header value, or a byte the lossy decode replaced).
+/// Its token goes out only on a secured connection ([`parse_sealed`]).
+#[cfg(test)]
 pub(crate) fn parse_response(
+    status: u16,
+    body: &[u8],
+    now: u64,
+) -> Result<(CachedToken, bool), String> {
+    parse_sealed(status, body, now, true)
+}
+
+/// Parse a finished token response (the refusal, or the token and whether it cannot be presented),
+/// its token going out only on a secured connection when `secure` ([`CachedToken::sealed`]).
+pub(crate) fn parse_sealed(
     status: u16,
     body: &[u8],
     now: u64,
@@ -389,7 +407,8 @@ pub(crate) fn parse_response(
     let mut read = access_token(&body)?;
     let token = Zeroizing::new(std::mem::take(&mut *read));
     let forged = replaced && token.contains('\u{FFFD}');
-    let (mut cached, invalid) = CachedToken::new(token, now.saturating_add(tok.expires_in), secure);
+    let (mut cached, invalid) =
+        CachedToken::sealed(token, now.saturating_add(tok.expires_in), secure);
     cached.token_type = tok.token_type;
     cached.issued_token_type = tok.issued_token_type;
     Ok((cached, invalid || forged))
@@ -681,7 +700,7 @@ impl Minted {
             minter,
             max_response_bytes,
             token: TokenSlot::new(
-                Arc::new(CachedToken::new(Zeroizing::new(String::new()), 0, true).0),
+                Arc::new(CachedToken::new(Zeroizing::new(String::new()), 0).0),
                 on_demand,
             ),
             attempt: Mutex::new(Attempt::Idle { due_ns: 0 }),
@@ -920,19 +939,11 @@ impl Minted {
     /// Advance the exchange at tick-clock `now_ns` and the host's wall clock `wall` (epoch seconds):
     /// start one when due, read what arrived, finish it. Answers when the cell next wants a tick,
     /// and what happened.
-    ///
-    /// `resume`: whether this is a `drive`, which may re-issue a service pending on a handle issued
-    /// earlier. In a kept cycle the host refuses such a re-issue as FAULT (`Held::call`), so a
-    /// `tick` (`!resume`) never re-issues a pending open, and a pending read it re-issues that the
-    /// host refuses stays pending (a host that serves it completes the read). It still starts an
-    /// exchange and advances one that does not pend, and it still judges the mint deadline; a
-    /// pending service the host refuses waits for the `drive` its wake brings.
     pub(crate) fn tick(
         &self,
         now_ns: u64,
         wall: u64,
         wire: Option<&dyn Wire>,
-        resume: bool,
     ) -> (u64, Option<Report>) {
         let mut ex = self
             .attempt
@@ -1006,16 +1017,6 @@ impl Minted {
         let Some(wire) = wire else {
             return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None);
         };
-        if !resume {
-            if let Attempt::Opening {
-                state: Some(state), ..
-            } = &*ex
-            {
-                if state.pends() {
-                    return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None);
-                }
-            }
-        }
         if let Attempt::Opening {
             request,
             sealed,
@@ -1087,13 +1088,7 @@ impl Minted {
                     Fail::Outage,
                 ));
             }
-            let reissue = !resume && pending_read.is_some();
             match wire.advance_read(conn, &mut buf[..], pending_read) {
-                // A tick re-issued the pending read and the host refused it (a kept cycle): the
-                // read is still pending on its handle, for the drive its wake brings.
-                Err(ConnError::Fault) if reissue && pending_read.is_some() => {
-                    return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None)
-                }
                 Ok(got) => {
                     if got.status.is_some() {
                         *status = got.status;
@@ -1317,9 +1312,9 @@ impl Minted {
     }
 }
 
-/// A finished reply at wall-clock `wall`, judged ([`parse_response`]): a status past 16 bits is no
-/// HTTP status at all; a failure of a reply that answered 2xx is UNUSABLE, else an outage or a
-/// refusal by its status.
+/// A finished reply at wall-clock `wall`, judged ([`parse_sealed`], its token sealed by `secure`):
+/// a status past 16 bits is no HTTP status at all; a failure of a reply that answered 2xx is
+/// UNUSABLE, else an outage or a refusal by its status.
 fn answered(
     status: u32,
     body: &[u8],
@@ -1332,7 +1327,7 @@ fn answered(
             Fail::Unusable,
         ));
     };
-    parse_response(code, body, wall, secure).map_err(|e| {
+    parse_sealed(code, body, wall, secure).map_err(|e| {
         let kind = if (200..300).contains(&status) {
             Fail::Unusable
         } else {
