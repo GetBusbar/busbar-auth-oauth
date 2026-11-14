@@ -6,6 +6,20 @@
 
 use super::*;
 
+/// The claim set as the text it was written as.
+fn jwt_claims_json(
+    issuer: &str,
+    scope: &str,
+    aud: &str,
+    iat: u64,
+    exp: u64,
+    subject: Option<&str>,
+) -> Result<String, String> {
+    let mut out = Vec::new();
+    write_claims(&mut out, issuer, scope, aud, iat, exp, subject)?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
 #[test]
 fn pem_to_pkcs8_der_strips_armor_and_decodes() {
     let pem = "-----BEGIN PRIVATE KEY-----\nSGVsbG8sIFBLQ1M4\n-----END PRIVATE KEY-----\n";
@@ -264,7 +278,7 @@ fn the_rfc_7523_assertion_is_byte_identical_to_1_5_5() {
 fn the_token_request_is_the_form_1_5_5_posted() {
     let signer = test_signer("https://oauth2.googleapis.com/token", None);
     let req = signer.request(1_700_000_000).unwrap();
-    assert_eq!(req.target, "https://oauth2.googleapis.com/token");
+    assert_eq!(&*req.target, "https://oauth2.googleapis.com/token");
     assert_eq!(
         req.fields,
         vec![
@@ -427,7 +441,7 @@ fn a_key_file_path_is_refused_with_the_file_secret_form_and_its_json_bytes_build
 
     let signer = build(&sa, None, None).unwrap_or_else(|e| panic!("the JSON bytes build: {e}"));
     let req = signer.request(1_700_000_000).expect("a token request");
-    assert_eq!(req.target, "https://oauth2.googleapis.com/token");
+    assert_eq!(&*req.target, "https://oauth2.googleapis.com/token");
 }
 
 #[test]

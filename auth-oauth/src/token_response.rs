@@ -46,7 +46,7 @@ where
         if f.is_finite() && f >= 0.0 {
             Ok(f as u64)
         } else {
-            Err(E::custom(format!(
+            Err(E::custom(format_args!(
                 "expires_in must be a non-negative number, got {f}"
             )))
         }
