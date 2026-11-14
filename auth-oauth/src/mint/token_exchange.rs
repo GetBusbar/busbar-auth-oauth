@@ -60,6 +60,12 @@ impl Exchange {
     pub(crate) fn binding(&self) -> [u8; 32] {
         self.binding
     }
+
+    /// Whether the subject token, and so the tokens exchanged for it, go out only on a secured
+    /// connection (the `token_url` is https).
+    pub(crate) fn secure(&self) -> bool {
+        self.subject_token.secure_required()
+    }
 }
 
 /// Build a binding's exchange material.
