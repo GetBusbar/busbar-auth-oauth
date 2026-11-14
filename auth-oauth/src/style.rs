@@ -34,11 +34,13 @@
 //! sentence — `provider '<p>' <style> credential (from <src>) is invalid: <text>`, or
 //! `provider '<p>' <text>`.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use busbar_contract::abi::sdk::auth_kit::json_error;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::value::RawValue;
 
 use crate::mint::{self, Minted, Minter};
 
@@ -48,6 +50,10 @@ pub const JWT_BEARER: &str = "jwt-bearer";
 pub const OAUTH_CLIENT_CREDENTIALS: &str = "oauth-client-credentials";
 /// RFC 8693.
 pub const OAUTH_TOKEN_EXCHANGE: &str = "oauth-token-exchange";
+
+/// A settings object: each member's raw JSON text, by its key (in key order). No value is built; a
+/// member is read as the type that names it ([`field`]).
+type Settings<'a> = BTreeMap<String, &'a RawValue>;
 
 /// ONE BOUND STYLE, as a handle holds it: a minted style's token cell, or a token-exchange
 /// binding whose cells are per scope.
@@ -114,18 +120,23 @@ impl ExchangeBinding {
 pub enum Refusal {
     /// The credential is invalid: the kernel wraps it in `<style> credential (from <src>) is
     /// invalid:`.
-    Credential(String),
+    Credential(Cow<'static, str>),
     /// The settings are: the kernel prefixes `provider '<p>' `.
-    Settings(String),
+    Settings(Cow<'static, str>),
 }
 
 impl Refusal {
     /// The line `open_outbound` answers.
     pub fn line(&self) -> String {
-        match self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's line is built once, when the binding is refused"
+        )]
+        let line = match self {
             Refusal::Credential(t) => format!("credential: {t}"),
             Refusal::Settings(t) => format!("settings: {t}"),
-        }
+        };
+        line
     }
 }
 
@@ -154,12 +165,20 @@ const INSTANCE_KEYS: &[&[&str]] = &[
 ///
 /// # Errors
 /// Findings for unknown keys and malformed present settings.
-pub(crate) fn instance_keys(m: &Map<String, Value>) -> Result<(), Vec<Refusal>> {
-    let mut refusals: Vec<Refusal> = m
+pub(crate) fn instance_keys(settings: &[u8]) -> Result<(), Vec<Refusal>> {
+    let m = object(Some(settings)).map_err(|r| vec![r])?;
+    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a settings object are collected once, when it is refused")
+    let mut refusals = Vec::new();
+    for k in m
         .keys()
         .filter(|k| !INSTANCE_KEYS.iter().any(|row| row.contains(&k.as_str())))
-        .map(|k| Refusal::Settings(format!("unknown key `{k}`")))
-        .collect();
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the settings are refused"
+        )]
+        refusals.push(Refusal::Settings(Cow::Owned(format!("unknown key `{k}`"))));
+    }
     for key in [
         "token_url",
         "token_uri",
@@ -168,11 +187,11 @@ pub(crate) fn instance_keys(m: &Map<String, Value>) -> Result<(), Vec<Refusal>> 
         "resource",
         "subject_token_type",
     ] {
-        if let Err(refusal) = text(m, key) {
+        if let Err(refusal) = text(&m, key) {
             refusals.push(refusal);
         }
     }
-    if let Err(refusal) = max_response_bytes(m) {
+    if let Err(refusal) = max_response_bytes(&m) {
         refusals.push(refusal);
     }
     if refusals.is_empty() {
@@ -190,12 +209,19 @@ const FORWARDED_KEYS: &[&str] = &["token_url", "token_uri", "scope", "subject"];
 /// Refuse every key the style does not document and core does not forward, naming it: a typo'd
 /// optional key must not silently fall back to its default. A forwarded key the style does not
 /// read is logged as ignored, once per key.
-fn deny_unknown(m: &Map<String, Value>, allowed: &[&str], style: &str) -> Result<(), Vec<Refusal>> {
-    let unknown: Vec<Refusal> = m
+fn deny_unknown(m: &Settings<'_>, allowed: &[&str], style: &str) -> Result<(), Vec<Refusal>> {
+    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a settings object are collected once, when it is refused")
+    let mut unknown = Vec::new();
+    for k in m
         .keys()
         .filter(|k| !allowed.contains(&k.as_str()) && !FORWARDED_KEYS.contains(&k.as_str()))
-        .map(|k| Refusal::Settings(format!("unknown key `{k}`")))
-        .collect();
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the settings are refused"
+        )]
+        unknown.push(Refusal::Settings(Cow::Owned(format!("unknown key `{k}`"))));
+    }
     if !unknown.is_empty() {
         return Err(unknown);
     }
@@ -212,35 +238,45 @@ fn deny_unknown(m: &Map<String, Value>, allowed: &[&str], style: &str) -> Result
 }
 
 /// The settings object (`{}` when absent).
-fn object(settings: Option<&[u8]>) -> Result<Map<String, Value>, Refusal> {
+fn object(settings: Option<&[u8]>) -> Result<Settings<'_>, Refusal> {
     let Some(bytes) = settings.filter(|b| !b.is_empty()) else {
-        return Ok(Map::new());
+        return Ok(Settings::new());
     };
-    match serde_json::from_slice::<Value>(bytes) {
-        Ok(Value::Object(m)) => Ok(m),
-        Ok(_) => Err(Refusal::Settings(
-            "outbound auth settings must be a JSON object".to_string(),
-        )),
-        Err(e) => Err(Refusal::Settings(json_error(
-            "outbound auth settings are not JSON",
-        )(e))),
+    match serde_json::from_slice::<Settings<'_>>(bytes) {
+        Ok(m) => Ok(m),
+        // Not an object: well-formed JSON of another kind is refused as such, anything else by the
+        // parser's own category.
+        Err(_) => match serde_json::from_slice::<&RawValue>(bytes) {
+            Ok(_) => Err(Refusal::Settings(Cow::Borrowed(
+                "outbound auth settings must be a JSON object",
+            ))),
+            Err(e) => Err(Refusal::Settings(Cow::Owned(json_error(
+                "outbound auth settings are not JSON",
+            )(e)))),
+        },
     }
 }
 
 /// The setting `key` read as `T`; a value of another type is refused naming the key and `want`
 /// (what it must be), never with the decoder's text, which quotes the value.
 fn field<T: for<'de> Deserialize<'de>>(
-    m: &Map<String, Value>,
+    m: &Settings<'_>,
     key: &str,
     want: &str,
 ) -> Result<Option<T>, Refusal> {
-    match m.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => T::deserialize(v).map(Some).map_err(|_| {
-            Refusal::Settings(format!(
-                "outbound auth setting `{key}` is invalid: it must be {want}"
-            ))
-        }),
+    let Some(raw) = m.get(key).filter(|raw| raw.get() != "null") else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<T>(raw.get()) {
+        Ok(v) => Ok(Some(v)),
+        Err(_) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a refusal's text is built once, when the settings are refused"
+            )]
+            let why = format!("outbound auth setting `{key}` is invalid: it must be {want}");
+            Err(Refusal::Settings(Cow::Owned(why)))
+        }
     }
 }
 
@@ -257,12 +293,16 @@ fn kept<T>(refusals: &mut Vec<Refusal>, read: Result<T, Refusal>) -> Option<T> {
 }
 
 /// A non-blank string setting.
-fn text(m: &Map<String, Value>, key: &str) -> Result<Option<String>, Refusal> {
+fn text(m: &Settings<'_>, key: &str) -> Result<Option<String>, Refusal> {
     let value = field::<String>(m, key, "a string")?;
     if value.as_ref().is_some_and(|s| s.trim().is_empty()) {
-        return Err(Refusal::Settings(format!(
-            "outbound auth setting `{key}` is invalid: it must be a non-blank string"
-        )));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the settings are refused"
+        )]
+        let why =
+            format!("outbound auth setting `{key}` is invalid: it must be a non-blank string");
+        return Err(Refusal::Settings(Cow::Owned(why)));
     }
     Ok(value)
 }
@@ -273,19 +313,23 @@ const MAX_RESPONSE_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1024..=1_048_5
 
 /// The token response cap (`max_response_bytes`), its default when unset; one outside
 /// [`MAX_RESPONSE_BYTES_RANGE`] is refused, naming the key.
-fn max_response_bytes(m: &Map<String, Value>) -> Result<usize, Refusal> {
+fn max_response_bytes(m: &Settings<'_>) -> Result<usize, Refusal> {
     let Some(max) = field::<usize>(m, "max_response_bytes", "a non-negative integer")? else {
         return Ok(mint::DEFAULT_MAX_RESPONSE_BYTES);
     };
     if MAX_RESPONSE_BYTES_RANGE.contains(&max) {
-        Ok(max)
-    } else {
-        Err(Refusal::Settings(format!(
-            "outbound auth setting `max_response_bytes` is invalid: it must be from {} to {}",
-            MAX_RESPONSE_BYTES_RANGE.start(),
-            MAX_RESPONSE_BYTES_RANGE.end()
-        )))
+        return Ok(max);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's text is built once, when the settings are refused"
+    )]
+    let why = format!(
+        "outbound auth setting `max_response_bytes` is invalid: it must be from {} to {}",
+        MAX_RESPONSE_BYTES_RANGE.start(),
+        MAX_RESPONSE_BYTES_RANGE.end()
+    );
+    Err(Refusal::Settings(Cow::Owned(why)))
 }
 
 /// What opening a style needs from the instance: the token cache, keyed by (style, credential,
@@ -332,27 +376,26 @@ fn open_token_exchange(
         None => None,
         Some(Ok(s)) => Some(s),
         Some(Err(_)) => {
-            return Err(vec![Refusal::Credential(
-                "the credential is not UTF-8".to_string(),
-            )])
+            return Err(vec![Refusal::Credential(Cow::Borrowed(
+                "the credential is not UTF-8",
+            ))])
         }
     };
+    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a binding are collected once, when it is refused")
     let mut refusals = Vec::new();
     if subject.is_none_or(|s| s.trim().is_empty()) {
-        refusals.push(Refusal::Settings(
+        refusals.push(Refusal::Settings(Cow::Borrowed(
             "uses auth: oauth-token-exchange but declares no credential; that grant exchanges \
              busbar's own subject token (the credential) for the upstream's, so there is nothing to \
-             exchange"
-                .to_string(),
-        ));
+             exchange",
+        )));
     }
     let token_url = kept(&mut refusals, text(&m, "token_url"));
     match &token_url {
-        Some(None) => refusals.push(Refusal::Settings(
+        Some(None) => refusals.push(Refusal::Settings(Cow::Borrowed(
             "uses auth: oauth-token-exchange but has no `token_url` (the authorization server's \
-             token endpoint busbar's subject token is exchanged at)"
-                .to_string(),
-        )),
+             token endpoint busbar's subject token is exchanged at)",
+        ))),
         Some(Some(url)) => {
             if let Err(reason) = token_endpoint(url) {
                 refusals.push(Refusal::Settings(reason));
@@ -362,12 +405,11 @@ fn open_token_exchange(
     }
     let resource = kept(&mut refusals, text(&m, "resource"));
     if matches!(resource, Some(None)) {
-        refusals.push(Refusal::Settings(
+        refusals.push(Refusal::Settings(Cow::Borrowed(
             "uses auth: oauth-token-exchange but has no `resource` — the RFC 8707 resource \
              indicator the exchanged token is audience-bound to. A token minted for one upstream \
-             must not be spendable at another."
-                .to_string(),
-        ));
+             must not be spendable at another.",
+        )));
     }
     let subject_token_type = kept(&mut refusals, text(&m, "subject_token_type"));
     let max = kept(&mut refusals, max_response_bytes(&m));
@@ -389,6 +431,10 @@ fn open_token_exchange(
     else {
         return Err(refusals);
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a binding takes its own copy of its default setting once, when it is opened"
+    )]
     let subject_token_type =
         subject_token_type.unwrap_or_else(|| mint::token_exchange::ACCESS_TOKEN_TYPE.to_string());
     let key = cache.key(&[
@@ -431,9 +477,9 @@ pub fn open_binding(
         None => None,
         Some(Ok(s)) => Some(s),
         Some(Err(_)) => {
-            return Err(vec![Refusal::Credential(
-                "the credential is not UTF-8".to_string(),
-            )])
+            return Err(vec![Refusal::Credential(Cow::Borrowed(
+                "the credential is not UTF-8",
+            ))])
         }
     };
     match style {
@@ -441,23 +487,28 @@ pub fn open_binding(
             open_client_credentials(&m, credential_text, credential, settings, cache)
         }
         JWT_BEARER => open_jwt_bearer(&m, credential_text, credential, settings, cache),
-        other => Err(vec![Refusal::Settings(format!(
-            "outbound auth style `{other}` is not served by this plugin"
-        ))]),
+        other => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a refusal's text is built once, when the binding is refused"
+            )]
+            let why = format!("outbound auth style `{other}` is not served by this plugin");
+            Err(vec![Refusal::Settings(Cow::Owned(why))])
+        }
     }
 }
 
 /// OAuth token endpoint syntax belongs to the auth owner. Network and metadata admission remain
 /// host policy; this pure parser only establishes this protocol's security requirement.
-fn token_endpoint(url: &str) -> Result<(), String> {
+fn token_endpoint(url: &str) -> Result<(), Cow<'static, str>> {
     use busbar_contract::net::{host_is_private_or_loopback, parse_url, scheme_is};
     let parts = parse_url(url).map_err(|_| {
-        "outbound auth setting `token_url` is invalid: it must be an absolute URL".to_owned()
+        Cow::Borrowed("outbound auth setting `token_url` is invalid: it must be an absolute URL")
     })?;
     if parts.userinfo {
-        return Err(
-            "token_url must not contain userinfo; credentials are supplied separately".into(),
-        );
+        return Err(Cow::Borrowed(
+            "token_url must not contain userinfo; credentials are supplied separately",
+        ));
     }
     if scheme_is(url, "https")
         || (scheme_is(url, "http") && host_is_private_or_loopback(&parts.host))
@@ -465,9 +516,9 @@ fn token_endpoint(url: &str) -> Result<(), String> {
         return Ok(());
     }
     if scheme_is(url, "http") {
-        Err("token_url must use https for a public host; it carries the client secret, so plaintext http is permitted only for a private/loopback token endpoint".into())
+        Err(Cow::Borrowed("token_url must use https for a public host; it carries the client secret, so plaintext http is permitted only for a private/loopback token endpoint"))
     } else {
-        Err("token_url must use http or https".into())
+        Err(Cow::Borrowed("token_url must use http or https"))
     }
 }
 
@@ -476,11 +527,15 @@ fn token_endpoint(url: &str) -> Result<(), String> {
 pub fn check_settings(style: &str, settings: &[u8]) -> Result<(), Vec<Refusal>> {
     let m = object(Some(settings)).map_err(|r| vec![r])?;
     if style != OAUTH_CLIENT_CREDENTIALS {
-        return Err(vec![Refusal::Settings(format!(
-            "style '{style}' has no settings-only validator"
-        ))]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the settings are refused"
+        )]
+        let why = format!("style '{style}' has no settings-only validator");
+        return Err(vec![Refusal::Settings(Cow::Owned(why))]);
     }
     deny_unknown(&m, OAUTH_CLIENT_CREDENTIALS_KEYS, style)?;
+    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a settings object are collected once, when it is refused")
     let mut refusals = Vec::new();
     let _ = client_credentials_fields(&m, &mut refusals);
     let _ = kept(&mut refusals, max_response_bytes(&m));
@@ -492,17 +547,16 @@ pub fn check_settings(style: &str, settings: &[u8]) -> Result<(), Vec<Refusal>> 
 }
 
 fn client_credentials_fields(
-    m: &Map<String, Value>,
+    m: &Settings<'_>,
     refusals: &mut Vec<Refusal>,
 ) -> (Option<Option<String>>, Option<String>) {
     let token_url = kept(refusals, field::<String>(m, "token_url", "a string"))
         .map(|value| value.filter(|url| !url.trim().is_empty()));
     if matches!(token_url, Some(None)) {
-        refusals.push(Refusal::Settings(
+        refusals.push(Refusal::Settings(Cow::Borrowed(
             "uses auth: oauth-client-credentials but has no `token_url` (the OAuth token endpoint \
-             the client credentials are POSTed to)"
-                .to_string(),
-        ));
+             the client credentials are POSTed to)",
+        )));
     }
 
     if let Some(Some(url)) = token_url.as_ref() {
@@ -511,43 +565,44 @@ fn client_credentials_fields(
         }
     }
 
-    let scope = match m.get("scope") {
-        Some(Value::String(s)) if s.trim().is_empty() => {
-            refusals.push(Refusal::Settings(
-                "outbound auth setting `scope` is invalid: it must not be blank (omit it to request \
-                 the token endpoint's default scope)"
-                    .to_string(),
-            ));
-            None
-        }
-        _ => kept(refusals, text(m, "scope")).flatten(),
+    let blank = m.get("scope").is_some_and(|raw| {
+        serde_json::from_str::<String>(raw.get()).is_ok_and(|s| s.trim().is_empty())
+    });
+    let scope = if blank {
+        refusals.push(Refusal::Settings(Cow::Borrowed(
+            "outbound auth setting `scope` is invalid: it must not be blank (omit it to request \
+             the token endpoint's default scope)",
+        )));
+        None
+    } else {
+        kept(refusals, text(m, "scope")).flatten()
     };
     (token_url, scope)
 }
 
 // Keep binding refusal order: keyless contradiction, endpoint/scope, credential, response cap.
 fn open_client_credentials(
-    m: &Map<String, Value>,
+    m: &Settings<'_>,
     credential: Option<&str>,
     raw: Option<&[u8]>,
     settings: Option<&[u8]>,
     cache: &dyn TokenCache,
 ) -> Result<Arc<Minted>, Vec<Refusal>> {
+    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a binding are collected once, when it is refused")
     let mut refusals = Vec::new();
 
     if credential.is_none() {
-        refusals.push(Refusal::Settings(
+        refusals.push(Refusal::Settings(Cow::Borrowed(
             "uses auth: oauth-client-credentials but declares `api_key: none`; that grant mints \
              its token FROM the credential (`client_id:client_secret`), so there is nothing to \
-             declare keyless"
-                .to_string(),
-        ));
+             declare keyless",
+        )));
     }
     let (token_url, scope) = client_credentials_fields(m, &mut refusals);
     let cred = credential.unwrap_or("");
     if credential.is_some() {
         if let Err(e) = mint::oauth_client_credentials::validate_credential(cred) {
-            refusals.push(Refusal::Credential(e));
+            refusals.push(Refusal::Credential(Cow::Owned(e)));
         }
     }
     let max = kept(&mut refusals, max_response_bytes(m));
@@ -555,7 +610,7 @@ fn open_client_credentials(
         return Err(refusals);
     };
     let built = mint::oauth_client_credentials::build(cred, &token_url, scope.as_deref())
-        .map_err(|e| vec![Refusal::Credential(e)])?;
+        .map_err(|e| vec![Refusal::Credential(Cow::Owned(e))])?;
     let key = cache.key(&[
         OAUTH_CLIENT_CREDENTIALS.as_bytes(),
         raw.unwrap_or_default(),
@@ -566,19 +621,18 @@ fn open_client_credentials(
 
 /// `jwt-bearer`: the keyless contradiction, then the service-account credential.
 fn open_jwt_bearer(
-    m: &Map<String, Value>,
+    m: &Settings<'_>,
     credential: Option<&str>,
     raw: Option<&[u8]>,
     settings: Option<&[u8]>,
     cache: &dyn TokenCache,
 ) -> Result<Arc<Minted>, Vec<Refusal>> {
     let Some(cred) = credential else {
-        return Err(vec![Refusal::Settings(
+        return Err(vec![Refusal::Settings(Cow::Borrowed(
             "uses auth: jwt-bearer but declares `api_key: none`; that grant signs its assertion \
              WITH the credential (the service-account JSON or key file), so there is nothing to \
-             declare keyless"
-                .to_string(),
-        )]);
+             declare keyless",
+        ))]);
     };
     let scope = text(m, "scope").map_err(|r| vec![r])?;
     let subject = text(m, "subject").map_err(|r| vec![r])?;
@@ -586,7 +640,7 @@ fn open_jwt_bearer(
 
     let judged = text(m, "token_uri").map_err(|r| vec![r])?;
     let signer = mint::jwt_bearer::build(cred, scope.as_deref(), subject.as_deref())
-        .map_err(|e| vec![Refusal::Credential(e)])?;
+        .map_err(|e| vec![Refusal::Credential(Cow::Owned(e))])?;
     let signer = match judged {
         Some(endpoint) => signer.dialling(endpoint),
         None => signer,

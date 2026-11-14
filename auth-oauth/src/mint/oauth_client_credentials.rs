@@ -17,6 +17,8 @@
 //! The `token_url` https / cloud-metadata vetting is not done here: the kernel judges an auth
 //! plugin's need target at seal and at `--validate`.
 
+use std::sync::Arc;
+
 use busbar_contract::abi::sdk::cred::{Cred, FormBody};
 use zeroize::Zeroizing;
 
@@ -27,7 +29,7 @@ pub(crate) struct ClientCreds {
     client_id: String,
     /// The confidential-client secret: the chip's, written only into the token request's form.
     client_secret: Cred,
-    token_url: String,
+    token_url: Arc<str>,
     /// `None`: the request states no `scope` (RFC 6749 §4.4.2, OPTIONAL).
     scope: Option<String>,
 }
@@ -42,17 +44,22 @@ pub(crate) fn build(
     scope: Option<&str>,
 ) -> Result<ClientCreds, String> {
     let (client_id, client_secret) = split_credential(credential)?;
-    Ok(ClientCreds {
+    let secure = token_url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a binding takes its own copy of its settings once, when it is opened"
+    )]
+    let creds = ClientCreds {
         client_id: client_id.to_string(),
         client_secret: Cred::captured(Zeroizing::new(client_secret.as_bytes().to_vec()))
-            .require_secure_if(
-                token_url
-                    .split_once("://")
-                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
-            ),
-        token_url: token_url.to_string(),
+            .require_secure_if(secure),
+        token_url: Arc::from(token_url),
         scope: scope.map(str::to_string),
-    })
+    };
+    Ok(creds)
 }
 
 /// Split + check a `client_id:client_secret` credential (the first `:` splits, so a secret may contain
@@ -63,9 +70,13 @@ fn split_credential(credential: &str) -> Result<(&str, &str), String> {
         .split_once(':')
         .ok_or("oauth-client-credentials key must be `client_id:client_secret`")?;
     if client_id.is_empty() || client_secret.is_empty() {
-        return Err(
-            "oauth-client-credentials key has an empty client_id or client_secret".to_string(),
-        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the credential is refused"
+        )]
+        let why =
+            "oauth-client-credentials key has an empty client_id or client_secret".to_string();
+        return Err(why);
     }
     Ok((client_id, client_secret))
 }
@@ -89,7 +100,7 @@ impl ClientCreds {
             Some(scope) => form.public("scope", scope),
             None => form,
         };
-        TokenRequest::form(super::need::TOKEN_URL, self.token_url.clone(), form)
+        TokenRequest::form(super::need::TOKEN_URL, Arc::clone(&self.token_url), form)
     }
 }
 

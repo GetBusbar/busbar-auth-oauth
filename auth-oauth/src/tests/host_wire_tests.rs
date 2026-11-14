@@ -19,6 +19,13 @@ use busbar_contract::conn::ConnError;
 use super::*;
 use crate::mint::{RetryAfter, TokenRequest};
 
+/// The head piece and the bytes it names, built into a fresh buffer.
+fn head_text(req: &TokenRequest, timeout_ms: u64) -> Result<(Vec<u8>, RequestPiece), ConnError> {
+    let mut bytes = Vec::new();
+    let piece = head(req, timeout_ms, &mut bytes)?;
+    Ok((bytes, piece))
+}
+
 /// The host's wall clock, in nanoseconds: 2027-01-15T08:00:00.999999999Z.
 const WALL_NS: u64 = 1_800_000_000_999_999_999;
 
@@ -422,7 +429,7 @@ impl SafeSlot for CaptureHost {
         input: Lent<'_, OutboundReadyIn>,
         out: Out<'_, OutboundReadyOut>,
     ) -> Outcome {
-        CAPTURED.with(|slot| *slot.borrow_mut() = instance.get().unwrap().host().cloned());
+        CAPTURED.with(|slot| *slot.borrow_mut() = instance.get().unwrap().host().copied());
         OutboundReadySlot::<crate::instance::Oauth>::call(instance, input, out)
     }
 }
@@ -558,11 +565,11 @@ fn the_host_clock_reads_whole_wall_seconds() {
 fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
     let req = TokenRequest {
         need: 0,
-        target: "https://idp.example/tenant/token?x=1#frag".to_string(),
+        target: std::sync::Arc::from("https://idp.example/tenant/token?x=1#frag"),
         fields: vec![("content-type", "application/x-www-form-urlencoded")],
         body: busbar_contract::abi::sdk::cred::FormBody::new(),
     };
-    let (bytes, piece) = head(&req, 30_000).expect("a head");
+    let (bytes, piece) = head_text(&req, 30_000).expect("a head");
     let at = |s: FrameSpan| {
         let o = usize::try_from(s.offset).unwrap();
         String::from_utf8(bytes[o..o + usize::try_from(s.len).unwrap()].to_vec()).unwrap()
@@ -576,10 +583,10 @@ fn the_request_head_is_post_the_path_and_query_and_the_field_block() {
     );
     assert_eq!(piece.timeout_ms, 30_000);
     let bad = TokenRequest {
-        target: "not a url".to_string(),
+        target: std::sync::Arc::from("not a url"),
         ..req
     };
-    assert_eq!(head(&bad, 0).err(), Some(ConnError::Refused));
+    assert_eq!(head_text(&bad, 0).err(), Some(ConnError::Refused));
 }
 
 /// EACH HOST REFUSAL'S CONNECTION ERROR: the named failures map one to one; a failure or refusal
@@ -682,11 +689,11 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
         };
         let req = TokenRequest {
             need: 1,
-            target: "https://oauth2.googleapis.com/token".to_owned(),
+            target: std::sync::Arc::from("https://oauth2.googleapis.com/token"),
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new(),
         };
-        let (bytes, piece) = head(&req, 0).unwrap();
+        let (bytes, piece) = head_text(&req, 0).unwrap();
         assert!(matches!(
             connector.write_request(stream, &piece, &bytes),
             std::task::Poll::Ready(Ok(_))
@@ -882,7 +889,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
         };
         let request = || TokenRequest {
             need: 1,
-            target: "https://oauth2.googleapis.com/token".into(),
+            target: std::sync::Arc::from("https://oauth2.googleapis.com/token"),
             fields: vec![],
             body: busbar_contract::abi::sdk::cred::FormBody::new().sealed(
                 "client_secret",

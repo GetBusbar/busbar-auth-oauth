@@ -18,6 +18,9 @@
 //! auth plugin's need target at seal and at `--validate` (the allow-list and metadata posture are
 //! the kernel's).
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use super::TokenRequest;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::auth_kit::json_error;
@@ -39,10 +42,11 @@ pub(crate) struct Signer {
     /// JWT `iss` — the service account's `client_email`.
     issuer: String,
     /// JWT `aud` — the SA JSON `token_uri`, as the credential spells it.
-    token_uri: String,
+    token_uri: Arc<str>,
     /// The POST target: the host's judged copy of the endpoint (the `token_uri` setting, its
-    /// userinfo stripped, the one the token need is pinned to), else the SA JSON's own.
-    endpoint: String,
+    /// userinfo stripped, the one the token need is pinned to), else the SA JSON's own (the same
+    /// text as `token_uri`, shared).
+    endpoint: Arc<str>,
     scope: String,
     /// JWT `sub` (RFC 7523 §3), emitted ONLY when the operator explicitly configures it
     /// (the binding's `subject` setting). Left `None` — the default, and the only case that matters for a plain
@@ -67,18 +71,24 @@ pub(crate) fn build(
     subject: Option<&str>,
 ) -> Result<Signer, String> {
     let (sa, key) = parse_service_account(credential)?;
-    Ok(Signer {
-        key: key.require_secure_if(
-            sa.token_uri
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
-        ),
+    // busbar:expect(bp::into_alloc, reason = "config: a binding's signer takes its own copy of its settings once, when it is opened")
+    let token_uri: Arc<str> = Arc::from(&*sa.token_uri);
+    let secure = token_uri
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a binding's signer takes its own copy of its settings once, when it is opened"
+    )]
+    let signer = Signer {
+        key: key.require_secure_if(secure),
         issuer: sa.client_email,
-        endpoint: sa.token_uri.clone(),
-        token_uri: sa.token_uri,
+        endpoint: Arc::clone(&token_uri),
+        token_uri,
         scope: scope_override.unwrap_or(DEFAULT_SCOPE).to_string(),
         subject: subject.map(str::to_string),
-    })
+    };
+    Ok(signer)
 }
 
 /// Parse + fully validate a `jwt-bearer` credential: read the SA JSON (inline; the host resolves a key file) and parse
@@ -97,6 +107,10 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
         serde_json::from_str(&sa_json).map_err(json_error("service-account JSON is invalid"))?;
     let key = private_key(&sa_json)?;
     let key = Cred::captured(pem_to_pkcs8_der(&key)?);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's text is built once, when the credential is refused"
+    )]
     key.rsa_pkcs8_check()
         .map_err(|e| format!("service-account private_key is not a valid PKCS#8 RSA key: {e}"))?;
     Ok((sa, key))
@@ -111,7 +125,17 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
 pub(crate) fn private_key(json: &str) -> Result<Zeroizing<String>, String> {
     const NOT_TEXT: &str = "service-account JSON is invalid: a field is missing or has the wrong \
                             type (the decoder's text is withheld)";
-    crate::token_response::wiped_member(json, b"private_key").ok_or_else(|| NOT_TEXT.to_string())
+    match crate::token_response::wiped_member(json, b"private_key") {
+        Some(key) => Ok(key),
+        None => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a refusal's text is built once, when the credential is refused"
+            )]
+            let why = NOT_TEXT.to_string();
+            Err(why)
+        }
+    }
 }
 
 impl Signer {
@@ -125,7 +149,11 @@ impl Signer {
             .checked_add(ASSERTION_LIFETIME_SECS)
             .ok_or("the assertion's expiry overflows the clock; no assertion is signed")?;
         const HEADER: &[u8] = br#"{"alg":"RS256","typ":"JWT"}"#;
-        let claims_json = jwt_claims_json(
+        let mut out = B64.encode(HEADER);
+        out.push('.');
+        let mut claims = base64::write::EncoderStringWriter::from_consumer(&mut out, &B64);
+        write_claims(
+            &mut claims,
             &self.issuer,
             &self.scope,
             &self.token_uri,
@@ -133,9 +161,7 @@ impl Signer {
             exp,
             self.subject.as_deref(),
         )?;
-        let mut out = B64.encode(HEADER);
-        out.push('.');
-        B64.encode_string(claims_json.as_bytes(), &mut out);
+        let _ = claims.into_inner();
         Ok(out)
     }
 
@@ -149,7 +175,8 @@ impl Signer {
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
         );
-        self.endpoint = endpoint;
+        // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
+        self.endpoint = Arc::from(endpoint);
         self
     }
 
@@ -169,7 +196,7 @@ impl Signer {
             );
         Ok(TokenRequest::form(
             super::need::TOKEN_URI,
-            self.endpoint.clone(),
+            Arc::clone(&self.endpoint),
             form,
         ))
     }
@@ -190,25 +217,44 @@ impl Signer {
 /// would break every plain, non-delegated service account — including the shipped Vertex AI config —
 /// with `unauthorized_client`/`invalid_grant`. `google-auth-python` and friends have the same opt-in
 /// `subject=` behavior; this mirrors it.
-fn jwt_claims_json(
+fn write_claims(
+    out: &mut impl std::io::Write,
     issuer: &str,
     scope: &str,
     aud: &str,
     iat: u64,
     exp: u64,
     subject: Option<&str>,
-) -> Result<String, String> {
-    let mut claims = serde_json::json!({
-        "iss": issuer,
-        "scope": scope,
-        "aud": aud,
-        "iat": iat,
-        "exp": exp,
-    });
-    if let Some(sub) = subject {
-        claims["sub"] = serde_json::Value::String(sub.to_string());
+) -> Result<(), String> {
+    // The members in key order (`aud`, `exp`, `iat`, `iss`, `scope`, `sub`), as the claim set has
+    // always been written.
+    #[derive(serde::Serialize)]
+    struct Claims<'a> {
+        aud: &'a str,
+        exp: u64,
+        iat: u64,
+        iss: &'a str,
+        scope: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sub: Option<&'a str>,
     }
-    serde_json::to_string(&claims).map_err(|e| format!("serializing JWT claims failed: {e}"))
+    let claims = Claims {
+        aud,
+        exp,
+        iat,
+        iss: issuer,
+        scope,
+        sub: subject,
+    };
+    if let Err(e) = serde_json::to_writer(out, &claims) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the failure's text is built once, when the claims cannot be written"
+        )]
+        let why = format!("serializing JWT claims failed: {e}");
+        return Err(why);
+    }
+    Ok(())
 }
 
 /// SA-JSON credential material: the service-account JSON itself, never a path.
@@ -227,14 +273,22 @@ fn jwt_claims_json(
 /// behind (auth material is zeroised).
 fn read_credential(credential: &str) -> Result<Zeroizing<String>, String> {
     if credential.trim_start().starts_with('{') {
-        return Ok(Zeroizing::new(credential.to_string()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: the credential's JSON is copied once into a buffer wiped on drop, when a binding is opened"
+        )]
+        let owned = Zeroizing::new(credential.to_string());
+        return Ok(owned);
     }
-    Err(
-        "service-account JSON is invalid: the credential is not inline JSON (this plugin opens \
-         no file: configure a key file as `api_key: {file: <path>}`, which the host reads at \
-         config time and delivers as the service-account JSON)"
-            .to_string(),
-    )
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's text is built once, when the credential is refused"
+    )]
+    let why = "service-account JSON is invalid: the credential is not inline JSON (this plugin \
+               opens no file: configure a key file as `api_key: {file: <path>}`, which the host \
+               reads at config time and delivers as the service-account JSON)"
+        .to_string();
+    Err(why)
 }
 
 /// Strip the PEM armor from a PKCS#8 private key and base64-decode the body to DER.
@@ -269,7 +323,12 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         body.push(c);
     }
     if body.is_empty() {
-        return Err("service-account private_key is empty or not PEM-armored".to_string());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is built once, when the credential is refused"
+        )]
+        let why = "service-account private_key is empty or not PEM-armored".to_string();
+        return Err(why);
     }
     let mut der = Zeroizing::new(Vec::with_capacity(body.len() / 4 * 3 + 3));
     base64::engine::general_purpose::STANDARD
@@ -290,11 +349,16 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
                 }
                 base64::DecodeError::InvalidPadding => "its `=` padding is absent or malformed",
             };
-            format!(
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a refusal's text is built once, when the credential is refused"
+            )]
+            let refused = format!(
                 "service-account private_key base64 is invalid: {why}. (The offending byte and its \
                  offset are withheld deliberately: they are key material, and this message is \
                  returned to read-scope callers of config/validate.)"
-            )
+            );
+            refused
         })
 }
 
@@ -306,11 +370,11 @@ struct ServiceAccount {
     #[serde(rename = "private_key")]
     _private_key: serde::de::IgnoredAny,
     #[serde(default = "default_token_uri")]
-    token_uri: String,
+    token_uri: Cow<'static, str>,
 }
 
-fn default_token_uri() -> String {
-    "https://oauth2.googleapis.com/token".to_string()
+fn default_token_uri() -> Cow<'static, str> {
+    Cow::Borrowed("https://oauth2.googleapis.com/token")
 }
 
 #[cfg(test)]

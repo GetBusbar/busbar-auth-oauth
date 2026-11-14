@@ -65,7 +65,7 @@ fn the_token_request_is_the_form_1_5_5_posted() {
     .unwrap();
     let req = c.request();
     assert_eq!(
-        req.target,
+        &*req.target,
         "https://login.example.com/tenant/oauth2/v2.0/token"
     );
     assert_eq!(
