@@ -5,8 +5,8 @@
 //! waiting tickets. The door is the SDK's safe outbound-auth kit (`lib.rs`), which keeps each
 //! answer's envelope itself.
 
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
@@ -48,6 +48,70 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// THE TICKETS WAITING ON ON-DEMAND CELLS: by the cell's cache key, and by ticket, so a cancelled
+/// or answered call is forgotten by its key and no sweep has to find it.
+#[derive(Default)]
+pub(crate) struct ExchangeWaiters {
+    by_key: HashMap<[u8; 32], HashSet<Ticket>>,
+    by_ticket: HashMap<Ticket, [u8; 32]>,
+}
+
+impl ExchangeWaiters {
+    /// `ticket` waits on the cell `key` (a ticket waits on one cell).
+    fn park(&mut self, key: [u8; 32], ticket: Ticket) {
+        if let Some(was) = self.by_ticket.insert(ticket, key) {
+            if was != key {
+                self.leave(&was, ticket);
+            }
+        }
+        self.by_key.entry(key).or_default().insert(ticket);
+    }
+
+    /// `ticket` no longer waits at `key`.
+    fn unpark_at(&mut self, key: &[u8; 32], ticket: Ticket) {
+        if self.by_ticket.get(&ticket) == Some(key) {
+            self.by_ticket.remove(&ticket);
+        }
+        self.leave(key, ticket);
+    }
+
+    /// `ticket` waits on no cell.
+    fn forget(&mut self, ticket: Ticket) {
+        if let Some(key) = self.by_ticket.remove(&ticket) {
+            self.leave(&key, ticket);
+        }
+    }
+
+    /// Every ticket waiting on `key`, no longer waiting.
+    fn take(&mut self, key: &[u8; 32]) -> HashSet<Ticket> {
+        let woken = self.by_key.remove(key).unwrap_or_default();
+        for t in &woken {
+            self.by_ticket.remove(t);
+        }
+        woken
+    }
+
+    /// Some ticket waits on `key`.
+    fn waited(&self, key: &[u8; 32]) -> bool {
+        self.by_key.get(key).is_some_and(|w| !w.is_empty())
+    }
+
+    /// A cell `key` has a waiting entry.
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, key: &[u8; 32]) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    fn leave(&mut self, key: &[u8; 32], ticket: Ticket) {
+        if let Some(set) = self.by_key.get_mut(key) {
+            set.remove(&ticket);
+            if set.is_empty() {
+                self.by_key.remove(key);
+            }
+        }
+    }
+}
+
 /// One plugin instance: the SDK kit's [`OutboundPlugin`](busbar_contract::abi::sdk::auth_outbound::OutboundPlugin).
 pub struct Oauth {
     /// A test's need double; production reaches its need through the host tables each `tick` and
@@ -75,13 +139,16 @@ pub struct Oauth {
     /// The count each on-demand cell's use is stamped with ([`Minted::touch`]): the least recently
     /// used idle cell is the one evicted past [`MAX_SCOPE_CELLS`].
     uses: AtomicU64,
-    waiters: Mutex<Vec<Ticket>>,
+    waiters: Mutex<HashSet<Ticket>>,
     /// The tickets waiting on each on-demand cell's exchange (a token-exchange scope), by its cache
     /// key: woken when it lands, or failed when it fails. Taken after `cache` wherever both are.
-    exchange_waiters: Mutex<HashMap<[u8; 32], Vec<Ticket>>>,
+    exchange_waiters: Mutex<ExchangeWaiters>,
     /// The tickets whose exchange failed: their resumed call answers FAILED (the attempt fails, as
     /// the previous release failed the call whose exchange the authorization server refused).
-    exchange_failed: Mutex<Vec<Ticket>>,
+    exchange_failed: Mutex<HashSet<Ticket>>,
+    /// The snapshot of the cache `advance` walks, kept between ticks so a tick refills it rather
+    /// than allocating one (emptied before it is put back: it holds no cell between ticks).
+    cells: Mutex<Vec<([u8; 32], Arc<Minted>)>>,
     /// The instance's own random key the token cache keys are derived under (HMAC-SHA-256), so no
     /// cache key is a plain digest of a credential; wiped on drop.
     cache_secret: Zeroizing<[u8; 32]>,
@@ -183,9 +250,10 @@ impl Oauth {
             handles: RwLock::new(HashMap::new()),
             cache: RwLock::new(HashMap::new()),
             uses: AtomicU64::new(0),
-            waiters: Mutex::new(Vec::new()),
-            exchange_waiters: Mutex::new(HashMap::new()),
-            exchange_failed: Mutex::new(Vec::new()),
+            waiters: Mutex::new(HashSet::new()),
+            exchange_waiters: Mutex::new(ExchangeWaiters::default()),
+            exchange_failed: Mutex::new(HashSet::new()),
+            cells: Mutex::new(Vec::new()),
         }
     }
 
@@ -271,11 +339,7 @@ impl Oauth {
         }));
         cell.touch(self.uses.fetch_add(1, Ordering::Relaxed));
         if !ticket.is_none() && !usable(&cell) {
-            let mut w = lock(&self.exchange_waiters);
-            let waiting = w.entry(key).or_default();
-            if !waiting.contains(&ticket) {
-                waiting.push(ticket);
-            }
+            lock(&self.exchange_waiters).park(key, ticket);
         }
         drop(cache);
         Ok(cell)
@@ -303,7 +367,7 @@ impl Oauth {
                     && c.idle()
                     && !c.backing_off(now)
                     && !c.cooling_down(now)
-                    && waiting.get(*k).is_none_or(Vec::is_empty)
+                    && !waiting.waited(k)
             })
             .min_by_key(|(_, c)| c.last_used())
             .map(|(k, _)| *k)
@@ -319,6 +383,7 @@ impl Oauth {
     pub(crate) fn exchange_ready(&self, binding: &crate::style::ExchangeBinding) -> bool {
         let now = self.wall_secs();
         let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
+        // busbar:expect(bp::state_scan, reason = "config: the readiness fact is read when the host reports a binding's status, never on a call's path")
         let mut tried = cache.values().filter(|c| binding.owns(c)).peekable();
         tried.peek().is_none() || tried.any(|c| !c.backing_off(now))
     }
@@ -328,21 +393,12 @@ impl Oauth {
         if ticket.is_none() {
             return;
         }
-        let mut w = lock(&self.exchange_waiters);
-        if let Some(waiting) = w.get_mut(&key) {
-            waiting.retain(|t| *t != ticket);
-            if waiting.is_empty() {
-                w.remove(&key);
-            }
-        }
+        lock(&self.exchange_waiters).unpark_at(&key, ticket);
     }
 
     /// Whether `ticket`'s exchange failed (forgotten once read: the call it serves answers FAILED).
     pub(crate) fn exchange_failed(&self, ticket: Ticket) -> bool {
-        let mut failed = lock(&self.exchange_failed);
-        let before = failed.len();
-        failed.retain(|t| *t != ticket);
-        failed.len() != before
+        lock(&self.exchange_failed).remove(&ticket)
     }
 
     /// `retire`: drop the handles opened at `generation`, then every token cell no handle holds AND
@@ -353,6 +409,11 @@ impl Oauth {
     /// binding a live handle still holds (re-opened by the new generation with the same credential
     /// and settings): its token survives the reload as a scheduled style's does.
     pub(crate) fn retire(&self, generation: u64) {
+        // busbar:expect(bp::state_scan, reason = "config: retire runs when a configuration generation is replaced, never on a call's path")
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: retire runs when a configuration generation is replaced, never on a call's path"
+        )]
         let live: Vec<[u8; 32]> = {
             let mut handles = self.handles.write().unwrap_or_else(PoisonError::into_inner);
             handles.retain(|_, (g, _)| *g != generation);
@@ -367,36 +428,34 @@ impl Oauth {
 
         let mut cache = self.cache_mut();
         let waiting = lock(&self.exchange_waiters);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: retire runs when a configuration generation is replaced, never on a call's path"
+        )]
         cache.retain(|key, c| {
             Arc::strong_count(c) > 1
                 || !c.idle()
-                || waiting.get(key).is_some_and(|w| !w.is_empty())
+                || waiting.waited(key)
                 || c.exchange().is_some_and(|x| live.contains(&x.binding()))
         });
     }
 
     /// Park `ticket` until a mint lands.
     pub(crate) fn park(&self, ticket: Ticket) {
-        let mut w = lock(&self.waiters);
-        if !w.contains(&ticket) {
-            w.push(ticket);
-        }
+        lock(&self.waiters).insert(ticket);
     }
 
     /// Forget `ticket` as waiting on a mint (its call answered after all).
     pub(crate) fn unpark_mint(&self, ticket: Ticket) {
-        lock(&self.waiters).retain(|t| *t != ticket);
+        lock(&self.waiters).remove(&ticket);
     }
 
     /// `cancel`: forget `ticket`.
     pub(crate) fn unpark(&self, ticket: Ticket) {
         self.unpark_mint(ticket);
 
-        lock(&self.exchange_waiters).retain(|_, waiting| {
-            waiting.retain(|t| *t != ticket);
-            !waiting.is_empty()
-        });
-        lock(&self.exchange_failed).retain(|t| *t != ticket);
+        lock(&self.exchange_waiters).forget(ticket);
+        lock(&self.exchange_failed).remove(&ticket);
     }
 
     /// A mint is wanted now (a binding opened; a request waits on a token): wake the driver
@@ -427,7 +486,7 @@ impl Oauth {
             *lock(&self.driver) = ticket;
         }
         self.advance(Some(now_ns), ticket, host, diags)
-            .unwrap_or(now_ns.saturating_add(MIN_SLEEP_SECS * crate::mint::NS))
+            .unwrap_or_else(|| now_ns.saturating_add(MIN_SLEEP_SECS * crate::mint::NS))
     }
 
     /// `drive` on the driver ticket `ticket` (a wake: a read that pended, [`Oauth::mint_soon`], or
@@ -494,17 +553,18 @@ impl Oauth {
             }
         };
         let wall = self.wall_secs();
-        let cells: Vec<([u8; 32], Arc<Minted>)> = self
-            .cache
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(k, c)| (*k, Arc::clone(c)))
-            .collect();
+        let mut cells = std::mem::take(&mut *lock(&self.cells));
+        cells.extend(
+            self.cache
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(k, c)| (*k, Arc::clone(c))),
+        );
         let mut next = u64::MAX;
 
         let mut settled = false;
-        for (key, cell) in cells {
+        for (key, cell) in cells.drain(..) {
             let (due, report) = cell.tick(now_ns, wall, wire);
             if cell.on_demand() {
                 next = next.min(due);
@@ -543,6 +603,10 @@ impl Oauth {
                 }
                 Some(Report::MintFailed(e)) => {
                     logged_failure(&cell, &e);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the failed mint's text is built once, on the mint's failure path"
+                    )]
                     diags.push(
                         diag::OAUTH_MINT_FAILED,
                         WARN,
@@ -555,8 +619,9 @@ impl Oauth {
                 next = next.min(due);
             }
         }
+        *lock(&self.cells) = cells;
         if settled {
-            let woken: Vec<Ticket> = std::mem::take(&mut *lock(&self.waiters));
+            let woken = std::mem::take(&mut *lock(&self.waiters));
             if let Some(h) = host {
                 for t in woken {
                     h.wake(t);
@@ -631,6 +696,10 @@ impl Oauth {
             }
             Some(Report::MintFailed(e)) => {
                 logged_failure(cell, &e);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the failed exchange's text is built once, on the exchange's failure path"
+                )]
                 diags.push(
                     diag::OAUTH_MINT_FAILED,
                     WARN,
@@ -641,8 +710,7 @@ impl Oauth {
         };
         if let Some(failed) = failure {
             let woken = {
-                let mut waiting = lock(&self.exchange_waiters);
-                let woken = waiting.remove(&key).unwrap_or_default();
+                let woken = lock(&self.exchange_waiters).take(&key);
                 if failed {
                     lock(&self.exchange_failed).extend(woken.iter().copied());
                 }
@@ -656,9 +724,7 @@ impl Oauth {
         }
         let now = self.wall_secs();
         let spent = || {
-            let waited = lock(&self.exchange_waiters)
-                .get(&key)
-                .is_some_and(|w| !w.is_empty());
+            let waited = lock(&self.exchange_waiters).waited(&key);
             !waited
                 && cell.idle()
                 && !cell.usable(now)
