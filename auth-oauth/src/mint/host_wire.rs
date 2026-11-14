@@ -11,9 +11,11 @@
 //! THE REPLAY RULE (`busbar_contract::abi::sdk::conn`): every service carries the next completion
 //! handle of the op's ticket. The exchange runs on the instance's DRIVER ticket: a `tick` starts it
 //! (and advances it while nothing pends), and the `drive`s its pending services wake carry it on.
-//! A `tick` never re-issues a pending handle: in a kept cycle (something was held at the tick's
-//! start) the host refuses a handle already issued in the cycle as FAULT (`Held::call`), so the
-//! pending service is resumed only by the `drive` its wake brings ([`Opening::pends`]). The host forgets a ticket's kept answers only at a tick that
+//! In a kept cycle (something was held at the tick's start) the host refuses a handle already
+//! issued in the cycle as FAULT (`Held::call`) without reaching the table. So a `tick` never
+//! re-issues a pending open ([`Opening::pends`]), and a pending reply read it re-issues that the
+//! host refuses stays pending on its handle (`advance_read`): either is resumed by the
+//! `drive` its wake brings. The host forgets a ticket's kept answers only at a tick that
 //! starts with nothing held, so the handle count is the instance's for the ticket's life, never
 //! reset: no service is ever answered from another's kept result.
 
@@ -344,6 +346,7 @@ impl Wire for HostWire<'_> {
         buf: &mut [u8],
         state: &mut Option<Box<PendingRead>>,
     ) -> Result<Got, ConnError> {
+        let reissue = state.is_some();
         let pending = state.get_or_insert_with(|| {
             Box::new(PendingRead {
                 host: *self.host,
@@ -355,7 +358,11 @@ impl Wire for HostWire<'_> {
         let mut slot = ReplyPiece::default();
         let answer = c.read_reply(conn.0, buf, &mut slot);
         self.issued.fetch_max(c.issued(), Ordering::AcqRel);
-        if !answer.is_pending() {
+        // A re-issued handle the host refuses (FAULT: a `tick` of a kept cycle, `Held::call`)
+        // never reached the table, so the read stays pending on that handle for its `drive`.
+        let refused_reissue = reissue
+            && matches!(&answer, Poll::Ready(Err(f)) if matches!(error_of(f), ConnError::Fault));
+        if !answer.is_pending() && !refused_reissue {
             *state = None;
         }
         match answer {
