@@ -80,7 +80,7 @@ pub(crate) fn shared_text(text: &str) -> Arc<str> {
 #[cold]
 #[inline(never)]
 pub(crate) fn captured(bytes: &[u8]) -> Cred {
-    Cred::captured(Zeroizing::new(bytes.to_vec()))
+    Cred::captured(busbar_contract::secure::SecureVec::from(bytes))
 }
 
 /// A copy of `text` in a buffer wiped on drop.

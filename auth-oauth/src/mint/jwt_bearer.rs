@@ -100,7 +100,9 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
     let sa: ServiceAccount =
         serde_json::from_str(&sa_json).map_err(json_error("service-account JSON is invalid"))?;
     let key = private_key(&sa_json)?;
-    let key = Cred::captured(pem_to_pkcs8_der(&key)?);
+    let key = Cred::captured(busbar_contract::secure::SecureVec::from(std::mem::take(
+        &mut *pem_to_pkcs8_der(&key)?,
+    )));
     key.rsa_pkcs8_check()
         .map_err(|e| crate::cold::key_not_pkcs8(&e))?;
     Ok((sa, key))
@@ -281,14 +283,14 @@ fn read_credential(credential: &str) -> Result<Zeroizing<String>, String> {
 /// The armor-stripped body and the DER are key material: each is sized once (no growth leaves a
 /// copy) and wiped on drop.
 fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut body = Zeroizing::new(String::with_capacity(pem.len()));
+    let mut body = busbar_contract::secure::SecureString::with_capacity(pem.len());
     for c in pem
         .lines()
         .filter(|l| !l.starts_with("-----"))
         .flat_map(|l| l.chars())
         .filter(|c| !c.is_whitespace())
     {
-        busbar_contract::secure::append_str(&mut body, c.encode_utf8(&mut [0; 4]));
+        body.push_str(c.encode_utf8(&mut [0; 4]));
     }
     if body.is_empty() {
         return Err(crate::cold::sa_key_not_pem());

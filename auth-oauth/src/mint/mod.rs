@@ -36,7 +36,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
 use busbar_contract::abi::sdk::cred::{Cred, FormBody, SealedWrite};
 use busbar_contract::conn::{ConnError, ConnId, PieceKind};
-use zeroize::{Zeroize as _, Zeroizing};
+use busbar_contract::secure::{SecureString, SecureVec};
+use zeroize::Zeroizing;
 
 use crate::stripes::Striped;
 use crate::token_response::{default_expires_in, deserialize_expires_in, wiped_member};
@@ -205,7 +206,7 @@ impl CachedToken {
         expires_at: u64,
         secure: bool,
     ) -> (Self, bool) {
-        let token = Cred::captured(Zeroizing::new(std::mem::take(&mut *token).into_bytes()))
+        let token = Cred::captured(SecureString::from(std::mem::take(&mut *token)).into_bytes())
             .require_secure_if(secure);
         let invalid = !token.is_field_value();
         let presentable = !token.is_empty() && !invalid;
@@ -320,16 +321,16 @@ pub(crate) fn access_token(json: &str) -> Result<Zeroizing<String>, String> {
 
 /// `body` as text, bytes that are not UTF-8 replaced as `String::from_utf8_lossy` does, built into
 /// ONE wiped string sized exactly first, so it never reallocates and frees an unwiped copy.
-fn lossy_wiped(b: &[u8]) -> Zeroizing<String> {
+fn lossy_wiped(b: &[u8]) -> SecureString {
     let len: usize = b
         .utf8_chunks()
         .map(|c| c.valid().len() + if c.invalid().is_empty() { 0 } else { 3 })
         .sum();
-    let mut out = Zeroizing::new(String::with_capacity(len));
+    let mut out = SecureString::with_capacity(len);
     for c in b.utf8_chunks() {
-        busbar_contract::secure::append_str(&mut out, c.valid());
+        out.push_str(c.valid());
         if !c.invalid().is_empty() {
-            busbar_contract::secure::append_str(&mut out, '\u{FFFD}'.encode_utf8(&mut [0; 4]));
+            out.push_str('\u{FFFD}'.encode_utf8(&mut [0; 4]));
         }
     }
     out
@@ -516,13 +517,10 @@ enum Attempt {
         retry_after: Option<RetryAfter>,
         /// The response so far: it carries the access token, so it grows only through
         /// [`append_wiped`] (no growth leaves an unwiped copy) and is wiped on drop.
-        body: Zeroizing<Vec<u8>>,
-        /// The buffer `body` grows into: a growth fills it and swaps, and the old buffer, wiped,
-        /// is kept to grow into next.
-        spare: Zeroizing<Vec<u8>>,
+        body: SecureVec,
         /// The read buffer each tick fills from the connection, sized once when the exchange opens
         /// and wiped on drop.
-        buf: Zeroizing<Vec<u8>>,
+        buf: SecureVec,
     },
 }
 
@@ -1004,9 +1002,8 @@ impl Minted {
                         started_ns: *started_ns,
                         status: None,
                         retry_after: None,
-                        body: Zeroizing::new(Vec::new()),
-                        spare: Zeroizing::new(Vec::new()),
-                        buf: Zeroizing::new(vec![0_u8; READ_BUF_BYTES]),
+                        body: SecureVec::new(),
+                        buf: SecureVec::zeroed(READ_BUF_BYTES),
                     };
                 }
                 Err(ConnError::Pending) => return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None),
@@ -1030,7 +1027,6 @@ impl Minted {
             status,
             retry_after,
             body,
-            spare,
             buf,
         } = &mut *ex
         else {
@@ -1066,9 +1062,7 @@ impl Minted {
                         *retry_after = got.retry_after;
                     }
                     if got.kind == PieceKind::Body {
-                        if let Err(e) =
-                            append_wiped(body, spare, &buf[..got.len], self.max_response_bytes)
-                        {
+                        if let Err(e) = append_wiped(body, &buf[..got.len]) {
                             break Err((e, Fail::Refused));
                         }
                         if body.len() > self.max_response_bytes {
@@ -1279,31 +1273,12 @@ fn answered(
 }
 
 /// APPEND `bytes` to the token response `body`, growing it to what has arrived (never reserving
-/// the cap up front: a large cap costs nothing per mint) and at most one read past `cap` (the read
-/// that trips it). A growth moves the bytes into a new buffer with a fallible reservation and wipes
-/// the old one as it drops, so no unwiped copy of the access token is left behind.
-fn append_wiped(
-    body: &mut Zeroizing<Vec<u8>>,
-    spare: &mut Zeroizing<Vec<u8>>,
-    bytes: &[u8],
-    cap: usize,
-) -> Result<(), String> {
-    let need = body.len().saturating_add(bytes.len());
-    if need > body.capacity() {
-        let want = need
-            .max(body.capacity().saturating_mul(2))
-            .max(READ_BUF_BYTES)
-            .min(cap.saturating_add(READ_BUF_BYTES))
-            .max(need);
-        if spare.try_reserve_exact(want).is_err() {
-            return Err(crate::cold::response_not_buffered());
-        }
-        spare.extend_from_slice(body);
-        std::mem::swap(body, spare);
-        spare.zeroize();
-    }
-    busbar_contract::secure::append(body, bytes);
-    Ok(())
+/// the cap up front: a large cap costs nothing per mint). `SecureVec`'s one growth path wipes the
+/// old block, so no unwiped copy of the access token is left behind; an allocation failure is a
+/// refusal, never a panic. The caller judges the cap after each append.
+fn append_wiped(body: &mut SecureVec, bytes: &[u8]) -> Result<(), String> {
+    body.extend(bytes)
+        .map_err(|_| crate::cold::response_not_buffered())
 }
 
 /// Whether a token endpoint's reply `status` is an OUTAGE (S4): a 5xx or a 429, the endpoint down
