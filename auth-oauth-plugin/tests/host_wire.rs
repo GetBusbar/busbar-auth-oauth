@@ -28,6 +28,10 @@ use busbar_contract::abi::{
 use busbar_plugin_loader::dispatch::{in_head, out_head};
 use std::{collections::VecDeque, ffi::c_void, mem::size_of, sync::Mutex};
 
+// The synthetic test-only service-account key, shared with auth-oauth's unit tests.
+#[path = "../../auth-oauth/src/tests/test_credentials.rs"]
+mod test_credentials;
+
 const CTX: HostCtx = HostCtx {
     handle: 0x6f61757468,
 };
@@ -358,7 +362,7 @@ fn actual_jwt_door_emits_raw_host_wire_pieces_and_waits_for_completion() {
         Outcome::Ready
     );
     assert!(!opened.instance.is_null());
-    let credential=serde_json::json!({"client_email":"svc@proj.iam.gserviceaccount.com","private_key":include_str!("../../auth-oauth/src/tests/fixtures/test_sa_key.pem"),"token_uri":"https://oauth2.googleapis.com/token"}).to_string();
+    let credential=serde_json::json!({"client_email":"svc@proj.iam.gserviceaccount.com","private_key":test_credentials::rsa_pkcs8_pem(),"token_uri":"https://oauth2.googleapis.com/token"}).to_string();
     let binding = OpenOutboundIn {
         head: ih::<OpenOutboundIn>(auth::slot::OPEN_OUTBOUND, Ticket::NONE),
         style: text("jwt-bearer"),
