@@ -325,9 +325,9 @@ fn lossy_wiped(b: &[u8]) -> Zeroizing<String> {
         .sum();
     let mut out = Zeroizing::new(String::with_capacity(len));
     for c in b.utf8_chunks() {
-        out.push_str(c.valid());
+        busbar_contract::secure::append_str(&mut out, c.valid());
         if !c.invalid().is_empty() {
-            out.push('\u{FFFD}');
+            busbar_contract::secure::append_str(&mut out, ('\u{FFFD}').encode_utf8(&mut [0; 4]));
         }
     }
     out
@@ -1314,7 +1314,7 @@ fn append_wiped(body: &mut Zeroizing<Vec<u8>>, bytes: &[u8], cap: usize) -> Resu
 
         *body = Zeroizing::new(grown);
     }
-    body.extend_from_slice(bytes);
+    busbar_contract::secure::append(body, bytes);
     Ok(())
 }
 
