@@ -573,6 +573,7 @@ mod mint_door {
 
     const TOKEN_URL: &str = "https://login.example.com/tenant/oauth2/v2.0/token";
     const SCOPE: &str = "https://cognitiveservices.azure.com/.default";
+    const CREDENTIAL: &str = "oracle-client-0001:fake-test-secret:with:colons";
     static SEALED_REQUIRED: AtomicBool = AtomicBool::new(false);
 
     // SAFETY CONTRACT: installed only in the real auth fields slot and forwarded unchanged.
@@ -1252,10 +1253,9 @@ mod mint_door {
 
         let opened = table.opened.lock().unwrap();
         assert_eq!(opened.len(), 2, "the mint and the refresh: {opened:?}");
-        let form = format!(
-            "grant_type=client_credentials&client_id=oracle-client-0001&client_secret=\
-             {secret}%3Awith%3Acolons&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
-        );
+        let form = "grant_type=client_credentials&client_id=oracle-client-0001&client_secret=\
+                fake-test-secret%3Awith%3Acolons&scope=https%3A%2F%2Fcognitiveservices.azure.com\
+                %2F.default";
         for sent in opened.iter() {
             assert_eq!(
                 sent,
@@ -1308,9 +1308,8 @@ fn built_plugin_image() -> std::path::PathBuf {
 #[path = "support/oauth_grants.rs"]
 mod oauth_grants;
 
-// The test-only RSA key (and synthetic secrets), generated at test time; shared with auth-oauth's
-// unit tests, so this crate uses only part of the module.
-#[allow(dead_code)]
+// The synthetic test-only service-account key `oauth_grants` puts in conformance.json's jwt-bearer
+// case, shared with auth-oauth's unit tests.
 #[path = "../../auth-oauth/src/tests/test_credentials.rs"]
 mod test_credentials;
 

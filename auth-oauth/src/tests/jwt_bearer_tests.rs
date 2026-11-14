@@ -206,9 +206,9 @@ fn jwt_claims_escape_hostile_values() {
     );
 }
 
-/// A test-only 2048-bit PKCS#8 RSA private key, generated when the tests run (never committed;
-/// grants no access) so [`Signer::request`] can actually sign an assertion and exercise the
-/// exchange against a scripted token endpoint.
+/// The synthetic test-only 2048-bit PKCS#8 RSA private key ([`crate::test_credentials`]: a
+/// committed fixture, never registered anywhere, grants no access) so [`Signer::request`] can
+/// actually sign an assertion and exercise the exchange against a scripted token endpoint.
 fn test_private_key_pem() -> &'static str {
     crate::test_credentials::rsa_pkcs8_pem()
 }
@@ -241,35 +241,29 @@ const CLAIMS_1_5_5: &str = concat!(
     r#""scope":"https://www.googleapis.com/auth/cloud-platform"}"#
 );
 
-/// The signing input 1.5.5 wrote for those: `b64url(header) "." b64url(claims)`, unpadded.
-fn signing_input_1_5_5() -> String {
+/// The assertion 1.5.5 wrote for `test_signer` at `iat = 1_700_000_000`, byte for byte:
+/// `b64url(header) "." b64url(claims) "." signature`, unpadded. RSASSA-PKCS1-v1_5 is
+/// deterministic, so the signature is a committed fixture (the synthetic key's, computed once);
+/// no signed assertion is committed whole.
+fn assertion_1_5_5() -> String {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    format!("{}.{}", b64.encode(HEADER_1_5_5), b64.encode(CLAIMS_1_5_5))
-}
-
-/// Holds `assertion` to 1.5.5's: the same signing input byte for byte, then the RS256 signature
-/// over it. RSASSA-PKCS1-v1_5 is deterministic, so with the key generated per run the signature is
-/// pinned by verifying it under that key's public half (a 2048-bit key's 256 bytes, unpadded
-/// base64url) rather than by committed bytes.
-fn assert_is_the_1_5_5_assertion(assertion: &str) {
-    use base64::Engine as _;
-    let (input, signature) = assertion.rsplit_once('.').expect("header.claims.signature");
-    assert_eq!(input, signing_input_1_5_5());
-    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(signature)
-        .expect("an unpadded base64url signature");
-    assert_eq!(signature.len(), 256);
-    assert!(
-        crate::test_credentials::verify_rs256(input.as_bytes(), &signature),
-        "the assertion is RS256-signed by the service account's key"
-    );
+    let signature = include_str!("fixtures/synthetic_assertion_1_5_5.sig")
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .expect("the fixture's signature line");
+    format!(
+        "{}.{}.{signature}",
+        b64.encode(HEADER_1_5_5),
+        b64.encode(CLAIMS_1_5_5)
+    )
 }
 
 #[test]
 fn the_rfc_7523_assertion_is_byte_identical_to_1_5_5() {
     let signer = test_signer("https://oauth2.googleapis.com/token", None);
-    assert_is_the_1_5_5_assertion(&assertion(&signer, 1_700_000_000));
+    assert_eq!(assertion(&signer, 1_700_000_000), assertion_1_5_5());
 }
 
 /// The token request for that assertion: a form POST to the SA's `token_uri`, the grant type and
@@ -286,11 +280,13 @@ fn the_token_request_is_the_form_1_5_5_posted() {
             ("accept", "*/*"),
         ]
     );
-    let form = crate::test_support::form_text(&req.body);
-    let assertion = form
-        .strip_prefix("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=")
-        .expect("the grant type, then the assertion");
-    assert_is_the_1_5_5_assertion(assertion);
+    assert_eq!(
+        crate::test_support::form_text(&req.body),
+        format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}",
+            assertion_1_5_5()
+        )
+    );
 }
 
 /// THE PRIVATE KEY'S OWN BYTES MUST NOT REACH THE `config/validate` RESPONSE.

@@ -153,7 +153,7 @@ fn oauth_client_credentials_mints_on_tick_and_honours_the_expired_token_rule() {
     let h = open(
         &o,
         style::OAUTH_CLIENT_CREDENTIALS,
-        &format!("client-abc:{secret}&t"),
+        "client-abc:fake-test-secret&t",
         r#"{"token_url":"https://login.example.com/tenant/oauth2/v2.0/token","scope":"https://cognitiveservices.azure.com/.default"}"#,
     );
 
@@ -194,7 +194,7 @@ fn oauth_client_credentials_mints_on_tick_and_honours_the_expired_token_rule() {
         );
         assert_eq!(
             sent[0].2,
-            format!("grant_type=client_credentials&client_id=client-abc&client_secret={secret}%26t&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default")
+            "grant_type=client_credentials&client_id=client-abc&client_secret=fake-test-secret%26t&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
         );
     }
     capture("oauth-client-credentials.json", &w);
