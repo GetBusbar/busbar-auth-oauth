@@ -72,11 +72,6 @@ pub(crate) fn build(
     let secure = token_url
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    // busbar:expect(bp::into_alloc, reason = "config: a binding takes its own copy of its settings once, when it is opened")
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a binding takes its own copy of its settings once, when it is opened"
-    )]
     let exchange = Exchange {
         subject_token: Cred::captured(Zeroizing::new(subject_token.as_bytes().to_vec()))
             .require_secure_if(secure),
@@ -97,10 +92,6 @@ pub(crate) struct Scoped {
 impl Scoped {
     /// The exchange of `exchange` for `scope`.
     pub(crate) fn new(exchange: Arc<Exchange>, scope: &str) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: a scope's cell owns its scope text, copied once when the cell is first made (a cache miss for a new scope), never per call"
-        )]
         let owned = scope.to_string();
         Self {
             exchange,

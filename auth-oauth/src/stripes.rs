@@ -74,10 +74,6 @@ impl<T: Clone> Striped<T> {
     /// `value` in `count` stripes (`count` a power of two).
     fn with_stripes(value: T, count: usize) -> Self {
         debug_assert!(count.is_power_of_two());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: the stripes are allocated once, as an instance opens or a binding's scheduled cell is made, never on a call's path"
-        )]
         let stripes: Box<[Stripe<T>]> = (0..count)
             .map(|_| Stripe(RwLock::new(value.clone())))
             .collect();

@@ -554,7 +554,6 @@ impl Oauth {
     pub(crate) fn exchange_ready(&self, binding: &crate::style::ExchangeBinding) -> bool {
         let now = self.wall_secs();
         let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
-        // busbar:expect(bp::state_scan, reason = "config: the readiness fact is read when the host reports a binding's status, never on a call's path")
         let mut tried = cache.values().filter(|c| binding.owns(c)).peekable();
         tried.peek().is_none() || tried.any(|c| !c.backing_off(now))
     }
@@ -583,10 +582,6 @@ impl Oauth {
     /// binding a live handle still holds (re-opened by the new generation with the same credential
     /// and settings): its token survives the reload as a scheduled style's does.
     pub(crate) fn retire(&self, generation: u64) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: retire runs when a configuration generation is replaced, never on a call's path"
-        )]
         let live: Vec<[u8; 32]> = self.handles.update(|handles| {
             handles.retain(|_, (g, _)| *g != generation);
             handles
@@ -600,10 +595,6 @@ impl Oauth {
 
         let mut cache = self.cache_mut();
         let waiting = self.exchange_waiters.held();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: retire runs when a configuration generation is replaced, never on a call's path"
-        )]
         cache.retain(|key, c| {
             Arc::strong_count(c) > 1
                 || !c.idle()
@@ -781,10 +772,7 @@ impl Oauth {
                 }
                 Some(Report::MintFailed(e)) => {
                     logged_failure(&cell, &e);
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failed mint's text is built once, on the mint's failure path"
-                    )]
+                    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
                     diags.push(
                         diag::OAUTH_MINT_FAILED,
                         WARN,
@@ -874,10 +862,7 @@ impl Oauth {
             }
             Some(Report::MintFailed(e)) => {
                 logged_failure(cell, &e);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failed exchange's text is built once, on the exchange's failure path"
-                )]
+                // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
                 diags.push(
                     diag::OAUTH_MINT_FAILED,
                     WARN,
