@@ -1161,7 +1161,7 @@ mod mint_door {
             assert_eq!(token_url.2.as_deref(), Some(TOKEN_URL), "pinned to it");
         }
         // A synthetic secret made at test time; the credential's later colons stay in the secret.
-        let secret = super::test_credentials::synthetic_secret("oracle");
+        let secret = "fake-test-secret";
         let credential = format!("oracle-client-0001:{secret}:with:colons");
         let handle = instance
             .open_outbound("oauth-client-credentials", credential.as_bytes(), &settings)
@@ -1271,7 +1271,7 @@ mod mint_door {
                         ),
                         ("accept".to_string(), "*/*".to_string())
                     ],
-                    form.clone(),
+                    form.to_string(),
                 )
             );
         }
