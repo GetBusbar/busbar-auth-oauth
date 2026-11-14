@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
@@ -53,50 +52,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// THE HASHER OF THE INSTANCE'S OWN KEYS: its handles (its own counter) and its token cells (a
-/// keyed derivation under the instance's random secret, [`Oauth::key`] and
-/// `ExchangeBinding::scope_key`). No caller chooses where such a key lands, so the maps need no
-/// flood-resistant SipHash: each 8-byte word is mixed in with one multiply (FxHash's), and the
-/// rotate brings the product's well-mixed high bits down to the low bits that pick the bucket.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct OwnKeyHasher(u64);
-
-impl OwnKeyHasher {
-    const K: u64 = 0xf135_7aea_2e62_a9c5;
-
-    fn add(&mut self, word: u64) {
-        self.0 = self.0.wrapping_add(word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for OwnKeyHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        let (words, rest) = bytes.as_chunks::<8>();
-        for w in words {
-            self.add(u64::from_le_bytes(*w));
-        }
-        if !rest.is_empty() {
-            let mut last = [0_u8; 8];
-            last[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(last));
-        }
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.add(n);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.add(n as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
-    }
-}
-
-/// A map keyed by one of the instance's own keys ([`OwnKeyHasher`]).
-pub(crate) type OwnMap<K, V> = HashMap<K, V, BuildHasherDefault<OwnKeyHasher>>;
+/// A map keyed by one of the instance's own keys (its handles and its token cells): the sanctioned
+/// fast hasher (foldhash, seeded per process; ruling 311).
+pub(crate) type OwnMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 
 /// A list a request clears itself from on every answer, mostly empty.
 pub(crate) trait Listed {
