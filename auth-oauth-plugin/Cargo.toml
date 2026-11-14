@@ -28,6 +28,11 @@ busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 # runs it, and its token responses are JSON.
 serde_json = { workspace = true }
 base64 = { workspace = true }
+# `tests/host_wire.rs` and `tests/conformance.rs` sign with an RSA key generated at test time by
+# auth-oauth's `src/tests/test_credentials.rs` (`#[path]`-included): `ring` for its random source
+# and signature check, `num-bigint` for the keygen arithmetic. Both are already in the lock.
+num-bigint = { workspace = true }
+ring = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 [lints]
 workspace = true
