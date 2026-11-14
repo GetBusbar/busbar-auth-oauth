@@ -13,7 +13,8 @@
 //! here. The driver is a state machine started on `tick` ([`Minted::tick`]) over the plugin's own
 //! need ([`Wire`], the host's connection table). Nothing here blocks: an exchange whose reply is
 //! not ready yet is read again by the `drive` its wake brings. A `tick` never re-issues a pending
-//! handle (the host refuses one in a kept cycle as FAULT); it only judges the mint deadline.
+//! open, and a pending read it re-issues that the host refuses in a kept cycle (FAULT) stays
+//! pending for that drive; a tick always judges the mint deadline.
 //!
 //! A minted token goes out only as securely as the secret that minted it ([`Minter::secure`]):
 //! a token from an https endpoint is never presented over plaintext, and a token from a private
@@ -921,10 +922,11 @@ impl Minted {
     /// and what happened.
     ///
     /// `resume`: whether this is a `drive`, which may re-issue a service pending on a handle issued
-    /// earlier. A `tick` (`!resume`) never does: in a kept cycle the host refuses such a re-issue
-    /// as FAULT (`Held::call`). It still starts an exchange and advances one that does not pend,
-    /// and it still judges the mint deadline; a pending service waits for the `drive` its wake
-    /// brings.
+    /// earlier. In a kept cycle the host refuses such a re-issue as FAULT (`Held::call`), so a
+    /// `tick` (`!resume`) never re-issues a pending open, and a pending read it re-issues that the
+    /// host refuses stays pending (a host that serves it completes the read). It still starts an
+    /// exchange and advances one that does not pend, and it still judges the mint deadline; a
+    /// pending service the host refuses waits for the `drive` its wake brings.
     pub(crate) fn tick(
         &self,
         now_ns: u64,
@@ -1085,10 +1087,13 @@ impl Minted {
                     Fail::Outage,
                 ));
             }
-            if !resume && pending_read.is_some() {
-                return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None);
-            }
+            let reissue = !resume && pending_read.is_some();
             match wire.advance_read(conn, &mut buf[..], pending_read) {
+                // A tick re-issued the pending read and the host refused it (a kept cycle): the
+                // read is still pending on its handle, for the drive its wake brings.
+                Err(ConnError::Fault) if reissue && pending_read.is_some() => {
+                    return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None)
+                }
                 Ok(got) => {
                     if got.status.is_some() {
                         *status = got.status;
