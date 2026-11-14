@@ -150,6 +150,10 @@ pub(crate) type OwnMap<K, V> =
 mod test_support;
 
 #[cfg(test)]
+#[path = "tests/test_credentials.rs"]
+mod test_credentials;
+
+#[cfg(test)]
 #[path = "tests/lib_tests.rs"]
 mod tests;
 
