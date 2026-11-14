@@ -95,7 +95,7 @@ fn the_exchange_request_is_the_previous_releases_form_with_the_stated_scope() {
     ));
     let req = Scoped::new(Arc::clone(&x), "fs_read_file fs_write_file").request();
     assert_eq!(req.need, crate::mint::need::TOKEN_URL);
-    assert_eq!(req.target, "https://as.example/token");
+    assert_eq!(&*req.target, "https://as.example/token");
     assert_eq!(
         req.fields,
         [
