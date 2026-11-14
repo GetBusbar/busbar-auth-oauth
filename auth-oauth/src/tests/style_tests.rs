@@ -570,6 +570,21 @@ fn jwt_and_exchange_cache_identity_includes_credential_and_settings() {
         exchange("first-subject", "https://two.example").scope_key(b"read")
     );
     assert_ne!(a.scope_key(b"read"), a.scope_key(b"write"));
+
+    // The scope key is SHA-256 over `key || 0x00 || scope`, byte for byte the digest the
+    // portable `sha2` implementation gives, for scopes around the block boundaries.
+    for len in (0..=200).chain([1023, 1024]) {
+        let scope: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        let want: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(a.key());
+            h.update([0]);
+            h.update(&scope);
+            h.finalize().into()
+        };
+        assert_eq!(a.scope_key(&scope), want, "scope of {len} bytes");
+    }
 }
 
 /// EVERY REFUSAL OF A TOKEN-EXCHANGE BINDING IS NAMED AT ONCE: a mistyped setting no longer hides
