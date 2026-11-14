@@ -228,7 +228,7 @@ impl CachedToken {
         if t.eq_ignore_ascii_case("bearer") {
             return None;
         }
-        Some(crate::cold::not_bearer(t))
+        Some(crate::cold::not_bearer(t, is_plain_word(t)))
     }
 
     /// Why an RFC 8693 exchange's token is not one to present: its `issued_token_type` is stated
@@ -238,13 +238,21 @@ impl CachedToken {
         if t == token_exchange::ACCESS_TOKEN_TYPE || t == token_exchange::JWT_TOKEN_TYPE {
             return None;
         }
-        Some(crate::cold::not_access_token(t))
+        Some(crate::cold::not_access_token(t, is_plain_word(t)))
     }
 
     /// The sealed credential, when there is one to present.
     pub(crate) fn header(&self) -> Option<&Cred> {
         self.presentable.then_some(&self.token)
     }
+}
+
+/// Whether a reply's type word `t` is a short token of plain characters, which a refusal may quote.
+fn is_plain_word(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 64
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/:".contains(&b))
 }
 
 /// Seconds to sleep before the next re-mint, given a token that expires at `expires_at` (epoch secs).

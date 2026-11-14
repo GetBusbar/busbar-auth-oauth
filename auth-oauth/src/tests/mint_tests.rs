@@ -88,7 +88,7 @@ impl Wire for Scripted {
         _: u64,
     ) -> Result<ConnId, ConnError> {
         self.sent.lock().unwrap().push((
-            String::from(&*req.target),
+            req.target.to_string(),
             req.fields
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
