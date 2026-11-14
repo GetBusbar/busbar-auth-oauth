@@ -449,9 +449,7 @@ impl Oauth {
     pub(crate) fn exchange_ready(&self, binding: &crate::style::ExchangeBinding) -> bool {
         let now = self.wall_secs();
         let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
-        // busbar:expect(bp::state_scan, reason = "config: the readiness fact is read when the host reports a binding's status, never on a call's path")
-        let mut tried = cache.values().filter(|c| binding.owns(c)).peekable();
-        tried.peek().is_none() || tried.any(|c| !c.backing_off(now))
+        crate::cold::ready_of(cache.values(), |c| binding.owns(c), |c| !c.backing_off(now))
     }
 
     /// Forget `ticket` as waiting on the on-demand cell `key` (its call answered after all).
@@ -461,7 +459,7 @@ impl Oauth {
         }
         let mut w = self.exchange_waiters.held();
         if let Some(waiting) = w.get_mut(&key) {
-            waiting.retain(|t| *t != ticket);
+            crate::cold::retain_vec(waiting, |t| *t != ticket);
             if waiting.is_empty() {
                 w.remove(&key);
             }
@@ -475,7 +473,7 @@ impl Oauth {
         }
         let mut failed = self.exchange_failed.held();
         let before = failed.len();
-        failed.retain(|t| *t != ticket);
+        crate::cold::retain_vec(&mut failed, |t| *t != ticket);
         failed.len() != before
     }
 
@@ -488,19 +486,16 @@ impl Oauth {
     /// and settings): its token survives the reload as a scheduled style's does.
     pub(crate) fn retire(&self, generation: u64) {
         let live: Vec<[u8; 32]> = self.handles.update(|handles| {
-            handles.retain(|_, (g, _)| *g != generation);
-            handles
-                .values()
-                .filter_map(|(_, b)| match b {
-                    Binding::Exchange(x) => Some(x.key()),
-                    Binding::Minted(_) => None,
-                })
-                .collect()
+            crate::cold::retain_map(handles, |_, (g, _)| *g != generation);
+            crate::cold::gather(handles.values().filter_map(|(_, b)| match b {
+                Binding::Exchange(x) => Some(x.key()),
+                Binding::Minted(_) => None,
+            }))
         });
 
         let mut cache = self.cache_mut();
         let waiting = self.exchange_waiters.held();
-        cache.retain(|key, c| {
+        crate::cold::retain_map(&mut cache, |key, c| {
             Arc::strong_count(c) > 1
                 || !c.idle()
                 || waiting.get(key).is_some_and(|w| !w.is_empty())
@@ -521,18 +516,18 @@ impl Oauth {
         if ticket.is_none() || self.waiters.surely_empty() {
             return;
         }
-        self.waiters.held().retain(|t| *t != ticket);
+        crate::cold::retain_vec(&mut self.waiters.held(), |t| *t != ticket);
     }
 
     /// `cancel`: forget `ticket`.
     pub(crate) fn unpark(&self, ticket: Ticket) {
         self.unpark_mint(ticket);
 
-        self.exchange_waiters.held().retain(|_, waiting| {
-            waiting.retain(|t| *t != ticket);
+        crate::cold::retain_map(&mut self.exchange_waiters.held(), |_, waiting| {
+            crate::cold::retain_vec(waiting, |t| *t != ticket);
             !waiting.is_empty()
         });
-        self.exchange_failed.held().retain(|t| *t != ticket);
+        crate::cold::retain_vec(&mut self.exchange_failed.held(), |t| *t != ticket);
     }
 
     /// A mint is wanted now (a binding opened; a request waits on a token): wake the driver
@@ -683,14 +678,10 @@ impl Oauth {
                 }
                 Some(Report::MintFailed(e)) => {
                     logged_failure(&cell, &e);
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failed mint's text is built once, on the mint's failure path"
-                    )]
                     diags.push(
                         diag::OAUTH_MINT_FAILED,
                         WARN,
-                        format!("OAuth token mint failed; will retry error={e}"),
+                        crate::cold::mint_failed_diag(&e),
                     );
                 }
                 None => {}
@@ -776,14 +767,10 @@ impl Oauth {
             }
             Some(Report::MintFailed(e)) => {
                 logged_failure(cell, &e);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failed exchange's text is built once, on the exchange's failure path"
-                )]
                 diags.push(
                     diag::OAUTH_MINT_FAILED,
                     WARN,
-                    format!("the RFC 8693 exchange failed; the call is refused error={e}"),
+                    crate::cold::exchange_failed_diag(&e),
                 );
                 Some(true)
             }

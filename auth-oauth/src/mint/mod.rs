@@ -31,7 +31,6 @@ pub(crate) mod jwt_bearer;
 pub(crate) mod oauth_client_credentials;
 pub(crate) mod token_exchange;
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
@@ -229,22 +228,7 @@ impl CachedToken {
         if t.eq_ignore_ascii_case("bearer") {
             return None;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal's text is built once, on the mint's failure path"
-        )]
-        let why = if t == "N_A" {
-            "token endpoint returned token_type N_A: the exchange issued no bearer token (RFC \
-             8693 §2.2.1); it is not presented"
-                .to_string()
-        } else {
-            format!(
-                "token endpoint returned token_type {}, not a bearer token (RFC 6749 §7.1); it is \
-                 not presented",
-                shown(t)
-            )
-        };
-        Some(why)
+        Some(crate::cold::not_bearer(t))
     }
 
     /// Why an RFC 8693 exchange's token is not one to present: its `issued_token_type` is stated
@@ -254,40 +238,12 @@ impl CachedToken {
         if t == token_exchange::ACCESS_TOKEN_TYPE || t == token_exchange::JWT_TOKEN_TYPE {
             return None;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal's text is built once, on the mint's failure path"
-        )]
-        let why = format!(
-            "token endpoint returned issued_token_type {}, neither an access token nor a JWT (RFC \
-             8693 §2.2.1); it is not presented",
-            shown(t)
-        );
-        Some(why)
+        Some(crate::cold::not_access_token(t))
     }
 
     /// The sealed credential, when there is one to present.
     pub(crate) fn header(&self) -> Option<&Cred> {
         self.presentable.then_some(&self.token)
-    }
-}
-
-/// A reply's type word as a refusal names it: quoted when it is a short token of plain characters,
-/// else described (an endpoint's text is never echoed beyond that).
-fn shown(t: &str) -> Cow<'static, str> {
-    let plain = !t.is_empty()
-        && t.len() <= 64
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/:".contains(&b));
-    if plain {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal's text is built once, on the mint's failure path"
-        )]
-        let quoted = format!("`{t}`");
-        Cow::Owned(quoted)
-    } else {
-        Cow::Borrowed("an unrecognised value")
     }
 }
 
@@ -350,16 +306,7 @@ struct TokenResponse {
 pub(crate) fn access_token(json: &str) -> Result<Zeroizing<String>, String> {
     match wiped_member(json, b"access_token") {
         Some(token) => Ok(token),
-        None => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal's text is built once, on the mint's failure path"
-            )]
-            let why = "token response JSON invalid: a field is missing or has the wrong type (the \
-                       decoder's text is withheld)"
-                .to_string();
-            Err(why)
-        }
+        None => Err(crate::cold::token_field_missing()),
     }
 }
 
@@ -415,21 +362,10 @@ pub(crate) fn parse_sealed(
     let replaced = std::str::from_utf8(body).is_err();
     let body = lossy_wiped(body);
     if !(200..300).contains(&status) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal's text is built once, on the mint's failure path"
-        )]
-        let refused = match (http::StatusCode::from_u16(status), oauth_error_code(&body)) {
-            (Ok(named), Some(code)) => {
-                format!("token endpoint returned {named}: {}", code.as_str())
-            }
-            (Ok(named), None) => format!("token endpoint returned {named}"),
-            (Err(_), Some(code)) => {
-                format!("token endpoint returned {status}: {}", code.as_str())
-            }
-            (Err(_), None) => format!("token endpoint returned {status}"),
-        };
-        return Err(refused);
+        return Err(crate::cold::token_endpoint_refused(
+            status,
+            oauth_error_code(&body).as_ref().map(|c| c.as_str()),
+        ));
     }
 
     let tok: TokenResponse =
@@ -576,6 +512,9 @@ enum Attempt {
         /// The buffer `body` grows into: a growth fills it and swaps, and the old buffer, wiped,
         /// is kept to grow into next.
         spare: Zeroizing<Vec<u8>>,
+        /// The read buffer each tick fills from the connection, sized once when the exchange opens
+        /// and wiped on drop.
+        buf: Zeroizing<Vec<u8>>,
     },
 }
 
@@ -809,15 +748,7 @@ impl Minted {
     /// while the cell backs off; `None` outside the window.
     pub(crate) fn backoff_reason(&self, now: u64) -> Option<String> {
         let (why, secs) = self.backoff(now)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal's text is built once, on the failure path"
-        )]
-        let reason = format!(
-            "the RFC 8693 token exchange for this call's scope failed ({why}); it is not tried \
-             again for {secs} s, and the call is refused rather than made unauthenticated"
-        );
-        Some(reason)
+        Some(crate::cold::exchange_backing_off(&why, secs))
     }
 
     /// Why a call for a scope with no cell yet fails at once at wall-clock `now`, when this cell
@@ -828,16 +759,7 @@ impl Minted {
             return None;
         }
         let (why, secs) = self.backoff(now)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal's text is built once, on the failure path"
-        )]
-        let reason = format!(
-            "the RFC 8693 token endpoint is down (an exchange for another scope failed: {why}); \
-             no new scope is exchanged for {secs} s, and the call is refused rather than made \
-             unauthenticated"
-        );
-        Some(reason)
+        Some(crate::cold::exchange_endpoint_down(&why, secs))
     }
 
     /// The cached failure and the seconds its window has left at wall-clock `now`.
@@ -861,11 +783,7 @@ impl Minted {
         if !self.on_demand {
             return;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure's text is kept once, on the failure path"
-        )]
-        let kept = Some(why.to_string());
+        let kept = Some(crate::cold::owned_text(why));
         *self
             .failure
             .lock()
@@ -1003,33 +921,21 @@ impl Minted {
                 return (due_ns, None);
             }
             let Some(_) = wire else {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure's text is built once, on the mint's failure path"
-                )]
                 return self.failed(
                     &mut ex,
                     now_ns,
                     wall,
-                    "token endpoint request failed: no connection was granted for the token endpoint"
-                        .to_string(),
+                    crate::cold::no_connection_granted(),
                     Fail::Refused,
                     None,
                 );
             };
             if wall < WALL_FLOOR_SECS {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure's text is built once, on the mint's failure path"
-                )]
                 return self.failed(
                     &mut ex,
                     now_ns,
                     wall,
-                    format!(
-                        "no plausible wall clock: the host's reads {wall} s, before \
-                         {WALL_FLOOR_DATE} (or none was read); no token is minted until it does"
-                    ),
+                    crate::cold::no_plausible_clock(wall, WALL_FLOOR_DATE),
                     Fail::Unusable,
                     None,
                 );
@@ -1042,15 +948,11 @@ impl Minted {
             let body = match req.body.encoded() {
                 Ok(b) => b,
                 Err(r) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failure's text is built once, on the mint's failure path"
-                    )]
                     return self.failed(
                         &mut ex,
                         now_ns,
                         wall,
-                        format!("the token request could not be built: {r}"),
+                        crate::cold::request_not_built(&r),
                         Fail::Refused,
                         None,
                     );
@@ -1096,19 +998,16 @@ impl Minted {
                         retry_after: None,
                         body: Zeroizing::new(Vec::new()),
                         spare: Zeroizing::new(Vec::new()),
+                        buf: Zeroizing::new(vec![0_u8; READ_BUF_BYTES]),
                     };
                 }
                 Err(ConnError::Pending) => return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None),
                 Err(e) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failure's text is built once, on the mint's failure path"
-                    )]
                     return self.failed(
                         &mut ex,
                         now_ns,
                         wall,
-                        format!("token endpoint request failed: {}", conn_cause(e)),
+                        crate::cold::request_failed(conn_cause(e)),
                         Fail::of(endpoint_down(e)),
                         None,
                     );
@@ -1124,12 +1023,12 @@ impl Minted {
             retry_after,
             body,
             spare,
+            buf,
         } = &mut *ex
         else {
             return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None);
         };
         let conn = *conn;
-        let mut buf = Zeroizing::new([0_u8; READ_BUF_BYTES]);
 
         let mono_at = wire.clock().map(|c| c.mono_ns);
         let mut reads = 0_u32;
@@ -1148,15 +1047,7 @@ impl Minted {
             };
             if now_ns.saturating_add(elapsed).saturating_sub(*started_ns) >= MINT_DEADLINE_SECS * NS
             {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure's text is built once, on the mint's failure path"
-                )]
-                let why =
-                    "token endpoint response was not read before the mint deadline; refusing \
-                           to parse a partial token response"
-                        .to_string();
-                break Err((why, Fail::Outage));
+                break Err((crate::cold::response_deadline(), Fail::Outage));
             }
             match wire.advance_read(conn, &mut buf[..], pending_read) {
                 Ok(got) => {
@@ -1173,49 +1064,29 @@ impl Minted {
                             break Err((e, Fail::Refused));
                         }
                         if body.len() > self.max_response_bytes {
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "error: the failure's text is built once, on the mint's failure path"
-                            )]
-                            let why = format!(
-                                "token endpoint response exceeded the {}-byte cap; refusing \
-                                 to parse a truncated token response",
-                                self.max_response_bytes
-                            );
-                            break Err((why, Fail::Refused));
+                            break Err((
+                                crate::cold::response_over_cap(self.max_response_bytes),
+                                Fail::Refused,
+                            ));
                         }
                     }
                     if got.kind == PieceKind::Completion || (got.kind == PieceKind::Body && got.end)
                     {
                         let Some(status) = *status else {
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "error: the failure's text is built once, on the mint's failure path"
-                            )]
-                            let why = "token endpoint response ended without a response head; refusing to parse a partial token response".to_string();
-                            break Err((why, Fail::Outage));
+                            break Err((crate::cold::response_no_head(), Fail::Outage));
                         };
                         break Ok((status, std::mem::take(body)));
                     }
                 }
                 Err(ConnError::Pending) => return (now_ns.saturating_add(IN_FLIGHT_POLL_NS), None),
                 Err(ConnError::Closed) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failure's text is built once, on the mint's failure path"
-                    )]
-                    let why = "token endpoint connection failed mid-response; refusing to parse a \
-                               partial token response"
-                        .to_string();
-                    break Err((why, Fail::Outage));
+                    break Err((crate::cold::response_cut_off(), Fail::Outage));
                 }
                 Err(e) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the failure's text is built once, on the mint's failure path"
-                    )]
-                    let why = format!("token endpoint request failed: {}", conn_cause(e));
-                    break Err((why, Fail::of(endpoint_down(e))));
+                    break Err((
+                        crate::cold::request_failed(conn_cause(e)),
+                        Fail::of(endpoint_down(e)),
+                    ));
                 }
             }
         };
@@ -1228,13 +1099,7 @@ impl Minted {
             .and_then(|(status, body)| answered(status, &body, wall, self.minter.secure()))
         {
             Ok((fresh, _)) if !fresh.token.is_empty() && fresh.expires_at <= wall => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure's text is built once, on the mint's failure path"
-                )]
-                let why = "token endpoint returned an access token that has already expired \
-                           (expires_in 0); it is not presented"
-                    .to_string();
+                let why = crate::cold::token_already_expired();
                 self.failed(&mut ex, now_ns, wall, why, Fail::Unusable, retry)
             }
 
@@ -1244,13 +1109,7 @@ impl Minted {
                 if self.on_demand
                     && (fresh.token_type.is_none() || fresh.issued_token_type.is_none()) =>
             {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure's text is built once, on the mint's failure path"
-                )]
-                let why = "token exchange response requires token_type and issued_token_type; an \
-                           untyped token is not presented"
-                    .to_string();
+                let why = crate::cold::token_untyped();
                 self.failed(&mut ex, now_ns, wall, why, Fail::Unusable, retry)
             }
 
@@ -1399,12 +1258,7 @@ fn answered(
     secure: bool,
 ) -> Result<(CachedToken, bool), (String, Fail)> {
     let Ok(code) = u16::try_from(status) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure's text is built once, on the mint's failure path"
-        )]
-        let why = format!("token endpoint returned status {status}, which is no HTTP status code");
-        return Err((why, Fail::Unusable));
+        return Err((crate::cold::status_not_http(status), Fail::Unusable));
     };
     parse_sealed(code, body, wall, secure).map_err(|e| {
         let kind = if (200..300).contains(&status) {
@@ -1434,14 +1288,7 @@ fn append_wiped(
             .min(cap.saturating_add(READ_BUF_BYTES))
             .max(need);
         if spare.try_reserve_exact(want).is_err() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the failure's text is built once, on the mint's failure path"
-            )]
-            let why = "token endpoint response could not be buffered; refusing to parse a partial \
-                       token response"
-                .to_string();
-            return Err(why);
+            return Err(crate::cold::response_not_buffered());
         }
         spare.extend_from_slice(body);
         std::mem::swap(body, spare);
