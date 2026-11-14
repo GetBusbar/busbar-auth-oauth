@@ -37,5 +37,3 @@ base64 = { workspace = true }
 num-bigint = { workspace = true }
 ring = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
-[lints]
-workspace = true
