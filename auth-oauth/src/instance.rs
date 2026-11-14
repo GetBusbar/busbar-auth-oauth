@@ -433,7 +433,7 @@ impl Oauth {
                     && c.idle()
                     && !c.backing_off(now)
                     && !c.cooling_down(now)
-                    && !waiting.waited(k)
+                    && !waiting.get(*k).is_some_and(|w| !w.is_empty())
             })
             .min_by_key(|(_, c)| c.last_used())
             .map(|(k, _)| *k)
@@ -503,7 +503,7 @@ impl Oauth {
         cache.retain(|key, c| {
             Arc::strong_count(c) > 1
                 || !c.idle()
-                || waiting.waited(key)
+                || waiting.get(key).is_some_and(|w| !w.is_empty())
                 || c.exchange().is_some_and(|x| live.contains(&x.binding()))
         });
     }
