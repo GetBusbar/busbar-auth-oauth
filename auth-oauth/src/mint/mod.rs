@@ -14,6 +14,10 @@
 //! need ([`Wire`], the host's connection table). Nothing here blocks: an exchange whose reply is
 //! not ready yet is read again by the next `drive` its wake brings, or the next `tick`.
 //!
+//! A minted token goes out only as securely as the secret that minted it ([`Minter::secure`]):
+//! a token from an https endpoint is never presented over plaintext, and a token from a private
+//! or loopback http endpoint (which config admits only for such hosts) may be.
+//!
 //! The expired-token rule (RFC 6750 §3.1, RFC 6749 §5.1): a token is never presented at or past
 //! its expiry. When a scheduled style's cached token has expired before its refresh landed (the
 //! host was suspended, say, so the tick clock did not move while the wall clock did), the call
@@ -152,6 +156,16 @@ impl Minter {
             Minter::TokenExchange(x) => Ok(x.request()),
         }
     }
+
+    /// Whether this style's tokens must go out on a secured connection: the requirement its own
+    /// secret carries (derived from its configured token endpoint), never a constant.
+    pub(crate) fn secure(&self) -> bool {
+        match self {
+            Minter::JwtBearer(s) => s.secure(),
+            Minter::ClientCredentials(c) => c.secure(),
+            Minter::TokenExchange(x) => x.exchange().secure(),
+        }
+    }
 }
 
 /// A minted access token and the wall-clock epoch second it expires at.
@@ -180,10 +194,20 @@ impl CachedToken {
     /// Construct a `CachedToken`, capturing its credential without a plaintext header copy. The second value is whether the
     /// token holds bytes invalid in a header value, so it is never presented (the caller reports it). The token
     /// arrives already wiped on drop (a response's token is read into a wiped buffer and moved
-    /// here, [`access_token`]).
-    pub(crate) fn new(mut token: Zeroizing<String>, expires_at: u64) -> (Self, bool) {
+    /// here, [`access_token`]). It goes out only on a secured connection ([`CachedToken::sealed`]).
+    pub(crate) fn new(token: Zeroizing<String>, expires_at: u64) -> (Self, bool) {
+        Self::sealed(token, expires_at, true)
+    }
+
+    /// [`CachedToken::new`] for a token that goes out only on a secured connection when `secure`:
+    /// the requirement of the secret that minted it ([`Minter::secure`]).
+    pub(crate) fn sealed(
+        mut token: Zeroizing<String>,
+        expires_at: u64,
+        secure: bool,
+    ) -> (Self, bool) {
         let token = Cred::captured(Zeroizing::new(std::mem::take(&mut *token).into_bytes()))
-            .require_secure();
+            .require_secure_if(secure);
         let invalid = !token.is_field_value();
         let presentable = !token.is_empty() && !invalid;
         (
@@ -370,10 +394,23 @@ fn oauth_error_code(body: &str) -> Option<Zeroizing<String>> {
 /// Parse a finished token response: a non-2xx status is the endpoint's refusal, named with its
 /// status and error code only; otherwise the JSON token, with whether that token cannot be
 /// presented (it holds bytes invalid in a header value, or a byte the lossy decode replaced).
+/// Its token goes out only on a secured connection ([`parse_sealed`]).
+#[cfg(test)]
 pub(crate) fn parse_response(
     status: u16,
     body: &[u8],
     now: u64,
+) -> Result<(CachedToken, bool), String> {
+    parse_sealed(status, body, now, true)
+}
+
+/// Parse a finished token response (the refusal, or the token and whether it cannot be presented),
+/// its token going out only on a secured connection when `secure` ([`CachedToken::sealed`]).
+pub(crate) fn parse_sealed(
+    status: u16,
+    body: &[u8],
+    now: u64,
+    secure: bool,
 ) -> Result<(CachedToken, bool), String> {
     let replaced = std::str::from_utf8(body).is_err();
     let body = lossy_wiped(body);
@@ -401,7 +438,8 @@ pub(crate) fn parse_response(
     let mut read = access_token(&body)?;
     let token = Zeroizing::new(std::mem::take(&mut *read));
     let forged = replaced && token.contains('\u{FFFD}');
-    let (mut cached, invalid) = CachedToken::new(token, now.saturating_add(tok.expires_in));
+    let (mut cached, invalid) =
+        CachedToken::sealed(token, now.saturating_add(tok.expires_in), secure);
     cached.token_type = tok.token_type;
     cached.issued_token_type = tok.issued_token_type;
     Ok((cached, invalid || forged))
@@ -1186,17 +1224,19 @@ impl Minted {
             connection.release();
         }
         wire.close(conn);
-        match finished.and_then(|(status, body)| answered(status, &body, wall)) {
-            Ok((fresh, _)) if !fresh.token.is_empty() && fresh.expires_at <= wall => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the failure's text is built once, on the mint's failure path"
-                )]
-                let why = "token endpoint returned an access token that has already expired \
-                           (expires_in 0); it is not presented"
-                    .to_string();
-                self.failed(&mut ex, now_ns, wall, why, Fail::Unusable, retry)
-            }
+        match finished
+            .and_then(|(status, body)| answered(status, &body, wall, self.minter.secure()))
+        {
+            Ok((fresh, _)) if !fresh.token.is_empty() && fresh.expires_at <= wall => self.failed(
+                &mut ex,
+                now_ns,
+                wall,
+                "token endpoint returned an access token that has already expired (expires_in 0); \
+                 it is not presented"
+                    .to_string(),
+                Fail::Unusable,
+                retry,
+            ),
 
             // RFC 8693 uses access_token for arbitrary security tokens. Its required
             // type metadata must identify a usable bearer before it enters the cache.
@@ -1349,10 +1389,15 @@ impl Minted {
     }
 }
 
-/// A finished reply at wall-clock `wall`, judged ([`parse_response`]): a status past 16 bits is no
-/// HTTP status at all; a failure of a reply that answered 2xx is UNUSABLE, else an outage or a
-/// refusal by its status.
-fn answered(status: u32, body: &[u8], wall: u64) -> Result<(CachedToken, bool), (String, Fail)> {
+/// A finished reply at wall-clock `wall`, judged ([`parse_sealed`], its token sealed by `secure`):
+/// a status past 16 bits is no HTTP status at all; a failure of a reply that answered 2xx is
+/// UNUSABLE, else an outage or a refusal by its status.
+fn answered(
+    status: u32,
+    body: &[u8],
+    wall: u64,
+    secure: bool,
+) -> Result<(CachedToken, bool), (String, Fail)> {
     let Ok(code) = u16::try_from(status) else {
         #[expect(
             clippy::disallowed_methods,
@@ -1361,7 +1406,7 @@ fn answered(status: u32, body: &[u8], wall: u64) -> Result<(CachedToken, bool), 
         let why = format!("token endpoint returned status {status}, which is no HTTP status code");
         return Err((why, Fail::Unusable));
     };
-    parse_response(code, body, wall).map_err(|e| {
+    parse_sealed(code, body, wall, secure).map_err(|e| {
         let kind = if (200..300).contains(&status) {
             Fail::Unusable
         } else {
