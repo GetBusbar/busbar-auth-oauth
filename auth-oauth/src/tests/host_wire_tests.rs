@@ -1096,7 +1096,7 @@ fn client_credentials(token_url: &str) -> crate::mint::Minter {
 fn jwt_bearer(token_uri: &str) -> crate::mint::Minter {
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": token_uri,
     })
     .to_string();
