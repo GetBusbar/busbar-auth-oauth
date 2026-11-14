@@ -148,8 +148,6 @@ fn oauth_client_credentials_mints_on_tick_and_honours_the_expired_token_rule() {
     let host = TestHost::new();
     let w = Arc::new(Scripted::default());
     let o = instance(&w);
-    // A synthetic secret made at test time, ending in the form's own `&`.
-    let secret = crate::test_credentials::synthetic_secret("instance");
     let h = open(
         &o,
         style::OAUTH_CLIENT_CREDENTIALS,

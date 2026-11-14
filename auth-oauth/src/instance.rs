@@ -5,9 +5,8 @@
 //! waiting tickets. The door is the SDK's safe outbound-auth kit (`lib.rs`), which keeps each
 //! answer's envelope itself.
 
-use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::HashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
@@ -25,7 +24,6 @@ use crate::mint::host_wire::HostWire;
 use crate::mint::{Minted, Minter, Pause, Report, Wire, MIN_SLEEP_SECS};
 use crate::stripes::Striped;
 use crate::style::Binding;
-use crate::OwnMap;
 
 /// The index of each diagnostic id in the Statement (`crate::DIAG_IDS`).
 pub(crate) mod diag {
@@ -54,10 +52,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A map keyed by one of the instance's own keys (its handles and its token cells): the sanctioned
-/// fast hasher (foldhash, seeded per process; ruling 311).
-pub(crate) type OwnMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
-
 /// A list a request clears itself from on every answer, mostly empty.
 pub(crate) trait Listed {
     /// Nothing is listed.
@@ -70,7 +64,7 @@ impl Listed for Vec<Ticket> {
     }
 }
 
-impl<K, V, S> Listed for HashMap<K, V, S> {
+impl<K, V> Listed for HashMap<K, V> {
     fn is_empty(&self) -> bool {
         HashMap::is_empty(self)
     }
@@ -169,17 +163,17 @@ pub struct Oauth {
     next_handle: AtomicU64,
     /// The handles, by handle: read by every request ([`Oauth::with_bound`]), so striped per
     /// thread ([`Striped`]); written as a binding opens and as a generation retires.
-    handles: Striped<OwnMap<u64, (u64, Binding)>>,
+    handles: Striped<HashMap<u64, (u64, Binding)>>,
     /// The token cells, by cache key: a call that finds its cell usable reads it under the read
     /// lock; every change (and every park) takes the write lock.
-    cache: RwLock<OwnMap<[u8; 32], Arc<Minted>>>,
+    cache: RwLock<HashMap<[u8; 32], Arc<Minted>>>,
     /// The count each on-demand cell's use is stamped with ([`Minted::touch`]): the least recently
     /// used idle cell is the one evicted past [`MAX_SCOPE_CELLS`].
     uses: AtomicU64,
     waiters: Hinted<Vec<Ticket>>,
     /// The tickets waiting on each on-demand cell's exchange (a token-exchange scope), by its cache
     /// key: woken when it lands, or failed when it fails. Taken after `cache` wherever both are.
-    exchange_waiters: Hinted<OwnMap<[u8; 32], Vec<Ticket>>>,
+    exchange_waiters: Hinted<HashMap<[u8; 32], Vec<Ticket>>>,
     /// The tickets whose exchange failed: their resumed call answers FAILED (the attempt fails, as
     /// the previous release failed the call whose exchange the authorization server refused).
     exchange_failed: Hinted<Vec<Ticket>>,
@@ -253,7 +247,7 @@ fn cache_secret() -> Result<Zeroizing<[u8; 32]>, Refusal> {
 
 impl Oauth {
     /// The token cache, to change.
-    fn cache_mut(&self) -> RwLockWriteGuard<'_, OwnMap<[u8; 32], Arc<Minted>>> {
+    fn cache_mut(&self) -> RwLockWriteGuard<'_, HashMap<[u8; 32], Arc<Minted>>> {
         self.cache.write().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -284,11 +278,11 @@ impl Oauth {
             wall: AtomicU64::new(0),
             generation: AtomicU64::new(generation),
             next_handle: AtomicU64::new(1),
-            handles: Striped::new(OwnMap::default()),
-            cache: RwLock::new(OwnMap::default()),
+            handles: Striped::new(HashMap::default()),
+            cache: RwLock::new(HashMap::default()),
             uses: AtomicU64::new(FIRST_USE),
             waiters: Hinted::new(Vec::new()),
-            exchange_waiters: Hinted::new(OwnMap::default()),
+            exchange_waiters: Hinted::new(HashMap::default()),
             exchange_failed: Hinted::new(Vec::new()),
             cells: Mutex::new(Vec::new()),
         }
@@ -423,7 +417,7 @@ impl Oauth {
     /// With none, the new scope is refused ([`SCOPES_BUSY`]).
     fn make_room(
         &self,
-        cache: &mut OwnMap<[u8; 32], Arc<Minted>>,
+        cache: &mut HashMap<[u8; 32], Arc<Minted>>,
         mine: &impl Fn(&Minted) -> bool,
     ) -> Result<(), Cow<'static, str>> {
         if cache.values().filter(|c| mine(c)).count() < MAX_SCOPE_CELLS {

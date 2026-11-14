@@ -1224,7 +1224,9 @@ impl Minted {
             connection.release();
         }
         wire.close(conn);
-        match finished.and_then(|(status, body)| answered(status, &body, wall)) {
+        match finished
+            .and_then(|(status, body)| answered(status, &body, wall, self.minter.secure()))
+        {
             Ok((fresh, _)) if !fresh.token.is_empty() && fresh.expires_at <= wall => {
                 #[expect(
                     clippy::disallowed_methods,
