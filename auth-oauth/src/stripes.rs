@@ -74,10 +74,11 @@ impl<T: Clone> Striped<T> {
     /// `value` in `count` stripes (`count` a power of two).
     fn with_stripes(value: T, count: usize) -> Self {
         debug_assert!(count.is_power_of_two());
+        let stripes: Box<[Stripe<T>]> = (0..count)
+            .map(|_| Stripe(RwLock::new(value.clone())))
+            .collect();
         Self {
-            stripes: (0..count)
-                .map(|_| Stripe(RwLock::new(value.clone())))
-                .collect(),
+            stripes,
             writer: Mutex::new(()),
         }
     }

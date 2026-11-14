@@ -128,10 +128,7 @@ pub enum Refusal {
 impl Refusal {
     /// The line `open_outbound` answers.
     pub fn line(&self) -> String {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's line is built once, when the binding is refused"
-        )]
+        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
         let line = match self {
             Refusal::Credential(t) => format!("credential: {t}"),
             Refusal::Settings(t) => format!("settings: {t}"),
@@ -167,16 +164,12 @@ const INSTANCE_KEYS: &[&[&str]] = &[
 /// Findings for unknown keys and malformed present settings.
 pub(crate) fn instance_keys(settings: &[u8]) -> Result<(), Vec<Refusal>> {
     let m = object(Some(settings)).map_err(|r| vec![r])?;
-    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a settings object are collected once, when it is refused")
     let mut refusals = Vec::new();
     for k in m
         .keys()
         .filter(|k| !INSTANCE_KEYS.iter().any(|row| row.contains(&k.as_str())))
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the settings are refused"
-        )]
+        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
         refusals.push(Refusal::Settings(Cow::Owned(format!("unknown key `{k}`"))));
     }
     for key in [
@@ -210,16 +203,12 @@ const FORWARDED_KEYS: &[&str] = &["token_url", "token_uri", "scope", "subject"];
 /// optional key must not silently fall back to its default. A forwarded key the style does not
 /// read is logged as ignored, once per key.
 fn deny_unknown(m: &Settings<'_>, allowed: &[&str], style: &str) -> Result<(), Vec<Refusal>> {
-    // busbar:expect(bp::fresh_buffer, reason = "error: the refusals of a settings object are collected once, when it is refused")
     let mut unknown = Vec::new();
     for k in m
         .keys()
         .filter(|k| !allowed.contains(&k.as_str()) && !FORWARDED_KEYS.contains(&k.as_str()))
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the settings are refused"
-        )]
+        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
         unknown.push(Refusal::Settings(Cow::Owned(format!("unknown key `{k}`"))));
     }
     if !unknown.is_empty() {
@@ -270,10 +259,7 @@ fn field<T: for<'de> Deserialize<'de>>(
     match serde_json::from_str::<T>(raw.get()) {
         Ok(v) => Ok(Some(v)),
         Err(_) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refusal's text is built once, when the settings are refused"
-            )]
+            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
             let why = format!("outbound auth setting `{key}` is invalid: it must be {want}");
             Err(Refusal::Settings(Cow::Owned(why)))
         }
@@ -296,10 +282,7 @@ fn kept<T>(refusals: &mut Vec<Refusal>, read: Result<T, Refusal>) -> Option<T> {
 fn text(m: &Settings<'_>, key: &str) -> Result<Option<String>, Refusal> {
     let value = field::<String>(m, key, "a string")?;
     if value.as_ref().is_some_and(|s| s.trim().is_empty()) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the settings are refused"
-        )]
+        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
         let why =
             format!("outbound auth setting `{key}` is invalid: it must be a non-blank string");
         return Err(Refusal::Settings(Cow::Owned(why)));
@@ -320,10 +303,7 @@ fn max_response_bytes(m: &Settings<'_>) -> Result<usize, Refusal> {
     if MAX_RESPONSE_BYTES_RANGE.contains(&max) {
         return Ok(max);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's text is built once, when the settings are refused"
-    )]
+    // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
     let why = format!(
         "outbound auth setting `max_response_bytes` is invalid: it must be from {} to {}",
         MAX_RESPONSE_BYTES_RANGE.start(),
@@ -488,10 +468,7 @@ pub fn open_binding(
         }
         JWT_BEARER => open_jwt_bearer(&m, credential_text, credential, settings, cache),
         other => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refusal's text is built once, when the binding is refused"
-            )]
+            // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
             let why = format!("outbound auth style `{other}` is not served by this plugin");
             Err(vec![Refusal::Settings(Cow::Owned(why))])
         }
@@ -527,10 +504,7 @@ fn token_endpoint(url: &str) -> Result<(), Cow<'static, str>> {
 pub fn check_settings(style: &str, settings: &[u8]) -> Result<(), Vec<Refusal>> {
     let m = object(Some(settings)).map_err(|r| vec![r])?;
     if style != OAUTH_CLIENT_CREDENTIALS {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is built once, when the settings are refused"
-        )]
+        // TODO(cold): failure text built per refusal; route it through the central cold module once that is on dev.
         let why = format!("style '{style}' has no settings-only validator");
         return Err(vec![Refusal::Settings(Cow::Owned(why))]);
     }
