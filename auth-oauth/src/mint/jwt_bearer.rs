@@ -139,6 +139,12 @@ pub(crate) fn private_key(json: &str) -> Result<Zeroizing<String>, String> {
 }
 
 impl Signer {
+    /// Whether the key, and so the tokens it mints, go out only on a secured connection (the
+    /// endpoint it posts to is https).
+    pub(crate) fn secure(&self) -> bool {
+        self.key.secure_required()
+    }
+
     /// The assertion's signing input for `now` (epoch seconds): `header.claims`, the url-safe
     /// unpadded base64 of the fixed RS256 header and the claim set (RFC 7523). Public material: the
     /// chip appends the signature as the form is written.
