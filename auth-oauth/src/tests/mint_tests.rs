@@ -885,7 +885,7 @@ fn an_on_demand_read_racing_the_exchange_never_presents_nothing() {
 fn no_mint_without_a_plausible_wall_clock() {
     let sa = serde_json::json!({
         "client_email": "svc@proj.iam.gserviceaccount.com",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();

@@ -54,12 +54,17 @@
 mod instance;
 mod migrate;
 mod mint;
+mod stripes;
 mod style;
 mod token_response;
 
 #[cfg(test)]
 #[path = "tests/support.rs"]
 mod test_support;
+
+#[cfg(test)]
+#[path = "tests/test_credentials.rs"]
+mod test_credentials;
 
 #[cfg(test)]
 #[path = "tests/lib_tests.rs"]
@@ -273,70 +278,89 @@ impl Oauth {
         if !ask.own {
             return Poll::Ready(FieldsAnswer::Refused);
         }
-        let Some(bound) = self.bound(ask.handle) else {
-            return Poll::Ready(FieldsAnswer::Refused);
-        };
+        // The binding is read under the handle table's (striped) read lock, borrowed, not cloned.
+        let pending = self.with_bound(ask.handle, |bound| match bound {
+            None => Some(Poll::Ready(FieldsAnswer::Refused)),
+            Some(style::Binding::Minted(m)) => {
+                self.saw_wall(ask.timestamp);
+                let now = self.wall_secs();
+                Some(self.minted(m, ask.ticket, now, host, &mut *present))
+            }
+            Some(style::Binding::Exchange(x)) => self.exchanged(x, ask, present),
+        });
+        pending.unwrap_or_else(|| {
+            self.mint_soon(host);
+            Poll::Pending
+        })
+    }
+
+    /// A token-exchange binding's answer; `None`: the call waits for its scope's exchange, which
+    /// the caller asks to start once it holds no lock.
+    fn exchanged(
+        &self,
+        x: &style::ExchangeBinding,
+        ask: &Ask<'_>,
+        present: &mut dyn FnMut(&Cred),
+    ) -> Option<Poll<FieldsAnswer>> {
         self.saw_wall(ask.timestamp);
         let now = self.wall_secs();
-        let x = match bound {
-            style::Binding::Minted(m) => return self.minted(&m, ask.ticket, now, host, present),
-            style::Binding::Exchange(x) => x,
-        };
         let ticket = ask.ticket;
         if !ticket.is_none() && self.exchange_failed(ticket) {
-            return Poll::Ready(FieldsAnswer::Failed(Cow::Borrowed(EXCHANGE_FAILED)));
+            return Some(Poll::Ready(FieldsAnswer::Failed(Cow::Borrowed(
+                EXCHANGE_FAILED,
+            ))));
         }
         let scope = ask.scope.unwrap_or_default();
         if scope.len() > MAX_SCOPE_BYTES {
-            return Poll::Ready(FieldsAnswer::Failed(Cow::Owned(format!(
+            return Some(Poll::Ready(FieldsAnswer::Failed(Cow::Owned(format!(
                 "the call's token-exchange scope is {} bytes; a scope is at most {MAX_SCOPE_BYTES} \
                  bytes, so the call is refused rather than made unauthenticated",
                 scope.len()
-            ))));
+            )))));
         }
         let Ok(scope_text) = std::str::from_utf8(scope) else {
-            return Poll::Ready(FieldsAnswer::Failed(Cow::Borrowed(
+            return Some(Poll::Ready(FieldsAnswer::Failed(Cow::Borrowed(
                 "the call's token-exchange scope is not UTF-8; the call is refused rather than exchanged with a changed scope",
-            )));
+            ))));
         };
         let key = x.scope_key(scope);
 
-        let cell = match self.exchange_cell(
+        let answered = self.exchange_cell_with(
             key,
             || x.minter(scope_text),
             ticket,
             |c| c.usable(now) || c.backing_off(now),
             |c| x.owns(c),
-        ) {
-            Ok(cell) => cell,
-            Err(why) => return Poll::Ready(FieldsAnswer::Failed(why)),
-        };
-        if let Some(why) = cell.backoff_reason(now) {
-            self.unpark_exchange(key, ticket);
-            return Poll::Ready(FieldsAnswer::Failed(Cow::Owned(why)));
-        }
-        cell.read(now, |r| match r {
-            Read::Header(h) => {
-                self.unpark_exchange(key, ticket);
-                present(h);
-                Poll::Ready(FieldsAnswer::Ready)
-            }
-            Read::Refuse(why) => {
-                self.unpark_exchange(key, ticket);
-                Poll::Ready(FieldsAnswer::Failed(Cow::Borrowed(why)))
-            }
-            Read::Wait => match cell.backoff_reason(now) {
-                Some(why) => {
+            |cell| {
+                if let Some(why) = cell.backoff_reason(now) {
                     self.unpark_exchange(key, ticket);
-                    self.exchange_failed(ticket);
-                    Poll::Ready(FieldsAnswer::Failed(Cow::Owned(why)))
+                    return Some(Poll::Ready(FieldsAnswer::Failed(Cow::Owned(why))));
                 }
-                None => {
-                    self.mint_soon(host);
-                    Poll::Pending
-                }
+                cell.read(now, |r| match r {
+                    Read::Header(h) => {
+                        self.unpark_exchange(key, ticket);
+                        present(h);
+                        Some(Poll::Ready(FieldsAnswer::Ready))
+                    }
+                    Read::Refuse(why) => {
+                        self.unpark_exchange(key, ticket);
+                        Some(Poll::Ready(FieldsAnswer::Failed(Cow::Borrowed(why))))
+                    }
+                    Read::Wait => match cell.backoff_reason(now) {
+                        Some(why) => {
+                            self.unpark_exchange(key, ticket);
+                            self.exchange_failed(ticket);
+                            Some(Poll::Ready(FieldsAnswer::Failed(Cow::Owned(why))))
+                        }
+                        None => None,
+                    },
+                })
             },
-        })
+        );
+        match answered {
+            Ok(answer) => answer,
+            Err(why) => Some(Poll::Ready(FieldsAnswer::Failed(why))),
+        }
     }
 
     /// A minted style's answer: the read, and on a wait the park and the second read.
@@ -370,12 +394,11 @@ impl Oauth {
 
     /// THE `ready` FACT of `handle`: whether `fields` would present a credential now.
     pub(crate) fn ready(&self, handle: u64) -> bool {
-        match self.bound(handle) {
+        self.with_bound(handle, |bound| match bound {
             Some(style::Binding::Minted(cell)) => cell.presents(self.wall_secs()),
-
-            Some(style::Binding::Exchange(b)) => self.exchange_ready(&b),
+            Some(style::Binding::Exchange(b)) => self.exchange_ready(b),
             None => false,
-        }
+        })
     }
 
     /// `open_outbound`'s body: bind a style; a refusal carries one `credential: …` /

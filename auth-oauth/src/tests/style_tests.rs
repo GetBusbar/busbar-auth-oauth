@@ -236,7 +236,7 @@ fn a_jwt_binding_dials_the_judged_token_uri_setting() {
     }
     let sa = serde_json::json!({
         "client_email": "svc@proj.example.test",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": "https://user:pw@oauth2.example.test/token",
     })
     .to_string();
@@ -294,7 +294,7 @@ fn a_forwarded_key_a_style_does_not_read_is_ignored_with_one_warn() {
     use crate::test_support::OAuthEvents;
     let sa = serde_json::json!({
         "client_email": "svc@proj.example.test",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
         "token_uri": "https://oauth2.example.test/token",
     })
     .to_string();
@@ -441,7 +441,7 @@ fn max_response_bytes_reaches_the_cell() {
     }
     let sa = serde_json::json!({
         "client_email": "svc@proj.example.test",
-        "private_key": include_str!("fixtures/test_sa_key.pem"),
+        "private_key": crate::test_credentials::rsa_pkcs8_pem(),
     })
     .to_string();
     let caps = Caps::default();
@@ -507,7 +507,7 @@ fn a_present_blank_client_credential_is_reported_with_the_missing_endpoint() {
 fn jwt_and_exchange_cache_identity_includes_credential_and_settings() {
     let cache = Cache::default();
     let sa = |email: &str| {
-        serde_json::json!({"client_email":email, "private_key":include_str!("fixtures/test_sa_key.pem"), "token_uri":"https://idp.example/token"}).to_string()
+        serde_json::json!({"client_email":email, "private_key":crate::test_credentials::rsa_pkcs8_pem(), "token_uri":"https://idp.example/token"}).to_string()
     };
     let first = sa("first@example.com");
     let second = sa("second@example.com");
@@ -570,6 +570,21 @@ fn jwt_and_exchange_cache_identity_includes_credential_and_settings() {
         exchange("first-subject", "https://two.example").scope_key(b"read")
     );
     assert_ne!(a.scope_key(b"read"), a.scope_key(b"write"));
+
+    // The scope key is SHA-256 over `key || 0x00 || scope`, byte for byte the digest the
+    // portable `sha2` implementation gives, for scopes around the block boundaries.
+    for len in (0..=200).chain([1023, 1024]) {
+        let scope: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        let want: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(a.key());
+            h.update([0]);
+            h.update(&scope);
+            h.finalize().into()
+        };
+        assert_eq!(a.scope_key(&scope), want, "scope of {len} bytes");
+    }
 }
 
 /// EVERY REFUSAL OF A TOKEN-EXCHANGE BINDING IS NAMED AT ONCE: a mistyped setting no longer hides
