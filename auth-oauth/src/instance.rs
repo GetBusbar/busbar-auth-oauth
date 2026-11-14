@@ -237,12 +237,9 @@ fn logged_failure(cell: &Minted, why: &str) {
 
 /// A fresh random key for an instance's token cache.
 fn cache_secret() -> Result<Zeroizing<[u8; 32]>, Refusal> {
-    use ring::rand::SecureRandom as _;
-    let mut key = Zeroizing::new([0_u8; 32]);
-    ring::rand::SystemRandom::new()
-        .fill(&mut key[..])
-        .map_err(|_| Refusal::failed("the system random source could not key the token cache"))?;
-    Ok(key)
+    busbar_contract::crypto::random::<32>()
+        .map(Zeroizing::new)
+        .map_err(|_| Refusal::failed("the system random source could not key the token cache"))
 }
 
 impl Oauth {

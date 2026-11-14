@@ -242,7 +242,6 @@ dependencies = [
  "http",
  "jsonschema",
  "num-bigint",
- "ring",
  "serde",
  "serde_json",
  "serde_urlencoded",
