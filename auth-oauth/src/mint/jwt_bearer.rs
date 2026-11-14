@@ -162,7 +162,7 @@ impl Signer {
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")),
         );
-        self.endpoint = crate::cold::shared_text(endpoint);
+        self.endpoint = crate::cold::shared_text(&endpoint);
         self
     }
 
