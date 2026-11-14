@@ -161,9 +161,9 @@ impl crate::style::TokenCache for Oauth {
         let mut joined = Zeroizing::new(Vec::with_capacity(len));
         for (i, part) in parts.iter().enumerate() {
             if i > 0 {
-                joined.push(0);
+                busbar_contract::secure::append(&mut joined, &[0]);
             }
-            joined.extend_from_slice(part);
+            busbar_contract::secure::append(&mut joined, part);
         }
         *hmac_sha256(&self.cache_secret[..], &joined)
     }
