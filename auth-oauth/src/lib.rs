@@ -106,13 +106,6 @@ mod style;
 )]
 mod token_response;
 
-/// A map keyed by one of the instance's own keys (its handle counter, a keyed cache-key digest),
-/// hashed by `instance::OwnKeyHasher` in place of SipHash. Named here, outside the request-path
-/// trees: their bad-pattern rule bans naming the std map type at all (the name stands for the
-/// default SipHash map), and this map carries its own hasher.
-pub(crate) type OwnMap<K, V> =
-    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<instance::OwnKeyHasher>>;
-
 #[cfg(test)]
 #[path = "tests/support.rs"]
 mod test_support;

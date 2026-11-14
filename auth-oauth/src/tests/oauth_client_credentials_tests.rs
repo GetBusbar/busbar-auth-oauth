@@ -51,8 +51,6 @@ fn build_accepts_a_secret_containing_a_colon() {
 /// reqwest's `.form()` did, POSTed to `token_url` with the form content type.
 #[test]
 fn the_token_request_is_the_form_1_5_5_posted() {
-    // A synthetic secret made at test time, ending in the form's own `&` and `=`.
-    let secret = crate::test_credentials::synthetic_secret("form");
     let c = build(
         "my id:fake-test-secret&t=",
         "https://login.example.com/tenant/oauth2/v2.0/token",
