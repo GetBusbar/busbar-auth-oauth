@@ -7,8 +7,12 @@
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{
+    Arc, LockResult, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard,
+};
 
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use busbar_contract::abi::sdk::auth_outbound::Diags;
@@ -49,66 +53,50 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// THE TICKETS WAITING ON ON-DEMAND CELLS: by the cell's cache key, and by ticket, so a cancelled
-/// or answered call is forgotten by its key and no sweep has to find it.
-#[derive(Default)]
-pub(crate) struct ExchangeWaiters {
-    by_key: HashMap<[u8; 32], HashSet<Ticket>>,
-    by_ticket: HashMap<Ticket, [u8; 32]>,
+/// A map keyed by one of the instance's own keys (its handles and its token cells): the sanctioned
+/// fast hasher (foldhash, seeded per process; ruling 311).
+pub(crate) type OwnMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
+/// A list a request clears itself from on every answer, mostly empty.
+pub(crate) trait Listed {
+    /// Nothing is listed.
+    fn is_empty(&self) -> bool;
 }
 
-impl ExchangeWaiters {
-    /// `ticket` waits on the cell `key` (a ticket waits on one cell).
-    fn park(&mut self, key: [u8; 32], ticket: Ticket) {
-        if let Some(was) = self.by_ticket.insert(ticket, key) {
-            if was != key {
-                self.leave(&was, ticket);
-            }
-        }
-        self.by_key.entry(key).or_default().insert(ticket);
+impl Listed for Vec<Ticket> {
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
     }
+}
 
-    /// `ticket` no longer waits at `key`.
-    fn unpark_at(&mut self, key: &[u8; 32], ticket: Ticket) {
-        if self.by_ticket.get(&ticket) == Some(key) {
-            self.by_ticket.remove(&ticket);
-        }
-        self.leave(key, ticket);
+impl<K, V, S> Listed for HashMap<K, V, S> {
+    fn is_empty(&self) -> bool {
+        HashMap::is_empty(self)
     }
+}
 
-    /// `ticket` waits on no cell.
-    fn forget(&mut self, ticket: Ticket) {
-        if let Some(key) = self.by_ticket.remove(&ticket) {
-            self.leave(&key, ticket);
-        }
-    }
+/// A TICKET LIST WHOSE EMPTINESS IS READ WITHOUT ITS LOCK: every guard records, as it is
+/// released, whether it left the list empty, so a request that only clears itself from an empty
+/// list (the steady state) takes no lock and writes no shared line. A ticket enters a waiting
+/// list only through its own call (the call parks itself) and a failed list only before the
+/// host is asked to wake it, so the call that clears it reads, after its own park or the wake, a
+/// record no older than the entry: an empty record means its ticket is not listed.
+pub(crate) struct Hinted<T: Listed> {
+    list: Mutex<T>,
+    occupied: AtomicBool,
+}
 
-    /// Every ticket waiting on `key`, no longer waiting.
-    fn take(&mut self, key: &[u8; 32]) -> HashSet<Ticket> {
-        let woken = self.by_key.remove(key).unwrap_or_default();
-        for t in &woken {
-            self.by_ticket.remove(t);
-        }
-        woken
-    }
+/// A held [`Hinted`] list; releasing it records whether it is empty.
+pub(crate) struct HintedGuard<'a, T: Listed> {
+    guard: MutexGuard<'a, T>,
+    occupied: &'a AtomicBool,
+}
 
-    /// Some ticket waits on `key`.
-    fn waited(&self, key: &[u8; 32]) -> bool {
-        self.by_key.get(key).is_some_and(|w| !w.is_empty())
-    }
-
-    /// A cell `key` has a waiting entry.
-    #[cfg(test)]
-    pub(crate) fn contains_key(&self, key: &[u8; 32]) -> bool {
-        self.by_key.contains_key(key)
-    }
-
-    fn leave(&mut self, key: &[u8; 32], ticket: Ticket) {
-        if let Some(set) = self.by_key.get_mut(key) {
-            set.remove(&ticket);
-            if set.is_empty() {
-                self.by_key.remove(key);
-            }
+impl<T: Listed> Hinted<T> {
+    fn new(list: T) -> Self {
+        Self {
+            occupied: AtomicBool::new(!list.is_empty()),
+            list: Mutex::new(list),
         }
     }
 }
