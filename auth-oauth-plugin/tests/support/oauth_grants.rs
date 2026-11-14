@@ -204,12 +204,12 @@ fn client_credentials_case() -> OAuthGrant {
     }
 }
 /// `conformance.json`'s jwt-bearer service account, its `private_key` placeholder replaced by the
-/// synthetic test-only key (`test_credentials`: a committed fixture, kept out of the case file).
+/// RSA key generated at test time (no key is committed).
 fn jwt_bearer_credential() -> String {
     let case =
         serde_json::from_str::<serde_json::Value>(include_str!("../conformance.json")).unwrap();
     let credential = case["auth"]["outbound"][1]["credential"].as_str().unwrap();
-    let placeholder = "<SYNTHETIC test-only key: auth-oauth/src/tests/test_credentials.rs puts it here at test time>";
+    let placeholder = "<generated at test time: a test-only RSA-2048 PKCS#8 key>";
     assert_eq!(
         credential.matches(placeholder).count(),
         1,

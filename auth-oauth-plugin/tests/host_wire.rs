@@ -28,7 +28,9 @@ use busbar_contract::abi::{
 use busbar_plugin_loader::dispatch::{in_head, out_head};
 use std::{collections::VecDeque, ffi::c_void, mem::size_of, sync::Mutex};
 
-// The synthetic test-only service-account key, shared with auth-oauth's unit tests.
+// The test-only RSA key, generated at test time (shared with auth-oauth's unit tests; this test uses
+// only the key, not the rest of the module).
+#[allow(dead_code)]
 #[path = "../../auth-oauth/src/tests/test_credentials.rs"]
 mod test_credentials;
 

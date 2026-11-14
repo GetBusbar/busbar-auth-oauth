@@ -143,6 +143,7 @@ dependencies = [
  "foldhash",
  "http",
  "jsonschema",
+ "num-bigint",
  "ring",
  "serde",
  "serde_json",
@@ -161,6 +162,8 @@ dependencies = [
  "busbar-auth-oauth",
  "busbar-contract",
  "busbar-plugin-loader",
+ "num-bigint",
+ "ring",
  "serde_json",
  "tokio",
 ]
