@@ -95,8 +95,8 @@ async fn a_member_under_an_oauth_grant_presents_its_minted_then_refreshed_bearer
             models: None,
             upgrades: Vec::new(),
         };
-        let section: serde_yaml::Value =
-            serde_yaml::from_str("models: {m: {provider: p}}").expect("yaml");
+        let section: busbar_contract::yaml::Value =
+            busbar_contract::yaml::from_str("models: {m: {provider: p}}").expect("yaml");
         let facts = crate::root::loader::dispatch::kinds::plane::ServedFacts {
             need_auths: vec![(DIRECTION_OUTBOUND, "oauth-client-credentials")],
             dialects: vec!["d"],
@@ -264,8 +264,8 @@ fn jwt_bearer_routes(
         models: None,
         upgrades: Vec::new(),
     };
-    let section: serde_yaml::Value =
-        serde_yaml::from_str("models: {m: {provider: p}}").expect("yaml");
+    let section: busbar_contract::yaml::Value =
+        busbar_contract::yaml::from_str("models: {m: {provider: p}}").expect("yaml");
     let facts = crate::root::loader::dispatch::kinds::plane::ServedFacts {
         need_auths: vec![(DIRECTION_OUTBOUND, "jwt-bearer")],
         dialects: vec!["d"],
