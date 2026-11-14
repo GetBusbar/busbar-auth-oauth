@@ -787,7 +787,7 @@ fn a_jwt_bearer_mint_runs_over_the_host_wire_at_the_hosts_wall_seconds() {
         let o = crate::instance::Oauth::new(1);
         let sa = serde_json::json!({
             "client_email": "svc@proj.iam.gserviceaccount.com",
-            "private_key": include_str!("fixtures/test_sa_key.pem"),
+            "private_key": crate::test_credentials::rsa_pkcs8_pem(),
             "token_uri": "https://oauth2.googleapis.com/token",
         })
         .to_string();
@@ -880,10 +880,6 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
             script.security_pending = true;
             script.secure = true;
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a test secret pinned to a secured connection"
-        )]
         let request = || TokenRequest {
             need: 1,
             target: "https://oauth2.googleapis.com/token".into(),
@@ -891,7 +887,7 @@ fn pending_security_keeps_one_connection_and_closes_on_completion_timeout_or_dro
             body: busbar_contract::abi::sdk::cred::FormBody::new().sealed(
                 "client_secret",
                 &busbar_contract::abi::sdk::test_support::chip::cred("pending-secret")
-                    .require_secure(),
+                    .require_secure_if(true),
             ),
         };
         reset();

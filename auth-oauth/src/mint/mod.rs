@@ -33,12 +33,13 @@ pub(crate) mod oauth_client_credentials;
 pub(crate) mod token_exchange;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
 use busbar_contract::abi::sdk::cred::{Cred, FormBody, SealedWrite};
 use busbar_contract::conn::{ConnError, ConnId, PieceKind};
 use zeroize::Zeroizing;
 
+use crate::stripes::Striped;
 use crate::token_response::{default_expires_in, deserialize_expires_in, wiped_member};
 use busbar_contract::abi::sdk::auth_kit::json_error;
 
@@ -593,7 +594,7 @@ pub(crate) enum Read<'a> {
 pub(crate) struct Minted {
     minter: Minter,
     max_response_bytes: usize,
-    token: RwLock<Arc<CachedToken>>,
+    token: TokenSlot,
     attempt: Mutex<Attempt>,
     refresh_failed: AtomicBool,
     /// The tick-clock instant (ns) the last token landed ([`NEVER_LANDED`]: none has): the cell's
@@ -628,6 +629,42 @@ pub(crate) struct Minted {
     pub(crate) before_usable: OnceLock<Pause>,
 }
 
+/// WHERE A CELL'S TOKEN IS HELD: a scheduled binding's token is read by every request its
+/// binding serves, from every core, so it is copied per thread stripe ([`Striped`]: no read moves
+/// a shared lock word); an on-demand scope's (one of up to `MAX_SCOPE_CELLS` per binding) is one
+/// lock, the cache's own locks being taken on its path anyway.
+enum TokenSlot {
+    /// An on-demand cell's.
+    One(RwLock<Arc<CachedToken>>),
+    /// A scheduled cell's.
+    Striped(Striped<Arc<CachedToken>>),
+}
+
+impl TokenSlot {
+    fn new(token: Arc<CachedToken>, on_demand: bool) -> Self {
+        if on_demand {
+            Self::One(RwLock::new(token))
+        } else {
+            Self::Striped(Striped::new(token))
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Arc<CachedToken>> {
+        match self {
+            Self::One(t) => t.read().unwrap_or_else(std::sync::PoisonError::into_inner),
+            Self::Striped(t) => t.read(),
+        }
+    }
+
+    /// Replace the token (every stripe holds it once this returns).
+    fn store(&self, token: Arc<CachedToken>) {
+        match self {
+            Self::One(t) => *t.write().unwrap_or_else(std::sync::PoisonError::into_inner) = token,
+            Self::Striped(t) => t.update(|held| *held = Arc::clone(&token)),
+        }
+    }
+}
+
 /// What a race test runs at a seam a call passes ([`Minted::before_usable`],
 /// `Oauth::before_mint_park`): defined by the side-file tests; production holds none, so passing
 /// the seam is one unset-cell read.
@@ -637,13 +674,15 @@ impl Minted {
     /// A cell that has minted nothing yet; its first exchange is due at once, on the next `tick` or
     /// `drive` that advances it.
     pub(crate) fn new(minter: Minter, max_response_bytes: usize) -> Self {
+        let on_demand = matches!(minter, Minter::TokenExchange(_));
         Self {
-            on_demand: matches!(minter, Minter::TokenExchange(_)),
+            on_demand,
             minter,
             max_response_bytes,
-            token: RwLock::new(Arc::new(
-                CachedToken::new(Zeroizing::new(String::new()), 0, true).0,
-            )),
+            token: TokenSlot::new(
+                Arc::new(CachedToken::new(Zeroizing::new(String::new()), 0, true).0),
+                on_demand,
+            ),
             attempt: Mutex::new(Attempt::Idle { due_ns: 0 }),
             refresh_failed: AtomicBool::new(false),
             landed_ns: AtomicU64::new(NEVER_LANDED),
@@ -768,16 +807,21 @@ impl Minted {
         );
     }
 
+    #[cfg(test)]
     fn current(&self) -> Arc<CachedToken> {
-        self.token
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        Arc::clone(&self.held())
+    }
+
+    /// The cached token, read under its lock: borrowed for the read, so no reference count is
+    /// moved on the request path. Never held while `attempt` is taken (a landing mint holds
+    /// `attempt` and then takes this lock to write).
+    fn held(&self) -> RwLockReadGuard<'_, Arc<CachedToken>> {
+        self.token.read()
     }
 
     /// Whether the first mint has populated a non-empty token.
     pub(crate) fn is_ready(&self) -> bool {
-        !self.current().token.is_empty()
+        !self.held().token.is_empty()
     }
 
     /// THE `ready` FACT at wall-clock `now` (epoch seconds), by the rule [`Minted::read`] applies:
@@ -790,7 +834,7 @@ impl Minted {
         if self.on_demand {
             return self.usable(now);
         }
-        let tok = self.current();
+        let tok = self.held();
         !tok.token.is_empty() && now < tok.expires_at && tok.header().is_some()
     }
 
@@ -802,18 +846,21 @@ impl Minted {
             return f(Read::Wait);
         }
 
-        let mut tok = self.current();
+        let mut tok = self.held();
 
         if tok.token.is_empty() {
+            drop(tok);
             return f(Read::Refuse(NO_TOKEN));
         }
         if !self.on_demand && now >= tok.expires_at {
+            drop(tok);
             let mut attempt = self
                 .attempt
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tok = self.current();
+            tok = self.held();
             if now >= tok.expires_at {
+                drop(tok);
                 let answer = self.expired(&mut attempt);
                 drop(attempt);
                 return f(answer);
@@ -1184,10 +1231,7 @@ impl Minted {
                     let floored = scheduled_refresh_secs(fresh.expires_at, now);
                     now_ns.saturating_add(floored.saturating_mul(NS))
                 };
-                *self
-                    .token
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(fresh);
+                self.token.store(Arc::new(fresh));
                 if self.on_demand {
                     let ttl = fresh_expires_at.saturating_sub(now);
                     self.retain_until.store(

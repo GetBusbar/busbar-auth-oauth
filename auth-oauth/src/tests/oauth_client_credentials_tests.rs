@@ -35,10 +35,15 @@ fn validate_credential_rejects_malformed_and_accepts_well_formed() {
 
 #[test]
 fn build_accepts_a_secret_containing_a_colon() {
-    let c = build("client-abc:secret:with:colons", "https://t", Some("s")).unwrap();
+    let c = build(
+        "client-abc:fake-test-secret:with:colons",
+        "https://t",
+        Some("s"),
+    )
+    .unwrap();
     assert_eq!(
         crate::test_support::form_text(&c.request().body),
-        "grant_type=client_credentials&client_id=client-abc&client_secret=secret%3Awith%3Acolons&scope=s"
+        "grant_type=client_credentials&client_id=client-abc&client_secret=fake-test-secret%3Awith%3Acolons&scope=s"
     );
 }
 
@@ -47,7 +52,7 @@ fn build_accepts_a_secret_containing_a_colon() {
 #[test]
 fn the_token_request_is_the_form_1_5_5_posted() {
     let c = build(
-        "my id:s3cr&t=",
+        "my id:fake-test-secret&t=",
         "https://login.example.com/tenant/oauth2/v2.0/token",
         Some("https://cognitiveservices.azure.com/.default"),
     )
@@ -66,7 +71,7 @@ fn the_token_request_is_the_form_1_5_5_posted() {
     );
     assert_eq!(
         crate::test_support::form_text(&req.body),
-        "grant_type=client_credentials&client_id=my+id&client_secret=s3cr%26t%3D&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
+        "grant_type=client_credentials&client_id=my+id&client_secret=fake-test-secret%26t%3D&scope=https%3A%2F%2Fcognitiveservices.azure.com%2F.default"
     );
 }
 

@@ -26,6 +26,7 @@ crate-type = ["rlib"]
 [dependencies]
 busbar-contract = { workspace = true }
 base64 = { workspace = true }
+foldhash = { workspace = true }
 http = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
@@ -49,3 +50,5 @@ busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 
 [package.metadata.busbar.test-contexts]
 door_steps = [{ path = "tests/root/door_steps.rs" }]
+[lints]
+workspace = true
