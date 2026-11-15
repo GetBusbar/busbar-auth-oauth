@@ -22,6 +22,9 @@ busbar-auth-oauth = { path = "../auth-oauth" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
+# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency. `tests/abi_scan.rs` (R131) and
+# `tests/door_facts.rs` use it alone.
+busbar-plugin-test = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal", "test-support"] }
 # The door's ordinary both-ways proof (`tests/conformance.rs`,
 # moved from busbar's crates/busbar-auth-oauth) load the linked door and dlopen the built cdylib over
