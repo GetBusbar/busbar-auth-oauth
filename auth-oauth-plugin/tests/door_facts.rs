@@ -27,7 +27,8 @@ fn declared() -> rendering::Read {
 /// `instance::diag`, pinned to 0, 1, 2 by the crate's own unit test).
 #[test]
 fn the_diag_indices_name_their_catalog_codes() {
-    let ids: Vec<&str> = declared().diag_ids.iter().map(String::as_str).collect();
+    let facts = declared();
+    let ids: Vec<&str> = facts.diag_ids.iter().map(String::as_str).collect();
     assert_eq!(
         ids,
         ["BUSBAR-4014", "BUSBAR-4015", "BUSBAR-4016"],
