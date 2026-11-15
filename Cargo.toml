@@ -52,11 +52,11 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "e702d4a49cb37ab735858c10a46ff45ef3084e93" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "e702d4a49cb37ab735858c10a46ff45ef3084e93" }
-"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
-"busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "16fc86ef3759b840b81ebb3723d7f97745c8049c" }
-"busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "df4852895f92f0282b895fdcaf889943dcfd9785" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "fabb2a3fd8dafb9cddca065d34612970015e3a85" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "fabb2a3fd8dafb9cddca065d34612970015e3a85" }
+"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
+"busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "1b1d07378be9f380e50f692b0dba47ee501c4a94" }
+"busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "a956b7a601c49cba5733abbea2076000941a9544" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -163,5 +163,5 @@ ulid = "1"
 # [patch] takes effect only at the consuming workspace root: these rows are core's
 # [patch.crates-io] rows at the pin in `.busbar-ref`.
 [patch.crates-io]
-serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "61b12ca45482dbecb3b8461ead62ae05d3777493" }
-granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "8c5ec50275a0056501615a039ca1a8e6be103da3" }
+serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
+granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
