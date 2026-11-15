@@ -2,8 +2,16 @@
 
 const DECLARES_JSON: &str = include_str!("../../declares.json");
 
+/// A `diagnostics!` table entry's name (`NAME = NNNN, ...`): an upper-case constant identifier.
+fn is_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// NO DECLARED CODE IS ONE THE CORE'S CATALOGUE HOLDS: the core at `.busbar-ref` (`BUSBAR_CHECKOUT`,
-/// `crates/busbar-kernel/src/diagnostics/catalog.toml`) refuses a plugin that declares a code its
+/// `crates/busbar-kernel/src/diagnostics/mod.rs`, the `diagnostics!` table) refuses a plugin that declares a code its
 /// catalogue already holds ("plugin '<name>' declares BUSBAR-NNNN: the catalogue already holds that
 /// code"), identical or not, so a collision is a busbar that does not boot. An unset variable is a
 /// failure, never a skip.
@@ -12,15 +20,15 @@ fn no_declared_code_is_one_the_core_catalogue_holds() {
     let busbar = std::env::var_os("BUSBAR_CHECKOUT").expect(
         "BUSBAR_CHECKOUT is unset: the core catalogue is busbar's at .busbar-ref (plugin-ci exports it)",
     );
-    let path =
-        std::path::PathBuf::from(busbar).join("crates/busbar-kernel/src/diagnostics/catalog.toml");
+    let path = std::path::PathBuf::from(busbar).join("crates/busbar-kernel/src/diagnostics/mod.rs");
     let catalog = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("the core catalogue at {}: {e}", path.display()));
     let held: std::collections::BTreeSet<u64> = catalog
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("code"))
-        .filter_map(|rest| rest.trim().strip_prefix('='))
-        .filter_map(|n| n.trim().parse().ok())
+        .filter_map(|l| l.trim().split_once(" = "))
+        .filter(|(name, _)| is_entry_name(name))
+        .filter_map(|(_, rest)| rest.split_once(','))
+        .filter_map(|(n, _)| n.trim().parse().ok())
         .collect();
     assert!(
         !held.is_empty(),
@@ -54,15 +62,15 @@ fn every_raised_code_is_declared_here_or_held_by_the_core_catalogue() {
     let busbar = std::env::var_os("BUSBAR_CHECKOUT").expect(
         "BUSBAR_CHECKOUT is unset: the core catalogue is busbar's at .busbar-ref (plugin-ci exports it)",
     );
-    let path =
-        std::path::PathBuf::from(busbar).join("crates/busbar-kernel/src/diagnostics/catalog.toml");
+    let path = std::path::PathBuf::from(busbar).join("crates/busbar-kernel/src/diagnostics/mod.rs");
     let catalog = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("the core catalogue at {}: {e}", path.display()));
     let held: std::collections::BTreeSet<u64> = catalog
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("code"))
-        .filter_map(|rest| rest.trim().strip_prefix('='))
-        .filter_map(|n| n.trim().parse().ok())
+        .filter_map(|l| l.trim().split_once(" = "))
+        .filter(|(name, _)| is_entry_name(name))
+        .filter_map(|(_, rest)| rest.split_once(','))
+        .filter_map(|(n, _)| n.trim().parse().ok())
         .collect();
     let declares: serde_json::Value = serde_json::from_str(DECLARES_JSON).unwrap();
     let declared: std::collections::BTreeSet<u64> = declares["diagnostics"]

@@ -18,7 +18,7 @@ use busbar_contract::abi::sdk::auth_outbound::Diags;
 use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::hmac::hmac_sha256;
 use busbar_contract::abi::sdk::life::Refusal;
-use zeroize::Zeroizing;
+use busbar_contract::secure::SecureArray;
 
 use crate::mint::host_wire::HostWire;
 use crate::mint::{Minted, Minter, Pause, Report, Wire, MIN_SLEEP_SECS};
@@ -182,7 +182,7 @@ pub struct Oauth {
     cells: Mutex<Vec<([u8; 32], Arc<Minted>)>>,
     /// The instance's own random key the token cache keys are derived under (HMAC-SHA-256), so no
     /// cache key is a plain digest of a credential; wiped on drop.
-    cache_secret: Zeroizing<[u8; 32]>,
+    cache_secret: SecureArray<32>,
     /// A point a ticketed minted-style call passes between its first read and its park, where a
     /// race test holds the thread ([`Pause`]; set only by the side-file tests).
     pub(crate) before_mint_park: OnceLock<Pause>,
@@ -236,9 +236,9 @@ fn logged_failure(cell: &Minted, why: &str) {
 }
 
 /// A fresh random key for an instance's token cache.
-fn cache_secret() -> Result<Zeroizing<[u8; 32]>, Refusal> {
+fn cache_secret() -> Result<SecureArray<32>, Refusal> {
     busbar_contract::crypto::random::<32>()
-        .map(Zeroizing::new)
+        .map(SecureArray::from)
         .map_err(|_| Refusal::failed("the system random source could not key the token cache"))
 }
 
@@ -260,11 +260,7 @@ impl Oauth {
 
     /// An instance at `generation` over `wire` (`None`: the host's need, as production opens it;
     /// the unit tests hand their double), its cache keyed by `cache_secret`.
-    fn keyed(
-        generation: u64,
-        wire: Option<Box<dyn Wire>>,
-        cache_secret: Zeroizing<[u8; 32]>,
-    ) -> Self {
+    fn keyed(generation: u64, wire: Option<Box<dyn Wire>>, cache_secret: SecureArray<32>) -> Self {
         Self {
             cache_secret,
             before_mint_park: OnceLock::new(),

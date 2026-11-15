@@ -3,15 +3,16 @@
 
 //! Provider-specific OAuth expiry decoding, and selected strings read by the shared SDK.
 
-use zeroize::Zeroizing;
-
 /// Read a selected top-level string through the SDK's guarded decoder. Duplicate selected
 /// members are refused; unrelated values are validated without retaining their strings.
-pub(crate) fn wiped_member(json: &str, name: &[u8]) -> Option<Zeroizing<String>> {
+pub(crate) fn wiped_member(
+    json: &str,
+    name: &[u8],
+) -> Option<busbar_contract::secure::SecureString> {
     let name = std::str::from_utf8(name).ok()?;
     let [value] =
         busbar_contract::abi::sdk::cred::json_text_members(json.as_bytes(), [name]).ok()?;
-    value.map(|text| Zeroizing::new(text.into_string()))
+    value
 }
 
 /// Default token TTL when a token endpoint omits `expires_in` (RFC 6749 section 5.1 makes it

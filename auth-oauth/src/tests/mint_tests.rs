@@ -179,17 +179,24 @@ fn next_refresh_never_sleeps_past_a_live_token_expiry() {
 
 #[test]
 fn a_cached_token_is_redacted_in_debug() {
-    let (t, invalid) = CachedToken::new(Zeroizing::new("super-secret-token".to_string()), 5);
+    let (t, invalid) = CachedToken::new(
+        busbar_contract::secure::SecureString::from("super-secret-token"),
+        5,
+    );
     assert!(!invalid);
     assert!(!format!("{t:?}").contains("super-secret-token"));
 }
 
 #[test]
 fn a_cached_token_omits_the_header_for_bytes_invalid_in_a_header_value() {
-    let (t, invalid) = CachedToken::new(Zeroizing::new("tok\r\nen".to_string()), 5);
+    let (t, invalid) =
+        CachedToken::new(busbar_contract::secure::SecureString::from("tok\r\nen"), 5);
     assert!(invalid);
     assert!(t.header().is_none());
-    let (t, invalid) = CachedToken::new(Zeroizing::new(String::new()), 0);
+    let (t, invalid) = CachedToken::new(
+        busbar_contract::secure::SecureString::from(String::new()),
+        0,
+    );
     assert!(
         !invalid,
         "the pre-first-mint sentinel is not a reportable token"
@@ -302,7 +309,11 @@ fn an_escaped_access_token_is_read_into_one_wiped_buffer_never_by_the_decoder() 
         held_as(&tok._access_token)
     );
     let read = access_token(body).expect("the token");
-    assert!(held_as(&read).contains("Zeroizing"), "{}", held_as(&read));
+    assert!(
+        held_as(&read).contains("SecureString"),
+        "{}",
+        held_as(&read)
+    );
     assert_eq!(read.as_str(), "ya29.a/bAc");
     assert!(
         read.capacity() <= body.len(),
