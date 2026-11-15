@@ -12,7 +12,6 @@ use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use busbar_contract::abi::sdk::cred::Cred;
-use zeroize::Zeroizing;
 
 // ---- rare sweeps of held state -------------------------------------------------------------
 
@@ -86,8 +85,8 @@ pub(crate) fn captured(bytes: &[u8]) -> Cred {
 /// A copy of `text` in a buffer wiped on drop.
 #[cold]
 #[inline(never)]
-pub(crate) fn wiped_text(text: &str) -> Zeroizing<String> {
-    Zeroizing::new(text.to_string())
+pub(crate) fn wiped_text(text: &str) -> busbar_contract::secure::SecureString {
+    busbar_contract::secure::SecureString::from(text)
 }
 
 // ---- diagnostics and refusals --------------------------------------------------------------

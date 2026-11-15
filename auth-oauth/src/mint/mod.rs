@@ -37,7 +37,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use busbar_contract::abi::sdk::cred::{Cred, FormBody, SealedWrite};
 use busbar_contract::conn::{ConnError, ConnId, PieceKind};
 use busbar_contract::secure::{SecureString, SecureVec};
-use zeroize::Zeroizing;
 
 use crate::stripes::Striped;
 use crate::token_response::{default_expires_in, deserialize_expires_in, wiped_member};
@@ -195,19 +194,14 @@ impl CachedToken {
     /// token holds bytes invalid in a header value, so it is never presented (the caller reports it). The token
     /// arrives already wiped on drop (a response's token is read into a wiped buffer and moved
     /// here, [`access_token`]). It goes out only on a secured connection ([`CachedToken::sealed`]).
-    pub(crate) fn new(token: Zeroizing<String>, expires_at: u64) -> (Self, bool) {
+    pub(crate) fn new(token: SecureString, expires_at: u64) -> (Self, bool) {
         Self::sealed(token, expires_at, true)
     }
 
     /// [`CachedToken::new`] for a token that goes out only on a secured connection when `secure`:
     /// the requirement of the secret that minted it ([`Minter::secure`]).
-    pub(crate) fn sealed(
-        mut token: Zeroizing<String>,
-        expires_at: u64,
-        secure: bool,
-    ) -> (Self, bool) {
-        let token = Cred::captured(SecureString::from(std::mem::take(&mut *token)).into_bytes())
-            .require_secure_if(secure);
+    pub(crate) fn sealed(token: SecureString, expires_at: u64, secure: bool) -> (Self, bool) {
+        let token = Cred::captured(token.into_bytes()).require_secure_if(secure);
         let invalid = !token.is_field_value();
         let presentable = !token.is_empty() && !invalid;
         (
@@ -312,7 +306,7 @@ struct TokenResponse {
 ///
 /// # Errors
 /// The response's `access_token` is not a string (the decode has already refused a missing one).
-pub(crate) fn access_token(json: &str) -> Result<Zeroizing<String>, String> {
+pub(crate) fn access_token(json: &str) -> Result<SecureString, String> {
     match wiped_member(json, b"access_token") {
         Some(token) => Ok(token),
         None => Err(crate::cold::token_field_missing()),
@@ -338,7 +332,7 @@ fn lossy_wiped(b: &[u8]) -> SecureString {
 
 /// The RFC 6749 section 5.2 `error` code of a JSON error body: a string member of at most 64 chars
 /// from `%x20-21 / %x23-5B / %x5D-7E`; `None` for anything else (never other body text).
-fn oauth_error_code(body: &str) -> Option<Zeroizing<String>> {
+fn oauth_error_code(body: &str) -> Option<SecureString> {
     let code = wiped_member(body, b"error")?;
     let ok = code.len() <= 64
         && code
@@ -380,8 +374,7 @@ pub(crate) fn parse_sealed(
     let tok: TokenResponse =
         serde_json::from_str(&body).map_err(json_error("token response JSON invalid"))?;
 
-    let mut read = access_token(&body)?;
-    let token = Zeroizing::new(std::mem::take(&mut *read));
+    let token = access_token(&body)?;
     let forged = replaced && token.contains('\u{FFFD}');
     let (mut cached, invalid) =
         CachedToken::sealed(token, now.saturating_add(tok.expires_in), secure);
@@ -679,7 +672,7 @@ impl Minted {
             minter,
             max_response_bytes,
             token: TokenSlot::new(
-                Arc::new(CachedToken::new(Zeroizing::new(String::new()), 0).0),
+                Arc::new(CachedToken::new(SecureString::from(String::new()), 0).0),
                 on_demand,
             ),
             attempt: Mutex::new(Attempt::Idle { due_ns: 0 }),

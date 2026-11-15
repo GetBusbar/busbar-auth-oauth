@@ -25,7 +25,7 @@ use super::TokenRequest;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::auth_kit::json_error;
 use busbar_contract::abi::sdk::cred::{Cred, FormBody, FormValue};
-use zeroize::Zeroizing;
+use busbar_contract::secure::{SecureString, SecureVec};
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and
 /// 1.5.5's.
@@ -100,9 +100,7 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
     let sa: ServiceAccount =
         serde_json::from_str(&sa_json).map_err(json_error("service-account JSON is invalid"))?;
     let key = private_key(&sa_json)?;
-    let key = Cred::captured(busbar_contract::secure::SecureVec::from(std::mem::take(
-        &mut *pem_to_pkcs8_der(&key)?,
-    )));
+    let key = Cred::captured(pem_to_pkcs8_der(&key)?);
     key.rsa_pkcs8_check()
         .map_err(|e| crate::cold::key_not_pkcs8(&e))?;
     Ok((sa, key))
@@ -114,7 +112,7 @@ fn parse_service_account(credential: &str) -> Result<(ServiceAccount, Cred), Str
 ///
 /// # Errors
 /// The document's `private_key` is not a string (the decode has already refused a missing one).
-pub(crate) fn private_key(json: &str) -> Result<Zeroizing<String>, String> {
+pub(crate) fn private_key(json: &str) -> Result<SecureString, String> {
     match crate::token_response::wiped_member(json, b"private_key") {
         Some(key) => Ok(key),
         None => Err(crate::cold::sa_field_missing()),
@@ -254,7 +252,7 @@ fn write_claims(
 ///
 /// The JSON (it holds the private key) is held in a buffer wiped on drop, so no copy of it is left
 /// behind (auth material is zeroised).
-fn read_credential(credential: &str) -> Result<Zeroizing<String>, String> {
+fn read_credential(credential: &str) -> Result<SecureString, String> {
     if credential.trim_start().starts_with('{') {
         return Ok(crate::cold::wiped_text(credential));
     }
@@ -282,8 +280,8 @@ fn read_credential(credential: &str) -> Result<Zeroizing<String>, String> {
 ///
 /// The armor-stripped body and the DER are key material: each is sized once (no growth leaves a
 /// copy) and wiped on drop.
-fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut body = busbar_contract::secure::SecureString::with_capacity(pem.len());
+fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, String> {
+    let mut body = SecureString::with_capacity(pem.len());
     for c in pem
         .lines()
         .filter(|l| !l.starts_with("-----"))
@@ -295,27 +293,27 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     if body.is_empty() {
         return Err(crate::cold::sa_key_not_pem());
     }
-    let mut der = Zeroizing::new(Vec::with_capacity(body.len() / 4 * 3 + 3));
-    base64::engine::general_purpose::STANDARD
-        .decode_vec(body.as_bytes(), &mut der)
-        .map(|()| der)
-        .map_err(|e| {
-            let why = match e {
-                base64::DecodeError::InvalidByte(..) => {
-                    "it contains a character outside the base64 alphabet (a stray line-ending, \
+    let mut raw = Vec::with_capacity(body.len() / 4 * 3 + 3);
+    let decoded = base64::engine::general_purpose::STANDARD.decode_vec(body.as_bytes(), &mut raw);
+    // The decoded bytes, whole or partial, are adopted at once: wiped whatever the outcome.
+    let der = SecureVec::from(raw);
+    decoded.map(|()| der).map_err(|e| {
+        let why = match e {
+            base64::DecodeError::InvalidByte(..) => {
+                "it contains a character outside the base64 alphabet (a stray line-ending, \
                      whitespace inside the body, or a URL-safe `-`/`_` where `+`/`/` belong)"
-                }
-                base64::DecodeError::InvalidLength(..) => {
-                    "its final base64 group is short — the key body looks truncated"
-                }
-                base64::DecodeError::InvalidLastSymbol { .. } => {
-                    "its final base64 symbol carries bits that decoding would discard — the key \
+            }
+            base64::DecodeError::InvalidLength(..) => {
+                "its final base64 group is short — the key body looks truncated"
+            }
+            base64::DecodeError::InvalidLastSymbol { .. } => {
+                "its final base64 symbol carries bits that decoding would discard — the key \
                      body looks corrupted or truncated mid-group"
-                }
-                base64::DecodeError::InvalidPadding => "its `=` padding is absent or malformed",
-            };
-            crate::cold::pem_base64_invalid(why)
-        })
+            }
+            base64::DecodeError::InvalidPadding => "its `=` padding is absent or malformed",
+        };
+        crate::cold::pem_base64_invalid(why)
+    })
 }
 
 #[derive(serde::Deserialize)]

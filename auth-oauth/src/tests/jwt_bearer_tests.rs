@@ -368,12 +368,16 @@ fn held_as<T>(_: &T) -> &'static str {
 #[test]
 fn the_service_account_and_its_key_are_held_wiped_on_drop() {
     let json = read_credential("{\"private_key\":\"k\"}").expect("inline JSON");
-    assert!(held_as(&json).contains("Zeroizing"), "{}", held_as(&json));
+    assert!(
+        held_as(&json).contains("SecureString"),
+        "{}",
+        held_as(&json)
+    );
     let der = pem_to_pkcs8_der(
         "-----BEGIN PRIVATE KEY-----\nSGVsbG8sIFBLQ1M4\n-----END PRIVATE KEY-----\n",
     )
     .expect("decodes");
-    assert!(held_as(&der).contains("Zeroizing"), "{}", held_as(&der));
+    assert!(held_as(&der).contains("SecureVec"), "{}", held_as(&der));
 }
 
 #[test]
@@ -387,7 +391,7 @@ fn the_private_key_is_read_into_one_wiped_buffer_with_every_escape_resolved() {
         "token_uri": "https://oauth2.googleapis.com/token",
     })
     .to_string();
-    let key: zeroize::Zeroizing<String> = private_key(&json).expect("the key");
+    let key: busbar_contract::secure::SecureString = private_key(&json).expect("the key");
     assert_eq!(key.as_str(), pem);
     assert!(
         key.capacity() <= json.len(),
