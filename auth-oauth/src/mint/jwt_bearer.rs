@@ -293,27 +293,39 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, String> {
     if body.is_empty() {
         return Err(crate::cold::sa_key_not_pem());
     }
-    let mut raw = Vec::with_capacity(body.len() / 4 * 3 + 3);
-    let decoded = base64::engine::general_purpose::STANDARD.decode_vec(body.as_bytes(), &mut raw);
-    // The decoded bytes, whole or partial, are adopted at once: wiped whatever the outcome.
-    let der = SecureVec::from(raw);
-    decoded.map(|()| der).map_err(|e| {
-        let why = match e {
-            base64::DecodeError::InvalidByte(..) => {
-                "it contains a character outside the base64 alphabet (a stray line-ending, \
+    // Decoded into one wiped buffer sized once (the base64 length bounds the DER length), so a
+    // partial decode is wiped with it whatever the outcome.
+    let mut der = SecureVec::zeroed(body.len() / 4 * 3 + 3);
+    let decoded = base64::engine::general_purpose::STANDARD.decode_slice(body.as_bytes(), &mut der);
+    decoded
+        .map(|len| {
+            der.truncate(len);
+            der
+        })
+        .map_err(|e| {
+            let why = match e {
+                base64::DecodeSliceError::OutputSliceTooSmall => {
+                    "it decodes longer than its base64 length allows"
+                }
+                base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidByte(..)) => {
+                    "it contains a character outside the base64 alphabet (a stray line-ending, \
                      whitespace inside the body, or a URL-safe `-`/`_` where `+`/`/` belong)"
-            }
-            base64::DecodeError::InvalidLength(..) => {
-                "its final base64 group is short — the key body looks truncated"
-            }
-            base64::DecodeError::InvalidLastSymbol { .. } => {
-                "its final base64 symbol carries bits that decoding would discard — the key \
+                }
+                base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidLength(..)) => {
+                    "its final base64 group is short — the key body looks truncated"
+                }
+                base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidLastSymbol {
+                    ..
+                }) => {
+                    "its final base64 symbol carries bits that decoding would discard — the key \
                      body looks corrupted or truncated mid-group"
-            }
-            base64::DecodeError::InvalidPadding => "its `=` padding is absent or malformed",
-        };
-        crate::cold::pem_base64_invalid(why)
-    })
+                }
+                base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidPadding) => {
+                    "its `=` padding is absent or malformed"
+                }
+            };
+            crate::cold::pem_base64_invalid(why)
+        })
 }
 
 #[derive(serde::Deserialize)]
