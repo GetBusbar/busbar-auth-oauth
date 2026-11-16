@@ -1,0 +1,858 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The mint, the login and the settings conversion, driven through a scripted [`Io`]: the token-endpoint
+//! behaviour is tested without an ABI host (the SDK suites in `busbar-auth-oauth-plugin/tests/suite.rs` drive the
+//! whole image). No `unsafe`, no raw ABI door.
+
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use busbar_plugin_abi::auth::{self as kind, tag as atag};
+use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
+use busbar_plugin_abi::need::need::NeedErr;
+use busbar_plugin_abi::need::SecretHandle;
+use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
+use busbar_plugin_abi::types::Status;
+use zeroize::Zeroizing;
+
+use crate::config::{Binding, Style};
+use crate::connect::{self, Grant, LoginAnswer, LoginIn};
+use crate::form::{self, Form};
+use crate::io::{Io, TokenCall, TokenReply};
+use crate::mint::{self, Answer, Ask};
+use crate::{errors, migrate, token};
+
+/// One poll loop: every future the scripted Io returns is ready at once.
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+/// A scripted host: the clock, one secret, a fake signature, and the token endpoint's replies in order. Every
+/// POST is recorded as (url, form body).
+struct Script {
+    now: u64,
+    secret: Vec<u8>,
+    replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
+    posts: Mutex<Vec<(String, String)>>,
+    signed: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl Script {
+    fn new(now: u64, secret: &str) -> Script {
+        Script {
+            now,
+            secret: secret.as_bytes().to_vec(),
+            replies: Mutex::new(VecDeque::new()),
+            posts: Mutex::new(Vec::new()),
+            signed: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reply(self, status: u16, headers: &[(&str, &str)], body: &str) -> Script {
+        let reply = TokenReply {
+            status,
+            headers: headers
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), v.as_bytes().to_vec()))
+                .collect(),
+            body: Zeroizing::new(body.as_bytes().to_vec()),
+        };
+        self.replies.lock().unwrap().push_back(Ok(reply));
+        self
+    }
+
+    fn unreachable(self) -> Script {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(NeedErr::Unavailable));
+        self
+    }
+
+    fn posts(&self) -> Vec<(String, String)> {
+        self.posts.lock().unwrap().clone()
+    }
+}
+
+impl Io for Script {
+    fn now_s(&self) -> u64 {
+        self.now
+    }
+
+    fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail> {
+        self.signed
+            .lock()
+            .unwrap()
+            .push((pkcs8.to_vec(), msg.to_vec()));
+        Ok(vec![1, 2, 3])
+    }
+
+    async fn secret(&self, _handle: SecretHandle) -> Result<Zeroizing<Vec<u8>>, NeedErr> {
+        Ok(Zeroizing::new(self.secret.clone()))
+    }
+
+    async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+        self.posts.lock().unwrap().push((
+            call.url.to_owned(),
+            String::from_utf8_lossy(call.body).into_owned(),
+        ));
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the mint made a call the script did not expect")
+    }
+}
+
+fn binding(config: &str) -> Binding {
+    Binding::parse(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap()
+}
+
+fn fail_of<T>(r: Result<T, Fail>) -> Fail {
+    match r {
+        Ok(_) => panic!("expected a Fail"),
+        Err(f) => f,
+    }
+}
+
+fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
+    block_on(mint::outbound(script, &binding(config), ask))
+}
+
+/// What an answer wrote: (tag, body) of every record.
+fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
+    let mut reply = Reply::new();
+    answer.write(&mut reply).unwrap();
+    Records::new(reply.as_bytes())
+        .map(|r| {
+            let r = r.unwrap();
+            (r.tag, r.body.to_vec())
+        })
+        .collect()
+}
+
+const CLIENT: &str = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
+    "settings":{"token_url":"https://idp.example/token","scope":"read write"}}"#;
+const EXCHANGE: &str = r#"{"style":"oauth-token-exchange","credential":{"$secret":1},
+    "settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
+const JWT: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#;
+const CONNECTION: &str = r#"{"style":"oauth-connection","settings":{
+    "issuer":"https://as.example","resource":"https://mcp.example","client_id":"cid",
+    "redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize",
+    "token_endpoint":"https://as.example/token","scopes":["a","b"]}}"#;
+const OK_TOKEN: &str = r#"{"access_token":"tok","token_type":"Bearer","expires_in":120}"#;
+
+#[test]
+fn client_credentials_posts_the_form_and_states_the_issuers_lifetime() {
+    let io = Script::new(1_000, "id:sec:ret").reply(200, &[], OK_TOKEN);
+    let answer = mint_with(&io, CLIENT, &Ask::default()).unwrap();
+    assert_eq!(
+        io.posts(),
+        vec![(
+            "https://idp.example/token".to_owned(),
+            "grant_type=client_credentials&client_id=id&client_secret=sec%3Aret&scope=read%20write"
+                .to_owned()
+        )]
+    );
+    let records = written(&answer);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].0, atag::SET_HEADER);
+    assert!(records[0].1.windows(10).any(|w| w == b"Bearer tok"));
+    assert_eq!(records[1].0, tag::FACT);
+    // FactRec: key u32, reserved u32, value u64 (little-endian).
+    let (key, value) = (&records[1].1[0..4], &records[1].1[8..16]);
+    assert_eq!(u32::from_le_bytes(key.try_into().unwrap()), kind::F_CACHE_S);
+    assert_eq!(u64::from_le_bytes(value.try_into().unwrap()), 120);
+}
+
+#[test]
+fn a_zero_expires_in_is_stated_as_zero_and_a_missing_one_as_the_silence_default() {
+    let zero = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"t","expires_in":0}"#);
+    assert_eq!(
+        mint_with(&zero, CLIENT, &Ask::default()).unwrap().cache_s,
+        0
+    );
+    let silent = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"t"}"#);
+    assert_eq!(
+        mint_with(&silent, CLIENT, &Ask::default()).unwrap().cache_s,
+        token::SILENT_EXPIRES_IN_S
+    );
+    for (wire, want) in [("\"300\"", 300), ("12.9", 12), ("\"7.5\"", 7), ("-4", 0)] {
+        let io = Script::new(1, "id:sec").reply(
+            200,
+            &[],
+            &format!(r#"{{"access_token":"t","expires_in":{wire}}}"#),
+        );
+        assert_eq!(
+            mint_with(&io, CLIENT, &Ask::default()).unwrap().cache_s,
+            want,
+            "expires_in {wire}"
+        );
+    }
+}
+
+#[test]
+fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
+    for (body, number) in [
+        (r#"{"access_token":""}"#, errors::EMPTY_ACCESS_TOKEN),
+        (r#"{"expires_in":5}"#, errors::EMPTY_ACCESS_TOKEN),
+        (
+            r#"{"access_token":"has space"}"#,
+            errors::TOKEN_NOT_A_HEADER_VALUE,
+        ),
+        (
+            r#"{"access_token":"a\nb"}"#,
+            errors::TOKEN_NOT_A_HEADER_VALUE,
+        ),
+        (
+            r#"{"access_token":"t","token_type":"mac"}"#,
+            errors::MINT_FAILED,
+        ),
+        ("not json", errors::MINT_FAILED),
+    ] {
+        let io = Script::new(1, "id:sec").reply(200, &[], body);
+        let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+        assert_eq!(fail.status(), Status::FAILED, "{body}");
+        assert_eq!(fail.code(), failed::F_PROTOCOL, "{body}");
+        assert_eq!(fail.error(), number, "{body}");
+    }
+}
+
+#[test]
+fn an_outage_states_the_status_and_the_retry_after_as_facts() {
+    let io = Script::new(1_000, "id:sec").reply(503, &[("Retry-After", "7")], "busy");
+    let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_UPSTREAM);
+    assert_eq!(fail.error(), errors::MINT_FAILED);
+    let facts: Vec<(u32, u64)> = fail.facts().collect();
+    assert!(facts.contains(&(fact::FACT_RETRY_AFTER_S, 7)));
+    assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, 503)));
+    // An HTTP-date is its distance from the clock.
+    let dated = Script::new(784_111_000, "id:sec").reply(
+        429,
+        &[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")],
+        "",
+    );
+    let fail = fail_of(mint_with(&dated, CLIENT, &Ask::default()));
+    assert!(fail
+        .facts()
+        .any(|f| f == (fact::FACT_RETRY_AFTER_S, 784_111_777 - 784_111_000)));
+}
+
+#[test]
+fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
+    let io = Script::new(1, "id:sec").unreachable();
+    let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+    assert_eq!(fail.error(), errors::MINT_FAILED);
+}
+
+#[test]
+fn an_endpoint_that_declines_is_refused_and_its_body_is_never_echoed() {
+    let io = Script::new(1, "id:sec").reply(
+        401,
+        &[],
+        r#"{"error":"invalid_client","error_description":"SECRET-DETAIL"}"#,
+    );
+    let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+    assert_eq!(fail.status(), Status::REFUSED);
+    assert_eq!(fail.code(), refused::R_DENIED);
+    assert!(fail.text().contains("401") && fail.text().contains("invalid_client"));
+    assert!(!fail.text().contains("SECRET-DETAIL"));
+}
+
+#[test]
+fn a_client_credential_without_a_colon_is_refused_before_any_call() {
+    let io = Script::new(1, "no-colon-here");
+    let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(io.posts().is_empty());
+    assert!(!fail.text().contains("no-colon-here"));
+}
+
+#[test]
+fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
+    let io = Script::new(1, "subject-token")
+        .reply(200, &[], OK_TOKEN)
+        .reply(200, &[], OK_TOKEN);
+    let mut with_scope = Reply::new();
+    with_scope
+        .put_text(atag::O_SCOPE, "tools.read tools.write")
+        .unwrap();
+    let ask = Ask::parse(with_scope.as_bytes()).unwrap();
+    mint_with(&io, EXCHANGE, &ask).unwrap();
+    mint_with(&io, EXCHANGE, &Ask::default()).unwrap();
+    let posts = io.posts();
+    assert_eq!(
+        posts[0].1,
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=subject-token\
+         &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
+         &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
+         &resource=https%3A%2F%2Fapi.example&scope=tools.read%20tools.write"
+    );
+    assert!(!posts[1].1.contains("scope="));
+}
+
+#[test]
+fn token_exchange_refuses_an_issued_token_that_is_not_an_access_token() {
+    let io = Script::new(1, "s").reply(
+        200,
+        &[],
+        r#"{"access_token":"t","issued_token_type":"urn:ietf:params:oauth:token-type:refresh_token"}"#,
+    );
+    let fail = fail_of(mint_with(&io, EXCHANGE, &Ask::default()));
+    assert_eq!(fail.code(), failed::F_PROTOCOL);
+}
+
+const SERVICE_ACCOUNT: &str = r#"{"client_email":"sa@p.iam","private_key":"-----BEGIN PRIVATE KEY-----\nAAEC\nAw==\n-----END PRIVATE KEY-----\n"}"#;
+
+#[test]
+fn jwt_bearer_signs_through_the_host_and_posts_the_assertion() {
+    let io = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    mint_with(&io, JWT, &Ask::default()).unwrap();
+    let signed = io.signed.lock().unwrap();
+    assert_eq!(signed.len(), 1);
+    assert_eq!(
+        signed[0].0,
+        vec![0, 1, 2, 3],
+        "the key is the PEM body's DER"
+    );
+    let input = String::from_utf8(signed[0].1.clone()).unwrap();
+    let (header, claims) = input.split_once('.').unwrap();
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    assert_eq!(
+        b64.decode(header).unwrap(),
+        br#"{"alg":"RS256","typ":"JWT"}"#
+    );
+    assert_eq!(
+        String::from_utf8(b64.decode(claims).unwrap()).unwrap(),
+        r#"{"aud":"https://oauth2.googleapis.com/token","exp":4600,"iat":1000,"iss":"sa@p.iam","scope":"https://www.googleapis.com/auth/cloud-platform"}"#
+    );
+    let posts = io.posts();
+    assert_eq!(posts[0].0, "https://oauth2.googleapis.com/token");
+    assert_eq!(
+        posts[0].1,
+        // The assertion is base64url and dots only, all unreserved: it goes out unencoded. The fake signature
+        // [1, 2, 3] is `AQID`.
+        format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={input}.AQID"
+        )
+    );
+}
+
+#[test]
+fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
+    let with_sub = r#"{"style":"jwt-bearer","credential":{"$secret":1},
+        "settings":{"subject":"admin@corp.example","scope":"s1","token_uri":"https://idp.example/t"}}"#;
+    let io = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    mint_with(&io, with_sub, &Ask::default()).unwrap();
+    let input = String::from_utf8(io.signed.lock().unwrap()[0].1.clone()).unwrap();
+    use base64::Engine as _;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(input.split_once('.').unwrap().1)
+        .unwrap();
+    let claims = String::from_utf8(claims).unwrap();
+    assert!(claims.contains(r#""scope":"s1""#) && claims.contains(r#""sub":"admin@corp.example""#));
+    // The binding's token_uri is dialled; the service account's own stays the audience.
+    assert_eq!(io.posts()[0].0, "https://idp.example/t");
+}
+
+#[test]
+fn a_malformed_service_account_is_refused_without_echoing_the_key() {
+    for credential in [
+        "not json",
+        r#"{"client_email":"","private_key":"x"}"#,
+        r#"{"client_email":"a","private_key":"-----BEGIN PRIVATE KEY-----\n@@@@\n-----END PRIVATE KEY-----"}"#,
+        r#"{"client_email":"a","private_key":""}"#,
+    ] {
+        let io = Script::new(1, credential);
+        let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{credential}");
+        assert!(!fail.text().contains("@@@@"));
+        assert!(io.posts().is_empty());
+    }
+}
+
+fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> Zeroizing<Vec<u8>> {
+    Grant {
+        access: Zeroizing::new(access.to_owned()),
+        refresh: refresh.map(|r| Zeroizing::new(r.to_owned())),
+        expires_at,
+        scope: None,
+    }
+    .encode()
+    .unwrap()
+}
+
+fn ask_with(grant: &[u8], min_valid_s: u64) -> Ask {
+    let mut reply = Reply::new();
+    reply.put(atag::O_CALLER_GRANT, grant).unwrap();
+    reply.put_fact(kind::F_MIN_VALID_S, min_valid_s).unwrap();
+    Ask::parse(reply.as_bytes()).unwrap()
+}
+
+#[test]
+fn a_connection_without_a_grant_asks_to_connect() {
+    let io = Script::new(1_000, "");
+    let fail = fail_of(mint_with(&io, CONNECTION, &Ask::default()));
+    assert_eq!(fail.status(), Status::REFUSED);
+    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    let garbled = fail_of(mint_with(&io, CONNECTION, &ask_with(b"junk", 0)));
+    assert_eq!(garbled.code(), refused::R_CONNECT_REQUIRED);
+}
+
+#[test]
+fn a_grant_valid_for_cores_margin_is_presented_as_it_is() {
+    let io = Script::new(1_000, "");
+    let ask = ask_with(&grant("held", Some("r"), 1_400), 300);
+    let answer = mint_with(&io, CONNECTION, &ask).unwrap();
+    assert!(io.posts().is_empty());
+    assert_eq!(
+        answer.cache_s, 400,
+        "the whole remaining lifetime, no margin taken"
+    );
+    assert!(answer.grant_update.is_none());
+    assert_eq!(answer.token.as_str(), "held");
+}
+
+#[test]
+fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
+    let io = Script::new(1_000, "").reply(
+        200,
+        &[],
+        r#"{"access_token":"fresh","expires_in":600,"refresh_token":"r2"}"#,
+    );
+    let ask = ask_with(&grant("old", Some("r1"), 1_200), 300);
+    let answer = mint_with(&io, CONNECTION, &ask).unwrap();
+    assert_eq!(
+        io.posts(),
+        vec![(
+            "https://as.example/token".to_owned(),
+            "grant_type=refresh_token&refresh_token=r1&client_id=cid&resource=https%3A%2F%2Fmcp.example"
+                .to_owned()
+        )]
+    );
+    assert_eq!((answer.token.as_str(), answer.cache_s), ("fresh", 600));
+    let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
+    assert_eq!(stored.access.as_str(), "fresh");
+    assert_eq!(stored.refresh.as_deref().map(String::as_str), Some("r2"));
+    assert_eq!(stored.expires_at, 1_600);
+    let records = written(&answer);
+    assert_eq!(
+        records.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![atag::SET_HEADER, atag::GRANT_UPDATE, tag::FACT]
+    );
+}
+
+#[test]
+fn a_refresh_keeps_the_old_refresh_token_when_none_is_rotated() {
+    let io = Script::new(1_000, "").reply(200, &[], r#"{"access_token":"fresh","expires_in":60}"#);
+    let answer = mint_with(
+        &io,
+        CONNECTION,
+        &ask_with(&grant("old", Some("r1"), 900), 0),
+    )
+    .unwrap();
+    let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
+    assert_eq!(stored.refresh.as_deref().map(String::as_str), Some("r1"));
+}
+
+#[test]
+fn a_dead_refresh_token_or_no_refresh_token_asks_to_connect_again() {
+    let revoked = Script::new(1_000, "").reply(400, &[], r#"{"error":"invalid_grant"}"#);
+    let fail = fail_of(mint_with(
+        &revoked,
+        CONNECTION,
+        &ask_with(&grant("o", Some("r"), 900), 0),
+    ));
+    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    let none = Script::new(1_000, "");
+    let fail = fail_of(mint_with(
+        &none,
+        CONNECTION,
+        &ask_with(&grant("o", None, 900), 0),
+    ));
+    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    assert!(none.posts().is_empty());
+}
+
+#[test]
+fn a_refresh_that_cannot_reach_the_server_is_an_outage_not_a_disconnect() {
+    let io = Script::new(1_000, "").reply(502, &[("retry-after", "30")], "");
+    let fail = fail_of(mint_with(
+        &io,
+        CONNECTION,
+        &ask_with(&grant("o", Some("r"), 900), 0),
+    ));
+    assert_eq!(fail.status(), Status::FAILED);
+    assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 30)));
+}
+
+fn login_records(records: &[(u16, &str)]) -> Reply {
+    let mut reply = Reply::new();
+    for (t, v) in records {
+        reply.put_text(*t, v).unwrap();
+    }
+    reply
+}
+
+fn login_in(step: u32, reply: &Reply) -> LoginIn {
+    LoginIn::parse(step, reply.as_bytes()).unwrap()
+}
+
+fn connection_cfg(config: &str) -> Binding {
+    binding(config)
+}
+
+#[test]
+fn begin_redirects_with_the_pkce_challenge_core_minted_and_keeps_only_issuer_and_resource() {
+    let begin = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
+        (atag::L_STATE_KEY, "state-key"),
+        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
+        (atag::L_NONCE, "nonce"),
+    ]);
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "");
+    let answer = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &begin),
+    ))
+    .unwrap();
+    let LoginAnswer::Redirect { url, state } = answer else {
+        panic!("BEGIN answers a redirect");
+    };
+    assert_eq!(
+        url,
+        "https://as.example/authorize?response_type=code&client_id=cid\
+         &redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb&scope=a%20b&state=state-key\
+         &code_challenge=challenge-from-core&code_challenge_method=S256\
+         &resource=https%3A%2F%2Fmcp.example"
+    );
+    assert_eq!(
+        String::from_utf8(state).unwrap(),
+        r#"{"issuer":"https://as.example","resource":"https://mcp.example"}"#
+    );
+    assert!(io.posts().is_empty());
+}
+
+#[test]
+fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_mints() {
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "");
+    let wanted = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+        (atag::L_CODE_CHALLENGE, "c"),
+        (atag::L_SCOPE, "only.this"),
+    ]);
+    let LoginAnswer::Redirect { url, .. } = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &wanted),
+    ))
+    .unwrap() else {
+        panic!("redirect");
+    };
+    assert!(url.contains("scope=only.this"));
+    let no_challenge = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+    ]);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &no_challenge),
+    )));
+    assert_eq!(fail.code(), refused::R_INVALID);
+}
+
+#[test]
+fn login_without_l_connect_or_with_a_credential_step_is_unsupported() {
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "");
+    let plain = login_records(&[(atag::L_REDIRECT_URI, "u")]);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &plain),
+    )));
+    assert_eq!(fail.code(), refused::R_UNSUPPORTED);
+    let fail = fail_of(LoginIn::parse(kind::LOGIN_CREDENTIAL, plain.as_bytes()));
+    assert_eq!(fail.code(), refused::R_UNSUPPORTED);
+}
+
+fn complete_input(query: &str, state: &str) -> Reply {
+    let mut reply = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
+        (atag::L_CALLBACK_QUERY, query),
+        (atag::L_CODE_VERIFIER, "verifier-from-core"),
+        (atag::L_NONCE, "n"),
+    ]);
+    reply.put(atag::L_STATE, state.as_bytes()).unwrap();
+    reply
+}
+
+const STATE: &str = r#"{"issuer":"https://as.example","resource":"https://mcp.example"}"#;
+
+#[test]
+fn complete_exchanges_the_code_with_cores_verifier_and_answers_the_grant() {
+    let io = Script::new(5_000, "").reply(
+        200,
+        &[],
+        r#"{"access_token":"acc","refresh_token":"ref","expires_in":3600,"scope":"a b"}"#,
+    );
+    let b = connection_cfg(CONNECTION);
+    let input = complete_input("code=the-code&state=k&iss=https%3A%2F%2Fas.example", STATE);
+    let answer = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &input),
+    ))
+    .unwrap();
+    assert_eq!(
+        io.posts(),
+        vec![(
+            "https://as.example/token".to_owned(),
+            "grant_type=authorization_code&code=the-code&redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb\
+             &client_id=cid&code_verifier=verifier-from-core&resource=https%3A%2F%2Fmcp.example"
+                .to_owned()
+        )]
+    );
+    let LoginAnswer::Grant(blob) = answer else {
+        panic!("COMPLETE answers the grant");
+    };
+    let held = Grant::decode(&blob).unwrap();
+    assert_eq!(held.access.as_str(), "acc");
+    assert_eq!(held.refresh.as_deref().map(String::as_str), Some("ref"));
+    assert_eq!(
+        (held.expires_at, held.scope.as_deref()),
+        (8_600, Some("a b"))
+    );
+}
+
+#[test]
+fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "");
+    let run = |query: &str, state: &str| {
+        fail_of(block_on(connect::login(
+            &io,
+            b.connection().unwrap(),
+            login_in(kind::LOGIN_COMPLETE, &complete_input(query, state)),
+        )))
+    };
+    let foreign_iss = run("code=c&iss=https%3A%2F%2Fevil.example", STATE);
+    assert_eq!(
+        (foreign_iss.status(), foreign_iss.code()),
+        (Status::REFUSED, kind::SECURITY_CHECK)
+    );
+    let foreign_state = run(
+        "code=c",
+        r#"{"issuer":"https://as.example","resource":"https://other.example"}"#,
+    );
+    assert_eq!(foreign_state.code(), kind::SECURITY_CHECK);
+    let no_state = run("code=c", "not json");
+    assert_eq!(no_state.code(), kind::SECURITY_CHECK);
+    let declined = run("error=access_denied&state=k", STATE);
+    assert_eq!(declined.code(), refused::R_DENIED);
+    assert!(declined.text().contains("access_denied"));
+    let no_code = run("state=k", STATE);
+    assert_eq!(no_code.code(), refused::R_INVALID);
+    assert!(
+        io.posts().is_empty(),
+        "nothing was sent before the checks held"
+    );
+}
+
+#[test]
+fn complete_reports_an_authorization_server_outage_with_its_retry_after() {
+    let io = Script::new(1, "").reply(503, &[("retry-after", "12")], "");
+    let b = connection_cfg(CONNECTION);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &complete_input("code=c", STATE)),
+    )));
+    assert_eq!(fail.status(), Status::FAILED);
+    assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 12)));
+}
+
+#[test]
+fn every_style_declares_what_it_consumes() {
+    let flags: Vec<(&str, Option<Vec<u8>>)> = Style::ALL
+        .iter()
+        .map(|s| (s.word(), s.flags_item()))
+        .collect();
+    let mut scope = kind::STYLE_SCOPE.to_le_bytes().to_vec();
+    scope.extend_from_slice(b"oauth-token-exchange");
+    let mut caller = kind::STYLE_CALLER.to_le_bytes().to_vec();
+    caller.extend_from_slice(b"oauth-connection");
+    assert_eq!(
+        flags,
+        vec![
+            ("jwt-bearer", None),
+            ("oauth-client-credentials", None),
+            ("oauth-token-exchange", Some(scope)),
+            ("oauth-connection", Some(caller)),
+        ]
+    );
+}
+
+#[test]
+fn check_states_every_token_endpoint_the_config_names() {
+    assert_eq!(
+        binding(CLIENT).endpoints(),
+        vec!["https://idp.example/token"]
+    );
+    assert_eq!(
+        binding(EXCHANGE).endpoints(),
+        vec!["https://sts.example/token"]
+    );
+    assert_eq!(
+        binding(CONNECTION).endpoints(),
+        vec!["https://as.example/token"]
+    );
+    assert_eq!(
+        binding(JWT).endpoints(),
+        vec![crate::config::GOOGLE_TOKEN_URI]
+    );
+}
+
+#[test]
+fn forwarded_keys_a_style_does_not_read_are_dropped_with_a_report_line_each() {
+    let bag = r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{
+        "token_url":"https://sts.example/t","resource":"r","scope":"s","subject":"x","token_uri":null}}"#;
+    let settled = migrate::settle(bag.as_bytes()).unwrap();
+    assert!(settled.changed);
+    assert_eq!(
+        settled.notes,
+        vec![
+            "settings.scope: not used by the oauth-token-exchange style; dropped",
+            "settings.subject: not used by the oauth-token-exchange style; dropped",
+        ]
+    );
+    assert_eq!(
+        String::from_utf8(settled.canonical.clone()).unwrap(),
+        r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
+    );
+    // The canonical bag is a fixed point: nothing more is converted.
+    let again = migrate::settle(&settled.canonical).unwrap();
+    assert!(!again.changed && again.notes.is_empty());
+    assert_eq!(again.canonical, settled.canonical);
+}
+
+#[test]
+fn an_absent_settings_object_becomes_empty() {
+    let settled = migrate::settle(br#"{"style":"jwt-bearer","credential":{"$secret":1}}"#).unwrap();
+    assert!(settled.changed);
+    assert_eq!(
+        String::from_utf8(settled.canonical).unwrap(),
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#
+    );
+}
+
+#[test]
+fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
+    for (bag, names) in [
+        (r#"{"token_url":"https://x.example/t"}"#, "config"),
+        (r#"{"settings":{}}"#, "style"),
+        (r#"{"style":"basic"}"#, "style"),
+        (r#"{"style":"jwt-bearer","settings":{}}"#, "credential"),
+        (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{}}"#,
+            "token_url",
+        ),
+        (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"ftp://x"}}"#,
+            "token_url",
+        ),
+        (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"https://x.example/t","resource":"r"}}"#,
+            "resource",
+        ),
+        (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"https://x.example/t","max_response_bytes":5}}"#,
+            "max_response_bytes",
+        ),
+        (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"typo_key":"SECRET-VALUE"}}"#,
+            "settings",
+        ),
+        (r#"[1]"#, "config"),
+        (r#"null"#, "config"),
+    ] {
+        let fail = fail_of(migrate::settle(bag.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{bag}"
+        );
+        assert!(fail.text().contains(names), "{bag}: {}", fail.text());
+        assert!(!fail.text().contains("SECRET-VALUE"));
+    }
+}
+
+#[test]
+fn a_connection_is_a_public_client_and_takes_no_credential() {
+    let with_credential = CONNECTION.replace(
+        r#""style":"oauth-connection""#,
+        r#""style":"oauth-connection","credential":{"$secret":1}"#,
+    );
+    let fail = fail_of(migrate::settle(with_credential.as_bytes()));
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("credential"));
+    let missing_issuer = CONNECTION.replace(r#""issuer":"https://as.example","#, "");
+    let fail = fail_of(migrate::settle(missing_issuer.as_bytes()));
+    assert!(fail.text().contains("issuer"));
+}
+
+#[test]
+fn the_form_encodes_everything_outside_the_unreserved_set() {
+    let form = Form::new()
+        .pair("a b", "x&y=z")
+        .pair_opt("skipped", None)
+        .pair("u", "~-._é");
+    assert_eq!(form.bytes(), b"a%20b=x%26y%3Dz&u=~-._%C3%A9");
+    assert_eq!(
+        form::query_value("?a=1&b=two%20words+more&c", "b").as_deref(),
+        Some("two words more")
+    );
+    assert_eq!(form::query_value("a=1", "z"), None);
+    assert_eq!(form::with_query("https://h/p", "q=1"), "https://h/p?q=1");
+    assert_eq!(
+        form::with_query("https://h/p?x=1", "q=1"),
+        "https://h/p?x=1&q=1"
+    );
+}
+
+#[test]
+fn the_declared_error_numbers_are_strictly_ascending_and_match_the_docs() {
+    let numbers = crate::ERRORS;
+    assert!(numbers.windows(2).all(|w| w[0] < w[1]));
+    let docs = include_str!("../../docs/diagnostics.json");
+    for n in numbers {
+        assert!(
+            docs.contains(&format!("\"number\": {n},")),
+            "number {n} has a docs row"
+        );
+        assert!(docs.contains(&format!("BUSBAR-oauth-{n:04}")));
+    }
+}
