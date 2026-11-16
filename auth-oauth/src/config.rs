@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The instance config (IF §12.18): one auth instance is one outbound binding, `{style, credential, settings}`.
+//! `credential` is a secret handle core bound (`{"$secret": n}`, D_SECRET_PATH `/credential`); the plugin keeps
+//! the handle and reads the value with a SECRET Need on each call, never in long-lived state.
+//!
+//! [`Bag`] is the wire shape (`serde`), [`Binding`] the validated one. A style reads only its own keys; the four
+//! keys core forwards to every style (`token_url`, `token_uri`, `scope`, `subject`) are accepted on every style
+//! and dropped by `migrate` from a style that does not read them. Every other key a style does not read is refused.
+
+use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::need::SecretHandle;
+use serde::{Deserialize, Serialize};
+
+/// The default `max_response_bytes`: the cap on a token response body when the settings state none.
+pub(crate) const DEFAULT_MAX_RESPONSE: u64 = 262_144;
+/// The accepted range of `max_response_bytes`.
+const MAX_RESPONSE_RANGE: core::ops::RangeInclusive<u64> = 1_024..=1_048_576;
+
+/// The token endpoint of a Google service account whose credential names none (`token_uri`'s own default).
+pub(crate) const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+
+/// An outbound style this plugin implements (`D_OUTBOUND_STYLE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Style {
+    /// RFC 7523, the Google service-account profile.
+    JwtBearer,
+    /// RFC 6749 section 4.4.
+    ClientCredentials,
+    /// RFC 8693.
+    TokenExchange,
+    /// Per-caller connections: a public PKCE client (IF section 8.3, 12.12).
+    Connection,
+}
+
+impl Style {
+    /// Every style, in declaration order.
+    pub(crate) const ALL: [Style; 4] = [
+        Style::JwtBearer,
+        Style::ClientCredentials,
+        Style::TokenExchange,
+        Style::Connection,
+    ];
+
+    /// The style's word, as the operator and core write it.
+    pub(crate) const fn word(self) -> &'static str {
+        match self {
+            Style::JwtBearer => "jwt-bearer",
+            Style::ClientCredentials => "oauth-client-credentials",
+            Style::TokenExchange => "oauth-token-exchange",
+            Style::Connection => "oauth-connection",
+        }
+    }
+
+    pub(crate) fn from_word(word: &str) -> Option<Style> {
+        Style::ALL.into_iter().find(|s| s.word() == word)
+    }
+
+    /// What the style consumes (`STYLE_*`), 0 for none.
+    const fn flags(self) -> u64 {
+        match self {
+            Style::TokenExchange => STYLE_SCOPE,
+            Style::Connection => STYLE_CALLER,
+            Style::JwtBearer | Style::ClientCredentials => 0,
+        }
+    }
+
+    /// The D_STYLE_FLAGS body for this style: a `MaskRec` (one little-endian u64) then the style word. None when
+    /// the style consumes nothing (absent = 0).
+    pub(crate) fn flags_item(self) -> Option<Vec<u8>> {
+        let mask = self.flags();
+        if mask == 0 {
+            return None;
+        }
+        let mut body = Vec::with_capacity(8 + self.word().len());
+        body.extend_from_slice(&mask.to_le_bytes());
+        body.extend_from_slice(self.word().as_bytes());
+        Some(body)
+    }
+
+    /// The settings keys the style reads.
+    const fn reads(self) -> &'static [&'static str] {
+        match self {
+            Style::JwtBearer => &["token_uri", "scope", "subject", "max_response_bytes"],
+            Style::ClientCredentials => &["token_url", "scope", "max_response_bytes"],
+            Style::TokenExchange => &[
+                "token_url",
+                "resource",
+                "subject_token_type",
+                "max_response_bytes",
+            ],
+            Style::Connection => &[
+                "issuer",
+                "resource",
+                "client_id",
+                "redirect_uri",
+                "authorization_endpoint",
+                "token_endpoint",
+                "scopes",
+                "max_response_bytes",
+            ],
+        }
+    }
+}
+
+/// The keys core forwards from its shared provider schema to every style.
+pub(crate) const FORWARDED: &[&str] = &["token_url", "token_uri", "scope", "subject"];
+
+/// The wire form of `settings`: the union of every style's keys.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_token_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+impl Settings {
+    /// Every key the settings state, by name (a null counts as not stated: it was read as None).
+    pub(crate) fn stated(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        let mut note = |name: &'static str, present: bool| {
+            if present {
+                keys.push(name);
+            }
+        };
+        note("token_url", self.token_url.is_some());
+        note("token_uri", self.token_uri.is_some());
+        note("scope", self.scope.is_some());
+        note("subject", self.subject.is_some());
+        note("resource", self.resource.is_some());
+        note("subject_token_type", self.subject_token_type.is_some());
+        note("max_response_bytes", self.max_response_bytes.is_some());
+        note("issuer", self.issuer.is_some());
+        note("client_id", self.client_id.is_some());
+        note("redirect_uri", self.redirect_uri.is_some());
+        note(
+            "authorization_endpoint",
+            self.authorization_endpoint.is_some(),
+        );
+        note("token_endpoint", self.token_endpoint.is_some());
+        note("scopes", self.scopes.is_some());
+        keys
+    }
+
+    /// The key removed (a forwarded key a style does not read).
+    pub(crate) fn drop_key(&mut self, name: &str) {
+        match name {
+            "token_url" => self.token_url = None,
+            "token_uri" => self.token_uri = None,
+            "scope" => self.scope = None,
+            "subject" => self.subject = None,
+            _ => {}
+        }
+    }
+}
+
+/// A bound secret handle, as core writes it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SecretRef {
+    #[serde(rename = "$secret")]
+    pub secret: u32,
+}
+
+/// The wire form of the whole config.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bag {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<SecretRef>,
+    #[serde(default)]
+    pub settings: Option<Settings>,
+}
+
+/// A config refusal: `R_CONFIG`, the text names the field and never a value.
+pub(crate) fn config_refusal(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
+    Fail::refused_because(refused::R_CONFIG, text)
+}
+
+/// The words of every style, for the refusal of an unknown one.
+fn words() -> String {
+    Style::ALL
+        .iter()
+        .map(|s| s.word())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether `url` is a usable `http(s)` URL: a scheme, then something.
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    matches!(rest, Some(r) if !r.is_empty() && !r.starts_with('/') && !r.chars().any(char::is_whitespace))
+}
+
+fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
+    match value.as_deref() {
+        Some(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(config_refusal(format!("settings.{key}: required"))),
+    }
+}
+
+fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
+    let url = required(value, key)?;
+    if is_http_url(url) {
+        Ok(url)
+    } else {
+        Err(config_refusal(format!(
+            "settings.{key}: must be an http or https URL"
+        )))
+    }
+}
+
+fn nonblank(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// The validated binding: the style, its credential handle and its settings.
+pub(crate) enum Binding {
+    /// `jwt-bearer`.
+    Jwt(Jwt),
+    /// `oauth-client-credentials`.
+    Client(Client),
+    /// `oauth-token-exchange`.
+    Exchange(Exchange),
+    /// `oauth-connection`.
+    Connection(Connection),
+}
+
+/// `jwt-bearer` settings.
+pub(crate) struct Jwt {
+    pub credential: SecretHandle,
+    /// The endpoint the mint dials; absent = the service account's own `token_uri`.
+    pub token_uri: Option<String>,
+    pub scope: Option<String>,
+    pub subject: Option<String>,
+    pub max_response: u64,
+}
+
+/// `oauth-client-credentials` settings.
+pub(crate) struct Client {
+    pub credential: SecretHandle,
+    pub token_url: String,
+    pub scope: Option<String>,
+    pub max_response: u64,
+}
+
+/// `oauth-token-exchange` settings.
+pub(crate) struct Exchange {
+    pub credential: SecretHandle,
+    pub token_url: String,
+    pub resource: String,
+    pub subject_token_type: Option<String>,
+    pub max_response: u64,
+}
+
+/// `oauth-connection` settings: today's `McpOAuthCfg`, field for field.
+pub(crate) struct Connection {
+    pub issuer: String,
+    pub resource: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub scopes: Vec<String>,
+    pub max_response: u64,
+}
+
+impl Binding {
+    /// Parses a settled bag (see `migrate::settle`; unread forwarded keys are already dropped).
+    pub(crate) fn parse(bag: &[u8]) -> Result<Binding, Fail> {
+        let bag: Bag = sonic_rs::from_slice(bag)
+            .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
+        Binding::from_bag(&bag)
+    }
+
+    pub(crate) fn from_bag(bag: &Bag) -> Result<Binding, Fail> {
+        let word = bag
+            .style
+            .as_deref()
+            .ok_or_else(|| config_refusal(format!("style: required; one of {}", words())))?;
+        let style = Style::from_word(word)
+            .ok_or_else(|| config_refusal(format!("style: unknown; one of {}", words())))?;
+        let settings = bag.settings.clone().unwrap_or_default();
+        for key in settings.stated() {
+            if !style.reads().contains(&key) {
+                return Err(config_refusal(format!(
+                    "settings.{key}: not read by the {} style",
+                    style.word()
+                )));
+            }
+        }
+        let max_response = match settings.max_response_bytes {
+            None => DEFAULT_MAX_RESPONSE,
+            Some(n) if MAX_RESPONSE_RANGE.contains(&n) => n,
+            Some(_) => {
+                return Err(config_refusal(
+                    "settings.max_response_bytes: must be from 1024 to 1048576",
+                ));
+            }
+        };
+        let credential = || match bag.credential {
+            Some(c) => Ok(SecretHandle(c.secret)),
+            None => Err(config_refusal(format!(
+                "credential: required by the {} style",
+                style.word()
+            ))),
+        };
+        if style == Style::Connection && bag.credential.is_some() {
+            return Err(config_refusal(
+                "credential: the oauth-connection style is a public client and takes none",
+            ));
+        }
+        Ok(match style {
+            Style::JwtBearer => {
+                let token_uri = match nonblank(&settings.token_uri) {
+                    Some(u) if is_http_url(&u) => Some(u),
+                    Some(_) => {
+                        return Err(config_refusal(
+                            "settings.token_uri: must be an http or https URL",
+                        ));
+                    }
+                    None => None,
+                };
+                Binding::Jwt(Jwt {
+                    credential: credential()?,
+                    token_uri,
+                    scope: nonblank(&settings.scope),
+                    subject: nonblank(&settings.subject),
+                    max_response,
+                })
+            }
+            Style::ClientCredentials => Binding::Client(Client {
+                credential: credential()?,
+                token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
+                scope: nonblank(&settings.scope),
+                max_response,
+            }),
+            Style::TokenExchange => Binding::Exchange(Exchange {
+                credential: credential()?,
+                token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
+                resource: required(&settings.resource, "resource")?.to_owned(),
+                subject_token_type: nonblank(&settings.subject_token_type),
+                max_response,
+            }),
+            Style::Connection => Binding::Connection(Connection {
+                issuer: required(&settings.issuer, "issuer")?.to_owned(),
+                resource: required(&settings.resource, "resource")?.to_owned(),
+                client_id: required(&settings.client_id, "client_id")?.to_owned(),
+                redirect_uri: required(&settings.redirect_uri, "redirect_uri")?.to_owned(),
+                authorization_endpoint: url_of(
+                    &settings.authorization_endpoint,
+                    "authorization_endpoint",
+                )?
+                .to_owned(),
+                token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
+                scopes: settings
+                    .scopes
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .collect(),
+                max_response,
+            }),
+        })
+    }
+
+    /// The connection settings, when this is an `oauth-connection` instance.
+    pub(crate) fn connection(&self) -> Option<&Connection> {
+        match self {
+            Binding::Connection(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Every token endpoint the config names (TRANSPORT-SECURITY-POLICY section 5): the URLs `check` states as
+    /// FETCH endpoints. A jwt-bearer binding that names none dials its service account's own `token_uri`; the
+    /// Google default is stated for it.
+    pub(crate) fn endpoints(&self) -> Vec<&str> {
+        match self {
+            Binding::Jwt(j) => vec![j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI)],
+            Binding::Client(c) => vec![c.token_url.as_str()],
+            Binding::Exchange(e) => vec![e.token_url.as_str()],
+            Binding::Connection(c) => vec![c.token_endpoint.as_str()],
+        }
+    }
+}
+
+/// `settings` reduced to the keys `style` reads, with the forwarded keys it does not read dropped; the dropped
+/// key names, in order.
+pub(crate) fn drop_unread(style: Style, settings: &mut Settings) -> Vec<&'static str> {
+    let mut dropped = Vec::new();
+    for key in settings.stated() {
+        if !style.reads().contains(&key) && FORWARDED.contains(&key) {
+            settings.drop_key(key);
+            dropped.push(key);
+        }
+    }
+    dropped
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OAuth outbound binding",
+  "description": "One auth instance is one outbound binding: {style, credential, settings}. The credential is a bound secret handle. Every style takes the forwarded keys token_url, token_uri, scope and subject (core copies them from a provider entry); a style that does not read one drops it when it opens.",
+  "type": "object",
+  "properties": {
+    "style": {
+      "type": "string",
+      "enum": ["jwt-bearer", "oauth-client-credentials", "oauth-token-exchange", "oauth-connection"]
+    },
+    "credential": {
+      "type": "object",
+      "required": ["$secret"],
+      "properties": { "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 } },
+      "additionalProperties": false
+    },
+    "settings": {
+      "type": ["object", "null"],
+      "properties": {
+        "token_url": { "type": ["string", "null"] },
+        "token_uri": { "type": ["string", "null"] },
+        "scope": { "type": ["string", "null"] },
+        "subject": { "type": ["string", "null"] },
+        "resource": { "type": ["string", "null"] },
+        "subject_token_type": { "type": ["string", "null"] },
+        "max_response_bytes": { "type": ["integer", "null"], "minimum": 1024, "maximum": 1048576 },
+        "issuer": { "type": ["string", "null"] },
+        "client_id": { "type": ["string", "null"] },
+        "redirect_uri": { "type": ["string", "null"] },
+        "authorization_endpoint": { "type": ["string", "null"] },
+        "token_endpoint": { "type": ["string", "null"] },
+        "scopes": { "type": ["array", "null"], "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["style"],
+  "additionalProperties": false
+}
