@@ -1,0 +1,35 @@
+[
+  {
+    "code": "BUSBAR-oauth-0001",
+    "number": 1,
+    "plugin": "oauth",
+    "slug": "token-not-a-header-value",
+    "title": "OAuth access token contains bytes invalid in a header value",
+    "summary": "A token endpoint answered a 200 whose access_token holds a byte that cannot appear in an HTTP header value, so no authorization header can carry it. The call is failed, never sent unauthenticated. Replaces core's BUSBAR-4014.",
+    "action": "Investigate the token endpoint: a token with a control character or a space in it is malformed. Calls to that upstream fail until a well-formed token is minted.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-oauth-0002",
+    "number": 2,
+    "plugin": "oauth",
+    "slug": "empty-access-token",
+    "title": "OAuth token endpoint answered a 200 with no access token",
+    "summary": "The token endpoint answered 200 but its access_token is missing or empty. The call is failed rather than sent with no credential. Replaces core's BUSBAR-4015.",
+    "action": "Check the client, scope and audience configuration: a 200 with no token usually means a misconfigured client. Calls to that upstream fail until the endpoint answers a token.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-oauth-0003",
+    "number": 3,
+    "plugin": "oauth",
+    "slug": "token-mint-failed",
+    "title": "OAuth token mint failed",
+    "summary": "A token call failed: the token endpoint was unreachable, refused by egress policy, answered an error status, or answered a reply this plugin cannot use. One call is one mint; the answer carries the endpoint's status and Retry-After, and core decides about retries and the failure window. Replaces core's BUSBAR-4016.",
+    "action": "A transient outage clears by itself. A sustained failure is a credential, endpoint or network problem: check the credential, the token URL and the egress policy for the provider.",
+    "since": "1.6.0",
+    "retired": false
+  }
+]

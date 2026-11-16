@@ -6,55 +6,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The OAuth self-minting auth styles (jwt-bearer, oauth-client-credentials, oauth-token-exchange), as one auth-kind plugin on the auth kind's memory ABI."
+description = "The OAuth outbound auth styles (jwt-bearer, oauth-client-credentials, oauth-token-exchange) and per-caller OAuth connections (oauth-connection), one MIN-3 auth-kind plugin."
 
 [lints]
 workspace = true
 
-# MOVED from busbar (crates/busbar-auth-oauth at busbar bb0c7f71d4, history imported;
-# BUSBAR-1.6.0.md §9: every plugin lives in its own repo). The source is busbar's verbatim.
-
 [lib]
-# rlib only: the LINKED door (`busbar_auth_oauth::door`, the `DoorFn` a compiled-in row holds) and the
-# tests. The DROPPED door is the sibling `busbar-auth-oauth-plugin` cdylib, the same door behind the
-# one exported symbol.
+# rlib: the LINKED image (`busbar_auth_oauth::PLUGIN`, emitted by `plugin!`) and the tests. The DROPPED image is the
+# sibling `busbar-auth-oauth-plugin` cdylib, which exports the same `PLUGIN` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's closure is `busbar-contract` plus the third-party crates it needs to
-# do its job (owner ruling 2026-09-28, PLUGIN LIBRARIES): the RFC 7523 assertion's base64url and
-# its PEM key's DER (`base64`; the chip signs it), the token response (`serde`, `serde_json`), the
-# status line a mint failure names (the `http` crate). The cache key's random key and a
-# token-exchange scope's key come from the crypto facade (`busbar_contract::crypto`, #173). No kernel
-# crate, no plane, no sibling auth-kind plugin.
-# Every version is the workspace table's (busbar's at the pin).
+# DEPENDENCY POLICY (MIN-3 closure, IF §15 rule 1a): busbar-plugin-abi is the one busbar dependency; the rest is what
+# the plugin needs to do its job: the RFC 7523 assertion's base64url and its PEM key's DER (`base64`; the host signs
+# it), the config, token responses and grants (`serde` + `sonic-rs`, AGREED 223), the form and URL encoding
+# (`percent-encoding`), and wiping key material and tokens (`zeroize`).
 [dependencies]
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 base64 = { workspace = true }
-foldhash = { workspace = true }
-http = { workspace = true }
+percent-encoding = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
-# Key material and token bodies are wiped on drop (BUSBAR-1.6.0.md THE DESIGN §6: "auth material is
-# zeroised").
+sonic-rs = { workspace = true }
 zeroize = { workspace = true }
-# The plugin's log: the SDK captures each call's `tracing` events into the plugin's own log.
-tracing = { workspace = true }
 
 [dev-dependencies]
-# The SHA-256 reference the cache-key tests check the facade against.
-sha2 = { workspace = true }
-jsonschema = { workspace = true }
-# The token request forms are the chip's (`cred::FormBody`); the tests read the sealed bytes back
-# (`test-seal`, dev-only) and hold them to `serde_urlencoded`'s.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-serde_urlencoded = { workspace = true }
-# The tests' RSA-2048 key is generated at test time (`src/tests/test_credentials.rs`), not committed:
-# `ring` cannot generate RSA keys, so the primes and CRT components are computed with `num-bigint`,
-# already in the closure through busbar-contract (no new crate in the lock).
-num-bigint = { workspace = true }
-# Standard formatting records refusal/outage events; the loader supplies real host tables.
-tracing-subscriber = { workspace = true, features = ["fmt"] }
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-
-[package.metadata.busbar.test-contexts]
-door_steps = [{ path = "tests/root/door_steps.rs" }]
+# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.
+busbar-plugin-test = { workspace = true }

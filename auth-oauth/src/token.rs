@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! One token-endpoint call and what it answered (RFC 6749 section 5): the POST, the status, the JSON token or the
+//! error. Nothing here is held between calls: a mint is one request, and a failed one is reported with the
+//! endpoint's own Retry-After as a fact (core keeps the window, IF section 12.2).
+//!
+//! No secret reaches a Fail text, a log line or an error number's context: a refusal names the status and the
+//! endpoint's `error` code (a short token from RFC 6749 section 5.2, sanitized) and never the body.
+
+use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
+use busbar_plugin_abi::need::need::NeedErr;
+use sonic_rs::{JsonValueTrait, Value};
+use zeroize::Zeroizing;
+
+use crate::errors;
+use crate::form::Form;
+use crate::io::{Io, TokenCall, TokenReply};
+
+/// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
+/// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
+pub(crate) const SILENT_EXPIRES_IN_S: u64 = 3_600;
+
+/// A token endpoint's successful answer.
+pub(crate) struct Token {
+    /// The access token. Never empty and always a valid header value.
+    pub access: Zeroizing<String>,
+    /// Seconds the issuer says the access token lives (0 = already expired).
+    pub expires_in: u64,
+    pub refresh: Option<Zeroizing<String>>,
+    pub scope: Option<String>,
+    /// RFC 8693's `issued_token_type`, when the reply states one.
+    pub issued_token_type: Option<String>,
+}
+
+/// A token call that did not end in a token.
+pub(crate) enum Rejected {
+    /// The authorization server answered `invalid_grant` (RFC 6749 section 5.2): the grant is dead.
+    InvalidGrant,
+    /// Any other outcome, as the Fail the call answers.
+    Fail(Fail),
+}
+
+impl Rejected {
+    /// The Fail for a style whose grant is not a stored one: `invalid_grant` is the issuer declining the
+    /// credential it was given.
+    pub(crate) fn into_fail(self) -> Fail {
+        match self {
+            Rejected::InvalidGrant => Fail::refused_because(
+                refused::R_DENIED,
+                "the token endpoint answered invalid_grant",
+            )
+            .with_error(errors::MINT_FAILED),
+            Rejected::Fail(fail) => fail,
+        }
+    }
+}
+
+impl From<Fail> for Rejected {
+    fn from(fail: Fail) -> Self {
+        Rejected::Fail(fail)
+    }
+}
+
+/// One POST of `form` to `url`: the token, or why not.
+pub(crate) async fn exchange<I: Io>(
+    io: &I,
+    url: &str,
+    form: &Form,
+    max_body: u64,
+) -> Result<Token, Rejected> {
+    let call = TokenCall {
+        url,
+        body: form.bytes(),
+        max_body,
+    };
+    let reply = io
+        .post(&call)
+        .await
+        .map_err(|e| Rejected::Fail(unreached(e)))?;
+    if !(200..300).contains(&reply.status) {
+        return Err(refusal_of(&reply, io.now_s()));
+    }
+    parse(&reply.body).map_err(Rejected::Fail)
+}
+
+/// The Fail for a token endpoint that was not reached (or that the host refused to reach).
+fn unreached(e: NeedErr) -> Fail {
+    Fail::from(e).with_error(errors::MINT_FAILED)
+}
+
+/// What a non-2xx reply is: `invalid_grant` for a dead grant, an outage (FAILED, with the endpoint's Retry-After)
+/// for 408, 429 and 5xx, and otherwise the endpoint declining the request (REFUSED).
+fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
+    let code = oauth_error(&reply.body);
+    if reply.status == 400 && code.as_deref() == Some("invalid_grant") {
+        return Rejected::InvalidGrant;
+    }
+    let status = u64::from(reply.status);
+    let named = match &code {
+        Some(c) => format!("status {status}, error {c}"),
+        None => format!("status {status}"),
+    };
+    if reply.status == 408 || reply.status == 429 || reply.status >= 500 {
+        let mut fail = Fail::failed_because(
+            failed::F_UPSTREAM,
+            format!("the token endpoint is not serving ({named})"),
+        )
+        .with_fact(fact::FACT_BACKEND_STATUS, status)
+        .with_error(errors::MINT_FAILED);
+        if let Some(secs) = reply
+            .header("retry-after")
+            .and_then(|v| retry_after_at(v, now_s))
+        {
+            fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
+        }
+        return Rejected::Fail(fail);
+    }
+    Rejected::Fail(
+        Fail::refused_because(
+            refused::R_DENIED,
+            format!("the token endpoint refused the request ({named})"),
+        )
+        .with_error(errors::MINT_FAILED),
+    )
+}
+
+/// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
+fn oauth_error(body: &[u8]) -> Option<String> {
+    let value: Value = sonic_rs::from_slice(body).ok()?;
+    let code = value.get("error")?.as_str()?;
+    plain_word(code).then(|| code.to_owned())
+}
+
+/// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text.
+pub(crate) fn plain_word(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// A successful reply's body as a [`Token`].
+///
+/// # Errors
+/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one that is no header value
+/// (0001), a `token_type` that is not bearer.
+pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
+    let value: Value = sonic_rs::from_slice(body).map_err(|_| {
+        Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the token endpoint answered a body that is not JSON",
+        )
+        .with_error(errors::MINT_FAILED)
+    })?;
+    let text = |name: &str| value.get(name).and_then(|v| v.as_str());
+    let access = match text("access_token") {
+        Some(a) if !a.is_empty() => Zeroizing::new(a.to_owned()),
+        _ => {
+            return Err(Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token endpoint answered no access_token",
+            )
+            .with_error(errors::EMPTY_ACCESS_TOKEN));
+        }
+    };
+    if !access.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the access token holds bytes that are invalid in a header value",
+        )
+        .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
+    }
+    if let Some(kind) = text("token_type") {
+        if !kind.eq_ignore_ascii_case("bearer") {
+            return Err(Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token endpoint answered a token_type that is not bearer",
+            )
+            .with_error(errors::MINT_FAILED));
+        }
+    }
+    Ok(Token {
+        access,
+        expires_in: value
+            .get("expires_in")
+            .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
+        refresh: text("refresh_token")
+            .filter(|t| !t.is_empty())
+            .map(|t| Zeroizing::new(t.to_owned())),
+        scope: text("scope").filter(|t| !t.is_empty()).map(str::to_owned),
+        issued_token_type: text("issued_token_type")
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// An `expires_in` read tolerantly: RFC 6749 states a number of seconds, and real issuers also send a decimal or a
+/// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
+/// (`None`, which the caller states as 0).
+fn expires_in_s(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = value.as_f64() {
+        return float_secs(f);
+    }
+    let text = value.as_str()?.trim();
+    if let Ok(n) = text.parse::<u64>() {
+        return Some(n);
+    }
+    text.parse::<f64>().ok().and_then(float_secs)
+}
+
+fn float_secs(f: f64) -> Option<u64> {
+    (f.is_finite() && f >= 0.0).then_some(f as u64)
+}
+
+/// A `Retry-After` `delay-seconds` value (RFC 9110 section 10.2.3).
+fn retry_after_s(value: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(value).ok()?.trim();
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(text.parse().unwrap_or(u64::MAX));
+    }
+    None
+}
+
+/// A `Retry-After` header as seconds from `now_s`: seconds as stated, or the IMF-fixdate's distance from now.
+pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
+    if let Some(secs) = retry_after_s(value) {
+        return Some(secs);
+    }
+    let text = std::str::from_utf8(value).ok()?.trim();
+    http_date(text).map(|at| at.saturating_sub(now_s))
+}
+
+/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
+fn http_date(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let _weekday = parts.next()?;
+    let day: u64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: u64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour: u64 = clock.next()?.parse().ok()?;
+    let minute: u64 = clock.next()?.parse().ok()?;
+    let second: u64 = clock.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day)? * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days from 1970-01-01 to the civil date (proleptic Gregorian), None before 1970.
+fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe).checked_sub(719_468)
+}

@@ -12,33 +12,16 @@ description = "First-party signed kind:auth plugin cdylib: the oauth auth module
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin` (`export!`).
+# rlib: what the tests link. CI builds the release cdylib in its own step and hands it to the suites as
+# BUSBAR_PLUGIN_CDYLIB (IF §15.11).
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 busbar-auth-oauth = { path = "../auth-oauth" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency. `tests/abi_scan.rs` (R131) and
-# `tests/door_facts.rs` use it alone.
+# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency. Every test here drives the image through
+# `busbar_plugin_test` (suites, FakeNeeds, C-ERRORS) and holds no `unsafe` (`tests/abi_scan.rs`, R131).
 busbar-plugin-test = { workspace = true }
-# `test-seal` is the facade's caller binding (`Host::new(test_caller_binding())`); `test-support` and the loader below
-# stay only for the raw-ABI tests that wait on an SDK row (see the MR; each leaves with its port).
-busbar-contract = { workspace = true, features = ["test-seal", "test-support"] }
-# The door's ordinary both-ways proof (`tests/conformance.rs`,
-# moved from busbar's crates/busbar-auth-oauth) load the linked door and dlopen the built cdylib over
-# busbar's REAL loader: dev-only, never in the shipped artifact.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-# `tests/conformance.rs`: the instance's tick schedule runs on a runtime, as the composition root
-# runs it, and its token responses are JSON.
-serde_json = { workspace = true }
-base64 = { workspace = true }
-# `tests/host_wire.rs` and `tests/conformance.rs` sign with an RSA key generated at test time by
-# auth-oauth's `src/tests/test_credentials.rs` (`#[path]`-included): `ring` for its random source
-# and signature check, `num-bigint` for the keygen arithmetic. Both are already in the lock.
-num-bigint = { workspace = true }
-ring = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

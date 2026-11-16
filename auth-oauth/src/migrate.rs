@@ -1,116 +1,74 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Released credential interpretation belongs to the OAuth owner alone.
-use busbar_contract::abi::sdk::migrate::{
-    CredentialMigration, CredentialRefusal, Migrate, Migrated, MigrationCredential,
-};
+//! The settings shapes this plugin accepted before the current one. The plugin migrates its own settings (ARC-5):
+//! core never knows these shapes. There is no `migrate` method or entry (round 31): [`settle`] is called from
+//! `open` and `check` on every load path and `open` hands the canonical bag back through `Open::settled`. The plugin
+//! holds no data of its own, so there is no data marker to refuse as newer.
+//!
+//! The shapes handled:
+//! - an absent or `null` `settings` becomes `{}`;
+//! - a forwarded key (`token_url`, `token_uri`, `scope`, `subject`: core copies them from the 1.5.5 provider entry
+//!   into every binding's settings) that the binding's style does not read is dropped, with one report line per key
+//!   (the Azure `oauth-client-credentials` template carries `token_url` and `scope`; a `jwt-bearer` binding takes
+//!   `scope` and `subject`; every other style ignores them as it always did);
+//! - a key that is `null` is the same as absent.
+//!
+//! A flat bag with no `style` (the 1.x instance settings, whose style arrived with each `open_outbound`) names no
+//! binding: it is refused `R_CONFIG`, naming `style`.
 
-pub(crate) struct OauthMigration;
-impl Migrate for OauthMigration {
-    type Kind = busbar_contract::plugin::markers::AuthKind;
-    fn migrate(settings: serde_json::Value, _: &str) -> Migrated {
-        Migrated::unchanged(settings)
-    }
-    fn migrate_credential(
-        credential: MigrationCredential<'_, Self::Kind>,
-        from: &str,
-    ) -> Result<CredentialMigration, CredentialRefusal> {
-        if from != "1.5.5" {
-            return Err(CredentialRefusal);
-        }
-        // The source resolver already applies historical outer CR/LF trimming.
-        // Leading whitespace affects JSON detection only; filenames stay exact.
-        if credential.text().trim_start().starts_with('{') {
-            return Ok(CredentialMigration::unchanged());
-        }
-        if credential.text().is_empty() {
-            return Err(CredentialRefusal);
-        }
-        let Some(file) = credential.file() else {
-            return credential.request_file();
-        };
-        let text = std::str::from_utf8(file.bytes()).map_err(|_| CredentialRefusal)?;
-        if !text.trim_start().starts_with('{')
-            || serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
-        {
-            return Err(CredentialRefusal);
-        }
-        Ok(file.accept())
+use busbar_plugin_abi::fail::Fail;
+
+use crate::config::{config_refusal, drop_unread, Bag, Binding, Style};
+
+/// A bag brought to the current shape.
+pub(crate) struct Settled {
+    /// One report line per conversion step taken (never a value).
+    pub notes: Vec<String>,
+    /// Whether the bag was converted: the canonical bag then goes back through `Open::settled`.
+    pub changed: bool,
+    /// The canonical bag, JSON.
+    pub canonical: Vec<u8>,
+}
+
+impl Settled {
+    /// The canonical bag.
+    pub(crate) fn bag(&self) -> &[u8] {
+        &self.canonical
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use busbar_contract::{abi::sdk::migrate::MigratedCredential, redacted::Secret};
-    fn convert(value: &str) -> Result<MigratedCredential, String> {
-        busbar_plugin_loader::dispatch::migrate::migrate_credential_door(
-            busbar_plugin_loader::dispatch::load::raw(crate::door),
-            &Secret::new(value.to_owned()),
-            "1.5.5",
-            &busbar_contract::plugin::TestKernelSeal,
-        )
+/// `config` in any shape this plugin has taken, as the current one.
+///
+/// # Errors
+/// `R_CONFIG`, naming the field and never echoing a value, for a bag in no known shape or one that fails the
+/// style's own checks.
+pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
+    let mut bag: Bag = sonic_rs::from_slice(config)
+        .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
+    let mut notes = Vec::new();
+    let mut changed = false;
+    if bag.settings.is_none() {
+        bag.settings = Some(Default::default());
+        changed = true;
     }
-    #[test]
-    fn inline_json_keeps_the_original_reference() {
-        assert!(convert(" \r\n{\"key\":\"SYNTHETIC\"}")
-            .unwrap()
-            .into_reference(&Default::default())
-            .unwrap()
-            .is_none());
-    }
-    #[test]
-    fn verified_filename_preserves_exact_spaces_and_process_cwd() {
-        let dir = std::env::temp_dir().join(format!("oauth-migration-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(" key.json ");
-        std::fs::write(&file, br#"{"key":"SYNTHETIC"}"#).unwrap();
-        // Spell the same file relative to process cwd without changing process-global cwd.
-        let cwd = std::env::current_dir().unwrap();
-        let mut relative = std::path::PathBuf::new();
-        for _ in cwd.components().skip(1) {
-            relative.push("..");
-        }
-        relative.push(file.strip_prefix("/").unwrap());
-        let answer = convert(relative.to_str().unwrap()).unwrap();
-        let mut sources = busbar_contract::secret_ref::Sugars::default();
-        use busbar_contract::abi::mechanism::door::{
-            REWRITE_SUGAR, REWRITE_SUGAR_ROLE, SUGAR_ROLE_PATH,
-        };
-        sources
-            .declare(
-                "artifact-owner",
-                &[
-                    (REWRITE_SUGAR, "artifact".into(), "path".into()),
-                    (
-                        REWRITE_SUGAR_ROLE,
-                        "artifact".into(),
-                        SUGAR_ROLE_PATH.into(),
-                    ),
-                ],
-            )
-            .unwrap();
-        let reference = answer.into_reference(&sources).unwrap().unwrap();
-        assert_eq!(
-            reference,
-            sources
-                .get("artifact")
-                .unwrap()
-                .reference(cwd.join(&relative).to_str().unwrap())
-        );
-        std::fs::write(&file, b"SYNTHETIC_NOT_JSON").unwrap();
-        let error = convert(file.to_str().unwrap()).unwrap_err();
-        assert!(!error.contains("key.json") && !error.contains("SYNTHETIC"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn missing_files_empty_credentials_and_nonobject_json_refuse_without_values() {
-        for value in ["", "SYNTHETIC_MISSING_FILE", "[1,2,3]"] {
-            let error = convert(value).unwrap_err();
-            assert_eq!(
-                error,
-                "credential owner could not migrate the original reference"
-            );
+    let style = bag.style.as_deref().and_then(Style::from_word);
+    if let (Some(style), Some(settings)) = (style, bag.settings.as_mut()) {
+        for key in drop_unread(style, settings) {
+            notes.push(format!(
+                "settings.{key}: not used by the {} style; dropped",
+                style.word()
+            ));
+            changed = true;
         }
     }
+    // The checks the style makes of its settings run on the converted bag, so a refusal names what is left.
+    Binding::from_bag(&bag)?;
+    let canonical = sonic_rs::to_vec(&bag)
+        .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
+    Ok(Settled {
+        notes,
+        changed,
+        canonical,
+    })
 }
