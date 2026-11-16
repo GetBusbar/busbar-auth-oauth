@@ -491,24 +491,6 @@ extern "C" fn insensitive_door() -> &'static Door {
     door_with_fields(insensitive_fields)
 }
 
-/// THE DIAGNOSTIC TABLE: each `diag` index names its 1.5.5 catalog code (the indices are
-/// `instance::diag`, pinned to 0, 1, 2 by the crate's own unit test).
-#[test]
-fn the_diag_indices_name_their_catalog_codes() {
-    let ids: Vec<&str> = (0..declared().diag_ids_len)
-        .map(|i| {
-            // SAFETY: the Statement's `diag_ids` is a program-lifetime static of `diag_ids_len` `AbiStr`s
-            // whose bytes are program-lifetime string literals.
-            unsafe { (*declared().diag_ids.add(i)).as_str().unwrap() }
-        })
-        .collect();
-    assert_eq!(
-        ids,
-        ["BUSBAR-4014", "BUSBAR-4015", "BUSBAR-4016"],
-        "OAUTH_TOKEN_INVALID_BYTES, OAUTH_EMPTY_TOKEN, OAUTH_MINT_FAILED"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn red_a_field_without_the_sensitive_flag() {
     mint_door::check_binding(insensitive_door, false).await;
@@ -1549,38 +1531,6 @@ fn actual_oauth_ready_failure_refuses_boot_once() {
     );
 }
 #[test]
-fn actual_oauth_serving_requires_connection_table_both_doors() {
-    use busbar_plugin_loader::dispatch::{ConnTable, LoadError};
-    let d = Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let f = Arc::new(Folds::default());
-    let b = || Bind {
-        conns: ConnTable::NoNeeds,
-        ..bind(&f, &d)
-    };
-    let want = LoadError::NoConnectionTable {
-        plugin: "busbar-auth-oauth".into(),
-        needs: declared().needs_len,
-    };
-    assert_eq!(
-        load_linked::<Auth>(&row(busbar_auth_oauth::door), b()).err(),
-        Some(want.clone())
-    );
-    assert_eq!(
-        load_dropped::<Auth>(
-            &built_plugin_image(),
-            &rendering_of(busbar_auth_oauth::door).unwrap(),
-            b()
-        )
-        .err(),
-        Some(want)
-    );
-    linked(&f, &d); // An explicit probe continues to bind without a serving table.
-}
-
-#[test]
 fn oauth_statement_needs_match_manifest() {
     let manifest: serde_json::Value =
         serde_json::from_str(include_str!("../../auth-oauth/declares.json")).unwrap();
@@ -1669,28 +1619,6 @@ fn actual_oauth_refuses_undeclared_inbound_and_login_operations() {
 }
 
 #[test]
-fn every_actual_outbound_style_has_a_grant_case() {
-    let cases: serde_json::Value = serde_json::from_str(include_str!("conformance.json")).unwrap();
-    let mut cases: Vec<_> = cases["auth"]["outbound"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["style"].as_str().unwrap().to_owned())
-        .collect();
-    // SAFETY: the real product's static Statement owns its static auth tail and style names.
-    let mut declared: Vec<_> = unsafe {
-        let tail = &*declared().kind_tail.cast::<auth::AuthTail>();
-        std::slice::from_raw_parts(tail.styles, tail.styles_len)
-            .iter()
-            .map(|style| style.name.as_str().unwrap().to_owned())
-            .collect()
-    };
-    declared.sort();
-    cases.sort();
-    assert_eq!(declared, cases);
-}
-
-#[test]
 fn actual_oauth_images_and_loaded_facts_are_distinct_and_equal() {
     use busbar_contract::abi::mechanism::{rendering, KindCode};
     use busbar_plugin_loader::dispatch::load::{door_addresses_of_library, rendering_of_library};
@@ -1732,9 +1660,4 @@ fn actual_oauth_images_and_loaded_facts_are_distinct_and_equal() {
             "actual facts are metadata without an operation crossing"
         );
     }
-}
-
-fn declared() -> &'static busbar_contract::abi::mechanism::door::Statement {
-    // SAFETY: the linked entry owns a static immutable declaration.
-    unsafe { &*busbar_auth_oauth::door().statement() }
 }

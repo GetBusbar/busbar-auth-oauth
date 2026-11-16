@@ -245,6 +245,7 @@ dependencies = [
  "busbar-auth-oauth",
  "busbar-contract",
  "busbar-plugin-loader",
+ "busbar-plugin-test",
  "num-bigint",
  "ring",
  "serde_json",
@@ -351,6 +352,15 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
 ]
 
 [[package]]
