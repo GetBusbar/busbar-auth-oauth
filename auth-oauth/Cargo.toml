@@ -19,14 +19,13 @@ crate-type = ["rlib"]
 # DEPENDENCY POLICY (MIN-3 closure, IF §15 rule 1a): busbar-plugin-abi is the one busbar dependency; the rest is what
 # the plugin needs to do its job: the RFC 7523 assertion's base64url and its PEM key's DER (`base64`; the host signs
 # it), the config, token responses and grants (`serde` + `sonic-rs`, AGREED 223), the form and URL encoding
-# (`percent-encoding`), and wiping key material and tokens (`zeroize`).
+# (`percent-encoding`). Key material and tokens use the ABI's shared guarded byte owner.
 [dependencies]
 busbar-plugin-abi = { workspace = true }
 base64 = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
 # The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.
