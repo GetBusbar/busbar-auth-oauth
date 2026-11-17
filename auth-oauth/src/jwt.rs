@@ -93,8 +93,10 @@ pub(crate) fn assertion<I: Io>(
         scope: cfg.scope.as_deref().unwrap_or(DEFAULT_SCOPE),
         sub: cfg.subject.as_deref(),
     };
-    let mut body = SecureVec::new();
-    sonic_rs::to_writer(&mut body, &claims)
+    // The current sonic-rs writer requires WriteExt; the shared guarded sink is a producer
+    // follow-up. Keep its existing serialization and adopt the completed bytes immediately.
+    let body = sonic_rs::to_vec(&claims)
+        .map(SecureVec::from)
         .map_err(|_| config_refusal("the assertion's claims could not be written"))?;
     const HEADER: &[u8] = br#"{"alg":"RS256","typ":"JWT"}"#;
     let mut signed = SecureVec::new();

@@ -65,14 +65,14 @@ impl Grant {
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
         };
-        let mut encoded = SecureVec::new();
-        sonic_rs::to_writer(&mut encoded, &wire).map_err(|_| {
+        // sonic-rs requires WriteExt rather than std::io::Write. Keep the existing serializer
+        // until its shared guarded sink is available; adopting the result does not wipe its scratch.
+        sonic_rs::to_vec(&wire).map(SecureVec::from).map_err(|_| {
             Fail::failed_because(
                 busbar_plugin_abi::fail::failed::F_INTERNAL,
                 "the grant could not be encoded",
             )
-        })?;
-        Ok(encoded)
+        })
     }
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
