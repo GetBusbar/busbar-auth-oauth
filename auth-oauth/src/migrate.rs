@@ -16,10 +16,34 @@
 //!
 //! A flat bag with no `style` (the 1.x instance settings, whose style arrived with each `open_outbound`) names no
 //! binding: it is refused `R_CONFIG`, naming `style`.
+//!
+//! **The 1.5.5 jwt-bearer key file** (AUTH-OAUTH-SELFMIGRATE §2, LEGACY-KEYFILE-MARKER r2). 1.5.5 read the resolved
+//! text of a `jwt-bearer` credential, trailing CR/LF trimmed, as an inline service-account JSON when it
+//! `trim_start()`s to `{`, and otherwise as the name of a key file. The plugin cannot see a reference's form (core
+//! hands it `{"$secret": n}`), so it never guesses: core's config migration writes `"$migrated": {"legacy":
+//! ["/credential"]}` into the bag on the one migrating open, and only a slot that marker names is classified.
+//! [`key_file`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the explicit file
+//! reference `{"file": <name>}`; the canonical bag, never carrying the marker, goes back through `Open::settled`,
+//! core writes it back and restarts, and the restarted boot reads the key through the file secret. An unmarked
+//! credential is never classified and never rewritten: a value that is not a service-account key is the mint's
+//! refusal. The plugin reads no file.
 
 use busbar_plugin_abi::fail::Fail;
+use serde::Serialize;
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
-use crate::config::{config_refusal, drop_unread, Bag, Binding, Style};
+use crate::config::{config_refusal, drop_unread, Bag, Binding, Settings, Style};
+use crate::io::Io;
+
+/// The report line of a converted 1.5.5 key-file credential. It never names the path.
+pub(crate) const KEY_FILE_NOTE: &str = "credential: a 1.5.5 key-file path became a file reference";
+
+/// What an instance whose credential was converted answers every mint until a restart loads the file reference.
+pub(crate) const RESTART_TEXT: &str =
+    "credential: converted to a file reference; restart to load it";
+
+/// This plugin's one secret slot (D_SECRET_PATH): the only position core's marker may name.
+const CREDENTIAL_SLOT: &str = "/credential";
 
 /// A bag brought to the current shape.
 pub(crate) struct Settled {
@@ -27,8 +51,10 @@ pub(crate) struct Settled {
     pub notes: Vec<String>,
     /// Whether the bag was converted: the canonical bag then goes back through `Open::settled`.
     pub changed: bool,
-    /// The canonical bag, JSON.
+    /// The canonical bag, JSON. It never carries core's `$migrated` marker.
     pub canonical: Vec<u8>,
+    /// Whether core's marker named the credential slot as still carrying its 1.5.5 value.
+    pub legacy_credential: bool,
 }
 
 impl Settled {
@@ -41,13 +67,18 @@ impl Settled {
 /// `config` in any shape this plugin has taken, as the current one.
 ///
 /// # Errors
-/// `R_CONFIG`, naming the field and never echoing a value, for a bag in no known shape or one that fails the
-/// style's own checks.
+/// `R_CONFIG`, naming the field and never echoing a value, for a bag in no known shape, one that fails the
+/// style's own checks, or a `$migrated` marker this plugin cannot honour.
 pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
     let mut bag: Bag = sonic_rs::from_slice(config)
         .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
     let mut notes = Vec::new();
     let mut changed = false;
+    // Core's marker is a fact about this open, never part of the canonical bag: it is dropped here.
+    let marker = bag.migrated.take();
+    if marker.is_some() {
+        changed = true;
+    }
     if bag.settings.is_none() {
         bag.settings = Some(Default::default());
         changed = true;
@@ -64,11 +95,156 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
     }
     // The checks the style makes of its settings run on the converted bag, so a refusal names what is left.
     Binding::from_bag(&bag)?;
+    let legacy_credential = match &marker {
+        Some(marker) => legacy_slots(marker, style)?,
+        None => false,
+    };
     let canonical = sonic_rs::to_vec(&bag)
         .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
     Ok(Settled {
         notes,
         changed,
         canonical,
+        legacy_credential,
     })
+}
+
+/// Whether core's marker names the credential slot, refusing a marker this plugin cannot honour: anything but a
+/// `legacy` list, an empty list, a position other than the credential slot, or a style with no 1.5.5 key file.
+fn legacy_slots(marker: &sonic_rs::Value, style: Option<Style>) -> Result<bool, Fail> {
+    let only_legacy = marker
+        .as_object()
+        .is_some_and(|members| members.len() == 1 && marker.get("legacy").is_some());
+    if !only_legacy {
+        return Err(config_refusal(
+            "$migrated: only the core-written {\"legacy\": [...]} marker is defined",
+        ));
+    }
+    let Some(pointers) = marker.get("legacy").and_then(|l| l.as_array()) else {
+        return Err(config_refusal(
+            "$migrated.legacy: must be a list of pointers",
+        ));
+    };
+    if pointers.is_empty() {
+        return Err(config_refusal("$migrated.legacy: names no position"));
+    }
+    if !pointers
+        .iter()
+        .all(|pointer| pointer.as_str() == Some(CREDENTIAL_SLOT))
+    {
+        return Err(config_refusal(
+            "$migrated.legacy: names a position that is not this plugin's credential",
+        ));
+    }
+    match style {
+        Some(Style::JwtBearer) => Ok(true),
+        Some(other) => Err(config_refusal(format!(
+            "$migrated: the {} style has no 1.5.5 key-file credential",
+            other.word()
+        ))),
+        None => Err(config_refusal("$migrated: the bag names no style")),
+    }
+}
+
+/// A marked jwt-bearer credential's resolved text, as 1.5.5 classified it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyText<'a> {
+    /// It `trim_start()`s to `{`: an inline service-account JSON, the current form.
+    Inline,
+    /// Anything else: the name of a 1.5.5 key file, exactly as written (trailing CR/LF stripped, everything else
+    /// kept).
+    KeyFile(&'a str),
+}
+
+/// `bytes` without its trailing run of CR and LF: the 1.5.5 resolver's trim (`config/secret.rs:125`). Leading
+/// characters, spaces and everything inside are kept.
+fn resolver_trim(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|b| *b != b'\r' && *b != b'\n')
+        .map_or(0, |i| i + 1);
+    &bytes[..end]
+}
+
+/// The 1.5.5 classification of a marked jwt-bearer credential's resolved text.
+///
+/// # Errors
+/// `R_CONFIG`, naming `credential` and never echoing the value: the text is empty once its trailing CR/LF are
+/// stripped, or it is not UTF-8 and not an inline JSON (a key-file name is text).
+pub(crate) fn classify(resolved: &[u8]) -> Result<KeyText<'_>, Fail> {
+    let text = resolver_trim(resolved);
+    if text.is_empty() {
+        return Err(config_refusal("credential: empty"));
+    }
+    match core::str::from_utf8(text) {
+        Ok(text) if text.trim_start().starts_with('{') => Ok(KeyText::Inline),
+        Ok(text) => Ok(KeyText::KeyFile(text)),
+        // An inline JSON that is not UTF-8 is the mint's refusal, as before.
+        Err(_) if text.trim_ascii_start().starts_with(b"{") => Ok(KeyText::Inline),
+        Err(_) => Err(config_refusal(
+            "credential: not UTF-8 text, so neither a service-account key nor a key-file path",
+        )),
+    }
+}
+
+/// The canonical bag with its credential an explicit file reference.
+#[derive(Serialize)]
+struct FileBag<'a> {
+    style: &'a str,
+    credential: FileRef<'a>,
+    settings: &'a Option<Settings>,
+}
+
+/// The file secret's reference, as the operator writes it.
+#[derive(Serialize)]
+struct FileRef<'a> {
+    file: &'a str,
+}
+
+impl Settled {
+    /// The canonical bag's credential replaced with `{"file": path}` (the same bytes), marked changed, with one
+    /// report line that never names the path.
+    fn convert_key_file(&mut self, path: &str) -> Result<(), Fail> {
+        let bag: Bag = sonic_rs::from_slice(&self.canonical)
+            .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
+        let converted = FileBag {
+            style: bag.style.as_deref().unwrap_or_default(),
+            credential: FileRef { file: path },
+            settings: &bag.settings,
+        };
+        self.canonical = sonic_rs::to_vec(&converted)
+            .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
+        self.changed = true;
+        self.notes.push(KEY_FILE_NOTE.to_owned());
+        Ok(())
+    }
+}
+
+/// `open`'s 1.5.5 key-file step for `binding`, whose bag `settled` holds. Only when core's marker named the
+/// credential (a `jwt-bearer` binding, on its migrating open) is the credential resolved once (the SECRET Need)
+/// and classified: a key-file name converts the canonical bag and the answer is `true` (the instance must not mint
+/// until a restart loads the file reference). An inline key, and every unmarked credential, is left as it is
+/// (`false`); nothing resolved is kept.
+///
+/// # Errors
+/// The SECRET Need's own failure; [`classify`]'s refusals.
+pub(crate) async fn key_file<I: Io>(
+    io: &I,
+    binding: &Binding,
+    settled: &mut Settled,
+) -> Result<bool, Fail> {
+    if !settled.legacy_credential {
+        return Ok(false);
+    }
+    let Binding::Jwt(jwt) = binding else {
+        return Ok(false);
+    };
+    let resolved = io.secret(jwt.credential).await.map_err(Fail::from)?;
+    match classify(&resolved)? {
+        KeyText::Inline => Ok(false),
+        KeyText::KeyFile(path) => {
+            settled.convert_key_file(path)?;
+            Ok(true)
+        }
+    }
 }

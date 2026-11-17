@@ -198,6 +198,11 @@ pub(crate) struct Bag {
     pub credential: Option<SecretRef>,
     #[serde(default)]
     pub settings: Option<Settings>,
+    /// Core's migration marker (LEGACY-KEYFILE-MARKER r2, IF r35 M-1): present only on the one migrating open,
+    /// `{"legacy": [<pointer>…]}`, naming the secret slots that still carry their 1.5.5 value. `migrate::settle`
+    /// reads it, refuses one this plugin cannot honour and never writes it back.
+    #[serde(default, rename = "$migrated", skip_serializing)]
+    pub migrated: Option<sonic_rs::Value>,
 }
 
 /// A config refusal: `R_CONFIG`, the text names the field and never a value.
