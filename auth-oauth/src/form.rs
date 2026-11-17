@@ -6,8 +6,8 @@
 //! start another. The body is built in a zeroized buffer: it carries client secrets, assertions, subject and
 //! refresh tokens and PKCE verifiers.
 
+use busbar_plugin_abi::secure::SecureVec;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use zeroize::Zeroizing;
 
 /// Everything but RFC 3986 `unreserved` (ALPHA / DIGIT / `-` / `.` / `_` / `~`) is encoded.
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -18,23 +18,23 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
 
 /// A form body or query string under construction, `name=value` pairs joined by `&`.
 pub(crate) struct Form {
-    out: Zeroizing<Vec<u8>>,
+    out: SecureVec,
 }
 
 impl Form {
     pub(crate) fn new() -> Self {
         Form {
-            out: Zeroizing::new(Vec::with_capacity(256)),
+            out: SecureVec::new(),
         }
     }
 
     /// One pair. `value` may be secret; it is encoded straight into the zeroized buffer.
     pub(crate) fn pair(mut self, name: &str, value: &str) -> Self {
         if !self.out.is_empty() {
-            self.out.push(b'&');
+            self.out.push(b'&').expect("form allocation");
         }
         extend(&mut self.out, name);
-        self.out.push(b'=');
+        self.out.push(b'=').expect("form allocation");
         extend(&mut self.out, value);
         self
     }
@@ -58,7 +58,7 @@ impl Form {
 }
 
 /// Appends the encoded `text` to `out` without an intermediate `String` (a secret is never copied out).
-fn extend(out: &mut Vec<u8>, text: &str) {
+fn extend(out: &mut SecureVec, text: &str) {
     for piece in utf8_percent_encode(text, COMPONENT) {
         out.extend_from_slice(piece.as_bytes());
     }
@@ -67,21 +67,33 @@ fn extend(out: &mut Vec<u8>, text: &str) {
 /// The first value of `name` in a URL query string (`a=1&b=2`, `+` = space, percent-decoded), or None. A value
 /// that is not UTF-8 after decoding is treated as absent.
 pub(crate) fn query_value(query: &str, name: &str) -> Option<String> {
+    query_secret(query, name).map(|value| crate::io::credential_text(&value).to_owned())
+}
+
+/// A callback value that may carry an authorization code, guarded from its first decoded byte.
+pub(crate) fn query_secret(query: &str, name: &str) -> Option<SecureVec> {
     let query = query.strip_prefix('?').unwrap_or(query);
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(k).as_deref() == Some(name))
+        (decode(k).as_deref() == Some(name.as_bytes()))
             .then(|| decode(v))
             .flatten()
     })
 }
 
-fn decode(text: &str) -> Option<String> {
-    let spaced = text.replace('+', " ");
-    percent_encoding::percent_decode_str(&spaced)
-        .decode_utf8()
-        .ok()
-        .map(|c| c.into_owned())
+fn decode(text: &str) -> Option<SecureVec> {
+    let mut spaced = SecureVec::new();
+    for byte in text.bytes() {
+        spaced
+            .push(if byte == b'+' { b' ' } else { byte })
+            .expect("query allocation");
+    }
+    let mut decoded = SecureVec::new();
+    for byte in percent_encoding::percent_decode(&spaced) {
+        decoded.push(byte).expect("query allocation");
+    }
+    std::str::from_utf8(&decoded).ok()?;
+    Some(decoded)
 }
 
 /// `base` with `query` appended: `?` when `base` has no query yet, else `&`.

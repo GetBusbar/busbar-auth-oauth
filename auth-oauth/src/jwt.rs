@@ -13,11 +13,12 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use std::io::Write;
 
 use crate::config::{config_refusal, Jwt, GOOGLE_TOKEN_URI};
-use crate::io::Io;
+use crate::io::{credential_text, Io};
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
 pub(crate) const ASSERTION_LIFETIME_S: u64 = 3_600;
@@ -29,7 +30,8 @@ pub(crate) const DEFAULT_SCOPE: &str = "https://www.googleapis.com/auth/cloud-pl
 #[derive(Deserialize)]
 struct ServiceAccount {
     client_email: String,
-    private_key: String,
+    #[serde(deserialize_with = "crate::io::secret_json")]
+    private_key: SecureVec,
     #[serde(default)]
     token_uri: Option<String>,
 }
@@ -53,7 +55,7 @@ struct Claims<'a> {
 pub(crate) struct Assertion {
     /// The token endpoint to POST to: the binding's `token_uri`, else the service account's own.
     pub endpoint: String,
-    pub signed: Zeroizing<String>,
+    pub signed: SecureVec,
 }
 
 /// The signed assertion for `now` under the service account in `credential`.
@@ -78,8 +80,7 @@ pub(crate) fn assertion<I: Io>(
             "credential: the service-account JSON names no client_email",
         ));
     }
-    let key = Zeroizing::new(sa.private_key);
-    let der = pem_to_pkcs8_der(&key)?;
+    let der = pem_to_pkcs8_der(credential_text(&sa.private_key))?;
     let audience = sa.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI);
     let exp = now.checked_add(ASSERTION_LIFETIME_S).ok_or_else(|| {
         config_refusal("the assertion's expiry overflows the clock; no assertion is signed")
@@ -92,16 +93,17 @@ pub(crate) fn assertion<I: Io>(
         scope: cfg.scope.as_deref().unwrap_or(DEFAULT_SCOPE),
         sub: cfg.subject.as_deref(),
     };
-    let body = sonic_rs::to_vec(&claims)
+    let mut body = SecureVec::new();
+    sonic_rs::to_writer(&mut body, &claims)
         .map_err(|_| config_refusal("the assertion's claims could not be written"))?;
     const HEADER: &[u8] = br#"{"alg":"RS256","typ":"JWT"}"#;
-    let mut input = URL_SAFE_NO_PAD.encode(HEADER);
-    input.push('.');
-    input.push_str(&URL_SAFE_NO_PAD.encode(&body));
-    let signature = io.sign_rs256(&der, input.as_bytes())?;
-    let mut signed = Zeroizing::new(input);
-    signed.push('.');
-    signed.push_str(&URL_SAFE_NO_PAD.encode(&signature));
+    let mut signed = SecureVec::new();
+    append_base64(&mut signed, HEADER)?;
+    signed.push(b'.').expect("assertion allocation");
+    append_base64(&mut signed, &body)?;
+    let signature = io.sign_rs256(&der, &signed)?;
+    signed.push(b'.').expect("assertion allocation");
+    append_base64(&mut signed, &signature)?;
     Ok(Assertion {
         endpoint: cfg.token_uri.clone().unwrap_or_else(|| audience.to_owned()),
         signed,
@@ -110,21 +112,36 @@ pub(crate) fn assertion<I: Io>(
 
 /// A PKCS#8 PEM's body as DER: the armor lines and whitespace stripped, the rest base64-decoded. The decode failure
 /// is reported by class, never by the decoder's own text (which names a byte of the key).
-fn pem_to_pkcs8_der(pem: &str) -> Result<Zeroizing<Vec<u8>>, Fail> {
-    let mut body = Zeroizing::new(String::with_capacity(pem.len()));
+fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, Fail> {
+    let mut body = SecureVec::new();
     for line in pem.lines().filter(|l| !l.starts_with("-----")) {
-        body.extend(line.chars().filter(|c| !c.is_whitespace()));
+        for (offset, c) in line.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+            body.extend_from_slice(&line.as_bytes()[offset..offset + c.len_utf8()]);
+        }
     }
     if body.is_empty() {
         return Err(config_refusal(
             "credential: the service-account private_key is not a PEM key",
         ));
     }
-    match STANDARD.decode(body.as_bytes()) {
-        Ok(der) => Ok(Zeroizing::new(der)),
+    let mut der = SecureVec::zeroed(body.len());
+    match STANDARD.decode_slice(&body, &mut der) {
+        Ok(len) => {
+            der.truncate(len);
+            Ok(der)
+        }
         Err(_) => Err(config_refusal(
             "credential: the service-account private_key does not base64-decode (a stray character, a \
              truncated body or a URL-safe `-` or `_` where `+` or `/` belong)",
         )),
     }
+}
+
+/// Stream an assertion segment into its guarded owner without an encoded String temporary.
+fn append_base64(out: &mut SecureVec, bytes: &[u8]) -> Result<(), Fail> {
+    let mut encoder = base64::write::EncoderWriter::new(out, &URL_SAFE_NO_PAD);
+    encoder
+        .write_all(bytes)
+        .and_then(|()| encoder.finish().map(|_| ()))
+        .map_err(|_| config_refusal("the assertion's claims could not be written"))
 }
