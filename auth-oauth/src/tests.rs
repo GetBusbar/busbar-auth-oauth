@@ -856,3 +856,50 @@ fn the_declared_error_numbers_are_strictly_ascending_and_match_the_docs() {
         assert!(docs.contains(&format!("BUSBAR-oauth-{n:04}")));
     }
 }
+
+#[test]
+fn credential_results_keep_the_shared_sdk_custody_type() {
+    use busbar_plugin_abi::secure::SecureVec;
+
+    let token = token::parse(br#"{"access_token":"a\u0062c","refresh_token":"r\u0031"}"#).unwrap();
+    let access: SecureVec = token.access;
+    let refresh: SecureVec = token.refresh.unwrap();
+    assert_eq!(access.as_slice(), b"abc");
+    assert_eq!(refresh.as_slice(), b"r1");
+
+    let held =
+        Grant::decode(br#"{"access":"a\u0062c","refresh":"r\u0031","expires_at":42}"#).unwrap();
+    let blob: SecureVec = held.encode().unwrap();
+    assert_eq!(
+        blob.as_slice(),
+        br#"{"access":"abc","refresh":"r1","expires_at":42}"#
+    );
+    let access: SecureVec = held.access;
+    let refresh: SecureVec = held.refresh.unwrap();
+    assert_eq!(access.as_slice(), b"abc");
+    assert_eq!(refresh.as_slice(), b"r1");
+}
+
+#[test]
+fn a_form_retains_every_encoded_byte_across_repeated_growth() {
+    let secret = "é&= ".repeat(2_048);
+    let form = Form::new().pair("secret", &secret).pair("tail", "kept");
+    let expected = format!("secret={}&tail=kept", "%C3%A9%26%3D%20".repeat(2_048));
+    assert_eq!(form.bytes(), expected.as_bytes());
+}
+
+#[test]
+fn incomplete_escaped_credentials_refuse_without_echoing_material() {
+    let io = Script::new(
+        1,
+        r#"{"client_email":"a","private_key":"PRIVATE\nKEY","token_uri":3}"#,
+    );
+    let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(!fail.text().contains("PRIVATE"));
+    assert!(io.posts().is_empty());
+    assert!(Grant::decode(br#"{"access":"SECRET\u0031","expires_at":"wrong"}"#).is_none());
+}
