@@ -74,11 +74,9 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
         .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
     let mut notes = Vec::new();
     let mut changed = false;
-    // Core's marker is a fact about this open, never part of the canonical bag: it is dropped here.
+    // Core's marker is a fact about this open, never part of the canonical bag: it is dropped here. Dropping it is
+    // not a change: core strips it from whatever it settles (an unchanged converting open settles as bound, #432).
     let marker = bag.migrated.take();
-    if marker.is_some() {
-        changed = true;
-    }
     if bag.settings.is_none() {
         bag.settings = Some(Default::default());
         changed = true;
