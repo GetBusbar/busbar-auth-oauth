@@ -10,8 +10,8 @@
 
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::need::need::NeedErr;
-use sonic_rs::{JsonValueTrait, Value};
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
+use sonic_rs::{JsonValueTrait, LazyValue};
 
 use crate::errors;
 use crate::form::Form;
@@ -24,10 +24,10 @@ pub(crate) const SILENT_EXPIRES_IN_S: u64 = 3_600;
 /// A token endpoint's successful answer.
 pub(crate) struct Token {
     /// The access token. Never empty and always a valid header value.
-    pub access: Zeroizing<String>,
+    pub access: SecureVec,
     /// Seconds the issuer says the access token lives (0 = already expired).
     pub expires_in: u64,
-    pub refresh: Option<Zeroizing<String>>,
+    pub refresh: Option<SecureVec>,
     pub scope: Option<String>,
     /// RFC 8693's `issued_token_type`, when the reply states one.
     pub issued_token_type: Option<String>,
@@ -127,8 +127,9 @@ fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
 
 /// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
 fn oauth_error(body: &[u8]) -> Option<String> {
-    let value: Value = sonic_rs::from_slice(body).ok()?;
-    let code = value.get("error")?.as_str()?;
+    let value = borrowed_body(body).ok()?;
+    let error = value.get("error")?;
+    let code = error.as_str()?;
     plain_word(code).then(|| code.to_owned())
 }
 
@@ -147,16 +148,21 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one that is no header value
 /// (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
-    let value: Value = sonic_rs::from_slice(body).map_err(|_| {
+    let value = borrowed_body(body).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint answered a body that is not JSON",
         )
         .with_error(errors::MINT_FAILED)
     })?;
-    let text = |name: &str| value.get(name).and_then(|v| v.as_str());
-    let access = match text("access_token") {
-        Some(a) if !a.is_empty() => Zeroizing::new(a.to_owned()),
+    let text = |name: &str| value.get(name).and_then(|v| v.as_str().map(str::to_owned));
+    let secret = |name: &str| {
+        let field = value.get(name)?;
+        let mut de = sonic_rs::Deserializer::from_str(field.as_raw_str());
+        crate::io::secret_json(&mut de).ok()
+    };
+    let access = match secret("access_token") {
+        Some(a) if !a.is_empty() => a,
         _ => {
             return Err(Fail::failed_because(
                 failed::F_PROTOCOL,
@@ -165,7 +171,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
             .with_error(errors::EMPTY_ACCESS_TOKEN));
         }
     };
-    if !access.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+    if !access.iter().all(|b| (0x21..=0x7e).contains(b)) {
         return Err(Fail::failed_because(
             failed::F_PROTOCOL,
             "the access token holds bytes that are invalid in a header value",
@@ -185,21 +191,17 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         access,
         expires_in: value
             .get("expires_in")
-            .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
-        refresh: text("refresh_token")
-            .filter(|t| !t.is_empty())
-            .map(|t| Zeroizing::new(t.to_owned())),
-        scope: text("scope").filter(|t| !t.is_empty()).map(str::to_owned),
-        issued_token_type: text("issued_token_type")
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned),
+            .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(&v).unwrap_or(0)),
+        refresh: secret("refresh_token").filter(|t| !t.is_empty()),
+        scope: text("scope").filter(|t| !t.is_empty()),
+        issued_token_type: text("issued_token_type").filter(|t| !t.is_empty()),
     })
 }
 
 /// An `expires_in` read tolerantly: RFC 6749 states a number of seconds, and real issuers also send a decimal or a
 /// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
 /// (`None`, which the caller states as 0).
-fn expires_in_s(value: &Value) -> Option<u64> {
+fn expires_in_s(value: &LazyValue<'_>) -> Option<u64> {
     if let Some(n) = value.as_u64() {
         return Some(n);
     }
@@ -211,6 +213,13 @@ fn expires_in_s(value: &Value) -> Option<u64> {
         return Some(n);
     }
     text.parse::<f64>().ok().and_then(float_secs)
+}
+
+/// Validate the entire document, then borrow its raw fields without a credential-bearing DOM.
+/// `from_slice::<LazyValue>` owns escaped documents; the slice getter retains the input borrow.
+fn borrowed_body(body: &[u8]) -> sonic_rs::Result<LazyValue<'_>> {
+    let _: serde::de::IgnoredAny = sonic_rs::from_slice(body)?;
+    sonic_rs::get_from_slice(body, std::iter::empty::<&str>())
 }
 
 fn float_secs(f: f64) -> Option<u64> {
