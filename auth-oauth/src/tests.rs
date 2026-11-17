@@ -385,6 +385,35 @@ fn a_malformed_service_account_is_refused_without_echoing_the_key() {
     }
 }
 
+/// AUTH-OAUTH-SELFMIGRATE §2 step 3 with LEGACY-KEYFILE-MARKER r1: a credential whose contents are not a
+/// service-account key (a `{file:}` reference to a PEM or any non-JSON file, never converted) is refused at the mint
+/// `R_CONFIG` "credential: not a service-account key", with none of its contents echoed and nothing sent.
+#[test]
+fn a_credential_that_is_not_a_service_account_key_is_refused_without_echo() {
+    for contents in [
+        "-----BEGIN PRIVATE KEY-----\nSECRET-MARK\n-----END PRIVATE KEY-----\n",
+        "SECRET-MARK",
+        r#"{"type":"service_account","private_key":"SECRET-MARK"#,
+        r#"{"type":"service_account","private_key":"SECRET-MARK"}"#,
+    ] {
+        let io = Script::new(1, contents);
+        let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{contents}"
+        );
+        assert!(
+            fail.text()
+                .starts_with("credential: not a service-account key"),
+            "{contents}: {}",
+            fail.text()
+        );
+        assert!(!fail.text().contains("SECRET-MARK"));
+        assert!(io.posts().is_empty());
+    }
+}
+
 /// A host with a real RSA service account, generated at test time (no private key is committed): it signs RS256
 /// with the house crypto library as core's host does, and its token endpoint is a mock authorization server that
 /// answers a token only for an assertion whose signature verifies under the generated public key and whose claims
