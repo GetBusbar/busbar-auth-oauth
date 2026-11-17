@@ -109,16 +109,17 @@ fn a_bag_in_no_known_shape_is_refused() {
     }
 }
 
-// LEGACY-KEYFILE-MARKER r1 (W06 DES-1) with AUTH-OAUTH-SELFMIGRATE §2: core's config migration, the only code that
-// sees the 1.5.5 form, marks a 1.5.5 jwt-bearer credential whose text was a key FILENAME with
-// `"$migrated": {"filename": ["/credential"]}`. The plugin converts the slot to `{file: <path>}` only when the marker
-// names it, and drops the marker from the settled bag. An unmarked credential (a `{file:}` reference whose bytes ARE
-// the key, or any 1.6 binding) is never classified and never rewritten, so key bytes never reach config.yaml.
+// LEGACY-KEYFILE-MARKER r2 (adopted) with AUTH-OAUTH-SELFMIGRATE §2: core's config migration, the only code that
+// sees the 1.5.5 form, writes `"$migrated": {"legacy": ["/credential"]}` into a 1.5.5 jwt-bearer binding on its one
+// migrating open (it strips the marker around the D_SCHEMA checks). The plugin classifies and converts the slot only
+// when the marker names it, and never answers the marker back. An unmarked credential (a `{file:}` reference whose
+// bytes ARE the key, or any 1.6 binding) is never classified and never rewritten, so key bytes never reach
+// config.yaml.
 
-/// A 1.5.5 jwt-bearer binding as core's config migration writes it, the credential marked as a 1.5.5 filename.
-const MARKED: &[u8] = br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"filename":["/credential"]}}"#;
+/// A 1.5.5 jwt-bearer binding on its migrating open: the credential slot marked as carrying its 1.5.5 value.
+const MARKED: &[u8] = br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"legacy":["/credential"]}}"#;
 
-/// The same binding unmarked: the marker dropped, nothing converted.
+/// The same binding unmarked.
 const UNMARKED: &[u8] = br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{}}"#;
 
 /// The one report line of a conversion. It never names the path.
@@ -136,18 +137,35 @@ fn resolving(value: &[u8]) -> FakeNeeds {
     needs
 }
 
-/// The converted bag: the binding with its credential a file reference to `path`, verbatim, and no marker.
-fn file_bag(path: &str) -> String {
-    format!(r#"{{"style":"jwt-bearer","credential":{{"file":"{path}"}},"settings":{{}}}}"#)
+/// `text` as a JSON string body (the characters these cases use that JSON escapes).
+fn json_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
-/// What one migrating open of `bag` answered: the settled CONFIG core writes back (None = nothing) and every line
-/// the plugin logged; panics when the open is refused.
-fn migrating_open(bag: &[u8], resolved: &[u8]) -> (Option<String>, Vec<String>) {
+/// The converted bag: the binding with its credential a file reference to `path`, verbatim, and no marker.
+fn file_bag(path: &str) -> String {
+    format!(
+        r#"{{"style":"jwt-bearer","credential":{{"file":"{}"}},"settings":{{}}}}"#,
+        json_text(path)
+    )
+}
+
+/// What one open of `bag` answered (`migrating`: the unstamped first boot's converting open; otherwise a stamped
+/// boot's): the settled CONFIG core writes back (None = nothing) and every line the plugin logged. Panics when the
+/// open is refused.
+fn open(bag: &[u8], resolved: &[u8], migrating: bool) -> (Option<String>, Vec<String>) {
     let harness = Harness::admit(&PLUGIN, resolving(resolved))
         .ok()
         .expect("the image is admitted");
-    if let Err(error) = harness.open_converting("jwt", bag) {
+    let opened = if migrating {
+        harness.open_converting("jwt", bag)
+    } else {
+        harness.open("jwt", bag)
+    };
+    if let Err(error) = opened {
         panic!("the binding opens: {error:?}");
     }
     let settled = harness.settled("jwt").map(|settled| {
@@ -163,7 +181,7 @@ fn migrating_open(bag: &[u8], resolved: &[u8]) -> (Option<String>, Vec<String>) 
     (settled, logs)
 }
 
-/// The refusal of one migrating open of `bag`, as its debug text.
+/// The refusal of the migrating open of `bag`, as its debug text.
 fn refused_open(bag: &[u8], resolved: &[u8]) -> String {
     let harness = Harness::admit(&PLUGIN, resolving(resolved))
         .ok()
@@ -176,8 +194,12 @@ fn refused_open(bag: &[u8], resolved: &[u8]) -> String {
     format!("{error:?}")
 }
 
-/// The settled CONFIG holds none of the credential's key bytes.
-fn assert_no_key_bytes(config: &str) {
+/// The settled CONFIG holds neither core's marker nor any of the credential's key bytes.
+fn assert_clean(config: &str) {
+    assert!(
+        !config.contains("$migrated"),
+        "the marker was answered back: {config}"
+    );
     assert!(
         !config.contains("KEY-BYTES") && !config.contains("PRIVATE KEY"),
         "key bytes reached the write-back: {config}"
@@ -186,10 +208,10 @@ fn assert_no_key_bytes(config: &str) {
 
 #[test]
 fn a_marked_1_5_5_key_file_path_becomes_a_file_reference_and_the_marker_is_dropped() {
-    let (config, logs) = migrating_open(MARKED, b"/abs/key.json");
+    let (config, logs) = open(MARKED, b"/abs/key.json", true);
     let config = config.expect("the converted bag is handed back through Open::settled");
     assert_eq!(config, file_bag("/abs/key.json"));
-    assert!(!config.contains("$migrated"));
+    assert_clean(&config);
     assert_eq!(
         logs.iter().filter(|line| *line == KEY_FILE_NOTE).count(),
         1,
@@ -213,20 +235,23 @@ fn a_marked_symlinked_key_file_keeps_the_symlink_path_not_its_target() {
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&key, &link).unwrap();
     let link_text = link.to_str().expect("a UTF-8 test path").to_owned();
-    let (config, _) = migrating_open(MARKED, link_text.as_bytes());
+    let (config, _) = open(MARKED, link_text.as_bytes(), true);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(config.as_deref(), Some(file_bag(&link_text).as_str()));
 }
 
+/// The 1.5.5 resolver trimmed trailing CR/LF only: spaces and leading characters are kept (a leading newline then
+/// fails core's leak guard, as 1.5.5 failed to read such a path).
 #[test]
-fn a_marked_key_file_path_keeps_its_spaces_and_loses_only_its_outer_cr_lf() {
+fn a_marked_key_file_path_loses_only_its_trailing_cr_lf() {
     for (resolved, path) in [
         (&b" key.json "[..], " key.json "),
         (b"key.json\r\n", "key.json"),
-        (b"\r\n/abs/key.json\n", "/abs/key.json"),
-        (b"\n key.json \r", " key.json "),
+        (b"key.json\n\r\n", "key.json"),
+        (b"\nkey.json", "\nkey.json"),
+        (b"\r\n/abs/key.json\n", "\r\n/abs/key.json"),
     ] {
-        let (config, _) = migrating_open(MARKED, resolved);
+        let (config, _) = open(MARKED, resolved, true);
         assert_eq!(
             config.as_deref(),
             Some(file_bag(path).as_str()),
@@ -243,16 +268,16 @@ fn a_marked_empty_credential_is_refused_naming_the_credential() {
     }
 }
 
-/// A marked slot whose text is (now) an inline key is never rewritten: the marker is dropped and the key stays
-/// behind its reference, so the write-back holds no key bytes.
+/// A marked slot whose text is an inline key is never rewritten: the slot stays as written, the marker is not
+/// answered back, and the write-back holds no key bytes.
 #[test]
 fn a_marked_credential_that_resolves_to_an_inline_key_is_not_converted() {
     let mut inline = b" \r\n".to_vec();
     inline.extend_from_slice(SERVICE_ACCOUNT);
-    let (config, logs) = migrating_open(MARKED, &inline);
-    let config = config.expect("the marker is dropped, so the bag changed");
+    let (config, logs) = open(MARKED, &inline, true);
+    let config = config.expect("the migrating open answers the bag without the marker");
     assert_eq!(config.as_bytes(), UNMARKED);
-    assert_no_key_bytes(&config);
+    assert_clean(&config);
     assert!(logs.iter().all(|line| line != KEY_FILE_NOTE), "{logs:?}");
 }
 
@@ -261,48 +286,30 @@ fn a_marked_credential_that_resolves_to_an_inline_key_is_not_converted() {
 #[test]
 fn an_unmarked_file_reference_to_a_non_json_key_is_never_rewritten() {
     let file_ref = file_bag("/abs/key.pem");
-    let (config, _) = migrating_open(file_ref.as_bytes(), NOT_JSON_KEY);
-    if let Some(config) = &config {
-        assert_eq!(config, &file_ref, "an echo of the bag, never a rewrite");
-        assert_no_key_bytes(config);
-    }
-    suites::migrate(
-        &PLUGIN,
-        file_ref.as_bytes(),
-        resolving(NOT_JSON_KEY),
-        MigrateExpect::Settled {
-            config: None,
-            core_cfg: &[],
-        },
-    );
+    let (config, _) = open(file_ref.as_bytes(), NOT_JSON_KEY, false);
+    assert_eq!(config, None, "nothing is answered back");
 }
 
-/// An unmarked binding is never classified, whatever its credential resolves to (a 1.6 binding, or one core did
-/// not mark).
+/// An unmarked binding is never classified, whatever its credential resolves to.
 #[test]
 fn an_unmarked_credential_that_reads_like_a_path_is_not_converted() {
     for resolved in [&b"/abs/key.json"[..], b"not json", b""] {
-        suites::migrate(
-            &PLUGIN,
-            UNMARKED,
-            resolving(resolved),
-            MigrateExpect::Settled {
-                config: None,
-                core_cfg: &[],
-            },
-        );
+        let (config, logs) = open(UNMARKED, resolved, false);
+        assert_eq!(config, None, "{resolved:?}");
+        assert!(logs.iter().all(|line| line != KEY_FILE_NOTE), "{logs:?}");
     }
 }
 
-/// The marker names positions of this plugin's 1.5.5 jwt-bearer credential only; anything else is refused CONFIG
-/// naming `$migrated`, never acted on.
+/// The marker may name only this plugin's 1.5.5 jwt-bearer credential; anything else is refused CONFIG naming
+/// `$migrated`, never acted on.
 #[test]
 fn a_marker_this_plugin_cannot_honour_is_refused() {
     for bag in [
-        &br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"filename":["/settings/scope"]}}"#[..],
-        br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"filename":[]}}"#,
-        br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"filename":["/credential"],"other":1}}"#,
-        br#"{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/token"},"$migrated":{"filename":["/credential"]}}"#,
+        &br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"legacy":["/settings/scope"]}}"#[..],
+        br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"legacy":[]}}"#,
+        br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"legacy":["/credential"],"other":1}}"#,
+        br#"{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{},"$migrated":{"filename":["/credential"]}}"#,
+        br#"{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/token"},"$migrated":{"legacy":["/credential"]}}"#,
     ] {
         let text = refused_open(bag, b"/abs/key.json");
         assert!(text.contains("$migrated"), "{text}");
@@ -312,13 +319,6 @@ fn a_marker_this_plugin_cannot_honour_is_refused() {
 /// No other style is affected: an unmarked client credential that reads like a path is not converted.
 #[test]
 fn a_client_credentials_credential_is_never_converted() {
-    suites::migrate(
-        &PLUGIN,
-        CLIENT,
-        resolving(b"/abs/key.json"),
-        MigrateExpect::Settled {
-            config: None,
-            core_cfg: &[],
-        },
-    );
+    let (config, _) = open(CLIENT, b"/abs/key.json", false);
+    assert_eq!(config, None);
 }
