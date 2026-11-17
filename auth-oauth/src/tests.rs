@@ -1104,3 +1104,193 @@ fn incomplete_escaped_credentials_refuse_without_echoing_material() {
     assert!(io.posts().is_empty());
     assert!(Grant::decode(br#"{"access":"SECRET\u0031","expires_at":"wrong"}"#).is_none());
 }
+
+// LEGACY-KEYFILE-MARKER r2 with AUTH-OAUTH-SELFMIGRATE §2: the 1.5.5 key-file conversion, driven through `open`'s own
+// steps over the scripted host.
+
+/// The marked 1.5.5 binding as `open` receives it on the migrating open (bound: the credential is a handle).
+const JWT_MARKED: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},
+    "$migrated":{"legacy":["/credential"]}}"#;
+
+/// `open` over a scripted host: the instance `config` opens as, and the report lines of its conversion.
+fn open_with<I: Io>(io: &I, config: &str) -> Result<(crate::OAuth, Vec<String>), Fail> {
+    let settled = migrate::settle(config.as_bytes())?;
+    block_on(crate::OAuth::from_settled(io, settled))
+}
+
+#[test]
+fn the_1_5_5_classification_of_a_marked_credential() {
+    use migrate::{classify, KeyText};
+    for (resolved, want) in [
+        (&b" \r\n{\"type\":\"service_account\"}"[..], KeyText::Inline),
+        (b"/abs/key.json", KeyText::KeyFile("/abs/key.json")),
+        (b" key.json ", KeyText::KeyFile(" key.json ")),
+        (b"key.json\r\n", KeyText::KeyFile("key.json")),
+        (b"key.json\n\r\n\r", KeyText::KeyFile("key.json")),
+        // Only the trailing run is the resolver's: leading and inner CR/LF are kept.
+        (b"\nkey.json", KeyText::KeyFile("\nkey.json")),
+        (b"key\r\n.json", KeyText::KeyFile("key\r\n.json")),
+        // An inline JSON that is not UTF-8 stays the mint's refusal.
+        (b" {\xff", KeyText::Inline),
+    ] {
+        assert_eq!(classify(resolved).unwrap(), want, "{resolved:?}");
+    }
+    for empty in [&b""[..], b"\r\n", b"\n\r\n"] {
+        let fail = fail_of(classify(empty));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(fail.text(), "credential: empty");
+    }
+    let fail = fail_of(classify(b"/abs/\xffSECRET-MARK"));
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().starts_with("credential: "));
+    assert!(!fail.text().contains("SECRET-MARK"));
+}
+
+#[test]
+fn a_marked_key_file_path_converts_and_the_instance_waits_for_the_restart() {
+    for (path, file) in [
+        ("/abs/key.json", r#""/abs/key.json""#),
+        (" key.json ", r#"" key.json ""#),
+        ("\nkey.json", r#""\nkey.json""#),
+        (r#"/keys/"sa".json"#, r#""/keys/\"sa\".json""#),
+    ] {
+        let io = Script::new(1_000, path);
+        let (oauth, notes) = open_with(&io, JWT_MARKED).unwrap();
+        let settled = String::from_utf8(oauth.settled.clone().expect("the converted bag")).unwrap();
+        assert_eq!(
+            settled,
+            format!(r#"{{"style":"jwt-bearer","credential":{{"file":{file}}},"settings":{{}}}}"#)
+        );
+        assert!(!settled.contains("$migrated"));
+        assert_eq!(notes, vec![migrate::KEY_FILE_NOTE]);
+        let fail = fail_of(oauth.serving());
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(
+            fail.text(),
+            "credential: converted to a file reference; restart to load it"
+        );
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+    }
+}
+
+/// A marked inline key is not converted: the bag goes back as written, without the marker, and it mints.
+#[test]
+fn a_marked_inline_key_is_not_converted_and_mints() {
+    let io = Script::new(1_000, &format!(" \r\n{SERVICE_ACCOUNT}")).reply(200, &[], OK_TOKEN);
+    let (oauth, notes) = open_with(&io, JWT_MARKED).unwrap();
+    assert_eq!(
+        oauth.settled.as_deref(),
+        Some(JWT.as_bytes()),
+        "the slot as written, the marker not answered back"
+    );
+    assert!(notes.is_empty());
+    let answer = block_on(mint::outbound(
+        &io,
+        oauth.serving().unwrap(),
+        &Ask::default(),
+    ))
+    .unwrap();
+    assert_eq!(credential_text(&answer.token), "tok");
+}
+
+#[test]
+fn a_marked_empty_credential_is_refused_without_echo() {
+    for empty in ["", "\r\n"] {
+        let fail = fail_of(open_with(&Script::new(1, empty), JWT_MARKED));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (Status::REFUSED, refused::R_CONFIG, "credential: empty")
+        );
+    }
+}
+
+/// PM ruling (security): without the marker nothing is classified, so key bytes never reach the settled bag. A
+/// path-like or non-JSON credential opens unchanged and the mint refuses it, echoing nothing.
+#[test]
+fn an_unmarked_credential_is_never_converted_and_a_non_key_is_refused_at_the_mint() {
+    for resolved in [
+        "/abs/key.json",
+        "-----BEGIN PRIVATE KEY-----\nSECRET-MARK\n-----END PRIVATE KEY-----\n",
+        "",
+    ] {
+        let io = Script::new(1, resolved);
+        let (oauth, notes) = open_with(&io, JWT).unwrap();
+        assert!(oauth.settled.is_none() && notes.is_empty(), "{resolved:?}");
+        let fail = fail_of(block_on(mint::outbound(
+            &io,
+            oauth.serving().unwrap(),
+            &Ask::default(),
+        )));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{resolved:?}");
+        assert!(fail
+            .text()
+            .starts_with("credential: not a service-account key"));
+        assert!(!fail.text().contains("SECRET-MARK"));
+        assert!(io.posts().is_empty());
+    }
+}
+
+#[test]
+fn a_marker_this_plugin_cannot_honour_is_refused_naming_it() {
+    for bag in [
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":["/settings/scope"]}}"#,
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":[]}}"#,
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":"/credential"}}"#,
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":["/credential"],"other":1}}"#,
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":[]}"#,
+        r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"https://idp.example/t"},"$migrated":{"legacy":["/credential"]}}"#,
+    ] {
+        let fail = fail_of(migrate::settle(bag.as_bytes()));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{bag}");
+        assert!(
+            fail.text().starts_with("$migrated"),
+            "{bag}: {}",
+            fail.text()
+        );
+    }
+}
+
+#[test]
+fn only_a_marked_jwt_bearer_credential_is_classified() {
+    for config in [CLIENT, EXCHANGE, CONNECTION, JWT] {
+        let io = Script::new(1, "/abs/key.json");
+        let (oauth, notes) = open_with(&io, config).unwrap();
+        assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert!(oauth.serving().is_ok(), "{config}");
+    }
+}
+
+/// The whole path with a real key: the 1.5.5 first boot converts the marked key-file name and does not mint; core
+/// writes the bag back (no marker) and restarts; the restarted boot binds the file reference to a handle again,
+/// resolves it to the generated service account, converts nothing, and mints a token from an RS256 assertion the
+/// mock authorization server verifies under the generated public key.
+#[test]
+fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
+    let first = Script::new(1_700_000_000, "/abs/key.json");
+    let (converted, _) = open_with(&first, JWT_MARKED).unwrap();
+    assert!(converted.serving().is_err());
+    let written = String::from_utf8(converted.settled.clone().unwrap()).unwrap();
+    // Core's binder replaces the reference at D_SECRET_PATH `/credential` with its handle, as on every open.
+    let rebound = written.replace(r#"{"file":"/abs/key.json"}"#, r#"{"$secret":1}"#);
+    assert_eq!(
+        rebound, JWT,
+        "the written bag names the file and carries no marker"
+    );
+    let restarted = RsaHost::generate(1_700_000_000);
+    let (oauth, notes) = open_with(&restarted, &rebound).unwrap();
+    assert!(oauth.settled.is_none() && notes.is_empty());
+    let answer = block_on(mint::outbound(
+        &restarted,
+        oauth.serving().unwrap(),
+        &Ask::default(),
+    ))
+    .unwrap();
+    assert_eq!(credential_text(&answer.token), "minted-by-rsa");
+    assert_eq!(restarted.verified.lock().unwrap().len(), 1);
+}
