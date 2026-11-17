@@ -15,13 +15,13 @@ use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::need::need::NeedErr;
 use busbar_plugin_abi::need::SecretHandle;
 use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::types::Status;
-use zeroize::Zeroizing;
 
 use crate::config::{Binding, Style};
 use crate::connect::{self, Grant, LoginAnswer, LoginIn};
 use crate::form::{self, Form};
-use crate::io::{Io, TokenCall, TokenReply};
+use crate::io::{credential_text, Io, TokenCall, TokenReply};
 use crate::mint::{self, Answer, Ask};
 use crate::{errors, migrate, token};
 
@@ -40,7 +40,7 @@ fn block_on<F: Future>(f: F) -> F::Output {
 /// POST is recorded as (url, form body).
 struct Script {
     now: u64,
-    secret: Vec<u8>,
+    secret: SecureVec,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
     posts: Mutex<Vec<(String, String)>>,
     signed: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -50,7 +50,7 @@ impl Script {
     fn new(now: u64, secret: &str) -> Script {
         Script {
             now,
-            secret: secret.as_bytes().to_vec(),
+            secret: SecureVec::from(secret.as_bytes()),
             replies: Mutex::new(VecDeque::new()),
             posts: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
@@ -62,9 +62,9 @@ impl Script {
             status,
             headers: headers
                 .iter()
-                .map(|(n, v)| ((*n).to_owned(), v.as_bytes().to_vec()))
+                .map(|(n, v)| ((*n).to_owned(), SecureVec::from(v.as_bytes())))
                 .collect(),
-            body: Zeroizing::new(body.as_bytes().to_vec()),
+            body: SecureVec::from(body.as_bytes()),
         };
         self.replies.lock().unwrap().push_back(Ok(reply));
         self
@@ -96,8 +96,8 @@ impl Io for Script {
         Ok(vec![1, 2, 3])
     }
 
-    async fn secret(&self, _handle: SecretHandle) -> Result<Zeroizing<Vec<u8>>, NeedErr> {
-        Ok(Zeroizing::new(self.secret.clone()))
+    async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        Ok(self.secret.clone())
     }
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
@@ -385,10 +385,10 @@ fn a_malformed_service_account_is_refused_without_echoing_the_key() {
     }
 }
 
-fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> Zeroizing<Vec<u8>> {
+fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     Grant {
-        access: Zeroizing::new(access.to_owned()),
-        refresh: refresh.map(|r| Zeroizing::new(r.to_owned())),
+        access: SecureVec::from(access.as_bytes()),
+        refresh: refresh.map(|r| SecureVec::from(r.as_bytes())),
         expires_at,
         scope: None,
     }
@@ -424,7 +424,7 @@ fn a_grant_valid_for_cores_margin_is_presented_as_it_is() {
         "the whole remaining lifetime, no margin taken"
     );
     assert!(answer.grant_update.is_none());
-    assert_eq!(answer.token.as_str(), "held");
+    assert_eq!(credential_text(&answer.token), "held");
 }
 
 #[test]
@@ -444,10 +444,13 @@ fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
                 .to_owned()
         )]
     );
-    assert_eq!((answer.token.as_str(), answer.cache_s), ("fresh", 600));
+    assert_eq!(
+        (credential_text(&answer.token), answer.cache_s),
+        ("fresh", 600)
+    );
     let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
-    assert_eq!(stored.access.as_str(), "fresh");
-    assert_eq!(stored.refresh.as_deref().map(String::as_str), Some("r2"));
+    assert_eq!(credential_text(&stored.access), "fresh");
+    assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r2"));
     assert_eq!(stored.expires_at, 1_600);
     let records = written(&answer);
     assert_eq!(
@@ -466,7 +469,7 @@ fn a_refresh_keeps_the_old_refresh_token_when_none_is_rotated() {
     )
     .unwrap();
     let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
-    assert_eq!(stored.refresh.as_deref().map(String::as_str), Some("r1"));
+    assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r1"));
 }
 
 #[test]
@@ -640,8 +643,8 @@ fn complete_exchanges_the_code_with_cores_verifier_and_answers_the_grant() {
         panic!("COMPLETE answers the grant");
     };
     let held = Grant::decode(&blob).unwrap();
-    assert_eq!(held.access.as_str(), "acc");
-    assert_eq!(held.refresh.as_deref().map(String::as_str), Some("ref"));
+    assert_eq!(credential_text(&held.access), "acc");
+    assert_eq!(held.refresh.as_deref().map(credential_text), Some("ref"));
     assert_eq!(
         (held.expires_at, held.scope.as_deref()),
         (8_600, Some("a b"))
@@ -855,4 +858,51 @@ fn the_declared_error_numbers_are_strictly_ascending_and_match_the_docs() {
         );
         assert!(docs.contains(&format!("BUSBAR-oauth-{n:04}")));
     }
+}
+
+#[test]
+fn credential_results_keep_the_shared_sdk_custody_type() {
+    use busbar_plugin_abi::secure::SecureVec;
+
+    let token = token::parse(br#"{"access_token":"a\u0062c","refresh_token":"r\u0031"}"#).unwrap();
+    let access: SecureVec = token.access;
+    let refresh: SecureVec = token.refresh.unwrap();
+    assert_eq!(access.as_slice(), b"abc");
+    assert_eq!(refresh.as_slice(), b"r1");
+
+    let held =
+        Grant::decode(br#"{"access":"a\u0062c","refresh":"r\u0031","expires_at":42}"#).unwrap();
+    let blob: SecureVec = held.encode().unwrap();
+    assert_eq!(
+        blob.as_slice(),
+        br#"{"access":"abc","refresh":"r1","expires_at":42}"#
+    );
+    let access: SecureVec = held.access;
+    let refresh: SecureVec = held.refresh.unwrap();
+    assert_eq!(access.as_slice(), b"abc");
+    assert_eq!(refresh.as_slice(), b"r1");
+}
+
+#[test]
+fn a_form_retains_every_encoded_byte_across_repeated_growth() {
+    let secret = "é&= ".repeat(2_048);
+    let form = Form::new().pair("secret", &secret).pair("tail", "kept");
+    let expected = format!("secret={}&tail=kept", "%C3%A9%26%3D%20".repeat(2_048));
+    assert_eq!(form.bytes(), expected.as_bytes());
+}
+
+#[test]
+fn incomplete_escaped_credentials_refuse_without_echoing_material() {
+    let io = Script::new(
+        1,
+        r#"{"client_email":"a","private_key":"PRIVATE\nKEY","token_uri":3}"#,
+    );
+    let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(!fail.text().contains("PRIVATE"));
+    assert!(io.posts().is_empty());
+    assert!(Grant::decode(br#"{"access":"SECRET\u0031","expires_at":"wrong"}"#).is_none());
 }

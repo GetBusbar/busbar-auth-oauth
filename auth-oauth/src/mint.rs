@@ -14,13 +14,13 @@
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::records::{tag, FactRec, Full, Records, Writer};
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
 use crate::connect::Grant;
 use crate::errors;
 use crate::form::Form;
-use crate::io::Io;
+use crate::io::{credential_text, Io};
 use crate::jwt;
 use crate::token::{self, Rejected, Token};
 
@@ -38,7 +38,7 @@ const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 #[derive(Default)]
 pub(crate) struct Ask {
     pub scope: Option<String>,
-    pub grant: Option<Zeroizing<Vec<u8>>>,
+    pub grant: Option<SecureVec>,
     pub min_valid_s: u64,
 }
 
@@ -51,7 +51,7 @@ impl Ask {
             let rec = rec?;
             match rec.tag {
                 atag::O_SCOPE => ask.scope = Some(rec.text()?.to_owned()),
-                atag::O_CALLER_GRANT => ask.grant = Some(Zeroizing::new(rec.body.to_vec())),
+                atag::O_CALLER_GRANT => ask.grant = Some(SecureVec::from(rec.body)),
                 tag::FACT => {
                     let fact: FactRec = rec.pod()?;
                     if fact.key == kind::F_MIN_VALID_S {
@@ -68,9 +68,9 @@ impl Ask {
 /// The answer of one `outbound`: the bearer to present, how long it lives, and (a refreshed caller grant only)
 /// the grant core stores in place of the one it sent.
 pub(crate) struct Answer {
-    pub token: Zeroizing<String>,
+    pub token: SecureVec,
     pub cache_s: u64,
-    pub grant_update: Option<Zeroizing<Vec<u8>>>,
+    pub grant_update: Option<SecureVec>,
 }
 
 impl Answer {
@@ -84,9 +84,9 @@ impl Answer {
 
     /// SET_HEADER, GRANT_UPDATE? and FACT(F_CACHE_S), in the frozen order.
     pub(crate) fn write(&self, w: &mut impl Writer) -> Result<(), Full> {
-        let mut value = Zeroizing::new(Vec::with_capacity(7 + self.token.len()));
+        let mut value = SecureVec::new();
         value.extend_from_slice(b"Bearer ");
-        value.extend_from_slice(self.token.as_bytes());
+        value.extend_from_slice(&self.token);
         w.put_pair(atag::SET_HEADER, "authorization", &value)?;
         if let Some(grant) = &self.grant_update {
             w.put(atag::GRANT_UPDATE, grant)?;
@@ -106,7 +106,7 @@ pub(crate) async fn outbound<I: Io>(io: &I, binding: &Binding, ask: &Ask) -> Res
 }
 
 /// The credential's bytes as text.
-fn secret_text<'a>(bytes: &'a Zeroizing<Vec<u8>>, what: &str) -> Result<&'a str, Fail> {
+fn secret_text<'a>(bytes: &'a SecureVec, what: &str) -> Result<&'a str, Fail> {
     core::str::from_utf8(bytes)
         .map_err(|_| config_refusal(format!("credential: the {what} is not UTF-8 text")))
 }
@@ -116,7 +116,7 @@ async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
     let assertion = jwt::assertion(io, cfg, &secret, io.now_s())?;
     let form = Form::new()
         .pair("grant_type", JWT_GRANT)
-        .pair("assertion", &assertion.signed);
+        .pair("assertion", credential_text(&assertion.signed));
     let token = token::exchange(io, &assertion.endpoint, &form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
@@ -206,7 +206,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: &Ask) -> Result<Answer
     };
     let form = Form::new()
         .pair("grant_type", "refresh_token")
-        .pair("refresh_token", refresh)
+        .pair("refresh_token", credential_text(refresh))
         .pair("client_id", &cfg.client_id)
         .pair("resource", &cfg.resource);
     let token = match token::exchange(io, &cfg.token_endpoint, &form, cfg.max_response).await {

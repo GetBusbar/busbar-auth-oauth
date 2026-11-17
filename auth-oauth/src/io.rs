@@ -13,7 +13,8 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Host, HostExt, SignAlg};
 use busbar_plugin_abi::need::need::{self, Fetch, NeedErr};
 use busbar_plugin_abi::need::{egress, SecretHandle, TrustHandle};
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
+use serde::de::{Deserializer, Visitor};
 
 /// One token-endpoint request: always a POST of an `application/x-www-form-urlencoded` body (RFC 6749 §3.2).
 pub(crate) struct TokenCall<'a> {
@@ -26,9 +27,9 @@ pub(crate) struct TokenCall<'a> {
 pub(crate) struct TokenReply {
     pub status: u16,
     /// Header names are lowercase (the host's).
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<(String, SecureVec)>,
     /// Zeroized on drop: it holds the access and refresh tokens.
-    pub body: Zeroizing<Vec<u8>>,
+    pub body: SecureVec,
 }
 
 impl TokenReply {
@@ -51,7 +52,7 @@ pub(crate) trait Io: Sync {
     fn secret(
         &self,
         handle: SecretHandle,
-    ) -> impl Future<Output = Result<Zeroizing<Vec<u8>>, NeedErr>> + Send;
+    ) -> impl Future<Output = Result<SecureVec, NeedErr>> + Send;
     /// One POST to a token endpoint (the FETCH Need, egress class PROVIDER, the policy roots).
     fn post(
         &self,
@@ -85,7 +86,7 @@ impl Io for HostIo {
         Ok(self.host.sign(SignAlg::Rs256, pkcs8, msg)?)
     }
 
-    async fn secret(&self, handle: SecretHandle) -> Result<Zeroizing<Vec<u8>>, NeedErr> {
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         need::secret(handle).await
     }
 
@@ -104,7 +105,52 @@ impl Io for HostIo {
         Ok(TokenReply {
             status: fetched.status,
             headers: fetched.headers,
-            body: Zeroizing::new(fetched.body),
+            body: fetched.body,
         })
     }
+}
+
+/// Read a JSON credential string straight into guarded bytes, including escaped input.
+pub(crate) fn secret_json<'de, D: Deserializer<'de>>(de: D) -> Result<SecureVec, D::Error> {
+    struct Text;
+    impl Visitor<'_> for Text {
+        type Value = SecureVec;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a credential string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<SecureVec, E> {
+            Ok(SecureVec::from(value.as_bytes()))
+        }
+    }
+    de.deserialize_str(Text)
+}
+
+/// The optional string in an encoded caller grant.
+pub(crate) fn optional_secret_json<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<Option<SecureVec>, D::Error> {
+    struct Optional;
+    impl<'de> Visitor<'de> for Optional {
+        type Value = Option<SecureVec>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a credential string or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            secret_json(de).map(Some)
+        }
+    }
+    de.deserialize_option(Optional)
+}
+
+/// Text that was validated before entering the byte owner.
+pub(crate) fn credential_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("credential text was validated")
 }

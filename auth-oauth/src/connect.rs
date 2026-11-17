@@ -16,18 +16,18 @@
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::records::{Full, Records, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::config::Connection;
 use crate::form::{self, Form};
-use crate::io::Io;
+use crate::io::{credential_text, Io};
 use crate::token::{self, plain_word, Rejected};
 
 /// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
 pub(crate) struct Grant {
-    pub access: Zeroizing<String>,
-    pub refresh: Option<Zeroizing<String>>,
+    pub access: SecureVec,
+    pub refresh: Option<SecureVec>,
     /// Epoch seconds at which the access token expires.
     pub expires_at: u64,
     pub scope: Option<String>,
@@ -47,9 +47,10 @@ struct WireRef<'a> {
 /// The encoded grant, owned.
 #[derive(Deserialize)]
 struct Wire {
-    access: String,
-    #[serde(default)]
-    refresh: Option<String>,
+    #[serde(deserialize_with = "crate::io::secret_json")]
+    access: SecureVec,
+    #[serde(default, deserialize_with = "crate::io::optional_secret_json")]
+    refresh: Option<SecureVec>,
     expires_at: u64,
     #[serde(default)]
     scope: Option<String>,
@@ -57,14 +58,16 @@ struct Wire {
 
 impl Grant {
     /// The grant core stores.
-    pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Fail> {
+    pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
         let wire = WireRef {
-            access: &self.access,
-            refresh: self.refresh.as_deref().map(String::as_str),
+            access: credential_text(&self.access),
+            refresh: self.refresh.as_deref().map(credential_text),
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
         };
-        sonic_rs::to_vec(&wire).map(Zeroizing::new).map_err(|_| {
+        // sonic-rs requires WriteExt rather than std::io::Write. Keep the existing serializer
+        // until its shared guarded sink is available; adopting the result does not wipe its scratch.
+        sonic_rs::to_vec(&wire).map(SecureVec::from).map_err(|_| {
             Fail::failed_because(
                 busbar_plugin_abi::fail::failed::F_INTERNAL,
                 "the grant could not be encoded",
@@ -79,8 +82,8 @@ impl Grant {
             return None;
         }
         Some(Grant {
-            access: Zeroizing::new(wire.access),
-            refresh: wire.refresh.filter(|r| !r.is_empty()).map(Zeroizing::new),
+            access: wire.access,
+            refresh: wire.refresh.filter(|r| !r.is_empty()),
             expires_at: wire.expires_at,
             scope: wire.scope,
         })
@@ -106,10 +109,10 @@ pub(crate) struct Begin {
 /// COMPLETE's inputs.
 pub(crate) struct Complete {
     connect: bool,
-    callback_query: Option<String>,
+    callback_query: Option<SecureVec>,
     state: Option<Vec<u8>>,
     redirect_uri: Option<String>,
-    code_verifier: Option<Zeroizing<String>>,
+    code_verifier: Option<SecureVec>,
 }
 
 /// One login step's input.
@@ -153,10 +156,12 @@ impl LoginIn {
                 atag::L_STATE_KEY => begin.state_key = Some(text(&rec)?),
                 atag::L_CODE_CHALLENGE => begin.code_challenge = Some(text(&rec)?),
                 atag::L_SCOPE => begin.scope = Some(text(&rec)?),
-                atag::L_CALLBACK_QUERY => complete.callback_query = Some(text(&rec)?),
+                atag::L_CALLBACK_QUERY => {
+                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
+                }
                 atag::L_STATE => complete.state = Some(rec.body.to_vec()),
                 atag::L_CODE_VERIFIER => {
-                    complete.code_verifier = Some(Zeroizing::new(text(&rec)?));
+                    complete.code_verifier = Some(SecureVec::from(rec.text()?.as_bytes()));
                 }
                 _ => {}
             }
@@ -177,7 +182,7 @@ pub(crate) enum LoginAnswer {
     /// BEGIN: the authorization URL and the STATE core stores.
     Redirect { url: String, state: Vec<u8> },
     /// COMPLETE: the caller's grant.
-    Grant(Zeroizing<Vec<u8>>),
+    Grant(SecureVec),
 }
 
 impl LoginAnswer {
@@ -273,6 +278,7 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     let query = input
         .callback_query
         .as_deref()
+        .map(credential_text)
         .ok_or_else(|| missing("the login carries no L_CALLBACK_QUERY"))?;
     let redirect_uri = input
         .redirect_uri
@@ -281,6 +287,7 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     let verifier = input
         .code_verifier
         .as_deref()
+        .map(credential_text)
         .ok_or_else(|| missing("the login carries no L_CODE_VERIFIER"))?;
     let state: State = input
         .state
@@ -309,13 +316,12 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
             ));
         }
     }
-    let code = form::query_value(query, "code")
+    let code = form::query_secret(query, "code")
         .filter(|c| !c.is_empty())
-        .map(Zeroizing::new)
         .ok_or_else(|| missing("the authorization response carries no code"))?;
     let body = Form::new()
         .pair("grant_type", "authorization_code")
-        .pair("code", &code)
+        .pair("code", credential_text(&code))
         .pair("redirect_uri", redirect_uri)
         .pair("client_id", &conn.client_id)
         .pair("code_verifier", verifier)

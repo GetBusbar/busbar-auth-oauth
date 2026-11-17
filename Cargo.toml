@@ -59,8 +59,8 @@ large_futures = "deny"
 # MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-abi is the only busbar dependency, busbar-plugin-test
 # the only busbar dev-dependency. Pinned to core min3/pin-w1-p-auth-oidc (the newest branch carrying A4, A7, A2, A12, A13); the integrator
 # re-pins to dev.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "e419906fd3d01397e1479427be34070804622b49" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "e419906fd3d01397e1479427be34070804622b49" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
