@@ -71,8 +71,8 @@ pub(crate) fn assertion<I: Io>(
 ) -> Result<Assertion, Fail> {
     let sa: ServiceAccount = sonic_rs::from_slice(credential).map_err(|_| {
         config_refusal(
-            "credential: not a service-account key (the jwt-bearer credential is the service-account JSON, \
-             with client_email and private_key; a key file is named with a file reference)",
+            "credential: the jwt-bearer credential must be the service-account JSON \
+             (client_email and private_key); a key file is read by the secret source, not here",
         )
     })?;
     if sa.client_email.is_empty() {
