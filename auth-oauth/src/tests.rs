@@ -385,6 +385,175 @@ fn a_malformed_service_account_is_refused_without_echoing_the_key() {
     }
 }
 
+/// A host with a real RSA service account, generated at test time (no private key is committed): it signs RS256
+/// with the house crypto library as core's host does, and its token endpoint is a mock authorization server that
+/// answers a token only for an assertion whose signature verifies under the generated public key and whose claims
+/// name the service account.
+struct RsaHost {
+    now: u64,
+    secret: SecureVec,
+    public_key: Vec<u8>,
+    /// The claims of every assertion the endpoint verified, as JSON text.
+    verified: Mutex<Vec<String>>,
+}
+
+/// The mock endpoint's address: the service account's own `token_uri`.
+const RSA_TOKEN_URI: &str = "https://idp.example/token";
+const RSA_CLIENT_EMAIL: &str = "generated@test.iam.example";
+
+impl RsaHost {
+    fn generate(now: u64) -> RsaHost {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+        use aws_lc_rs::signature::KeyPair as _;
+        use base64::Engine as _;
+
+        let pair = KeyPair::generate(KeySize::Rsa2048).expect("an RSA key is generated");
+        let der: Pkcs8V1Der<'static> = pair.as_der().expect("the key encodes as PKCS#8");
+        let body = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for line in body.as_bytes().chunks(64) {
+            pem.push_str(core::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+
+        #[derive(serde::Serialize)]
+        struct ServiceAccount<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            client_email: &'a str,
+            private_key: &'a str,
+            token_uri: &'a str,
+        }
+        let json = sonic_rs::to_vec(&ServiceAccount {
+            kind: "service_account",
+            client_email: RSA_CLIENT_EMAIL,
+            private_key: &pem,
+            token_uri: RSA_TOKEN_URI,
+        })
+        .unwrap();
+        RsaHost {
+            now,
+            secret: SecureVec::from(json),
+            public_key: pair.public_key().as_ref().to_vec(),
+            verified: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Io for RsaHost {
+    fn now_s(&self) -> u64 {
+        self.now
+    }
+
+    fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail> {
+        use aws_lc_rs::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+        let pair = RsaKeyPair::from_pkcs8(pkcs8).expect("the plugin hands the host the PKCS#8 key");
+        let mut signature = vec![0; pair.public_modulus_len()];
+        pair.sign(
+            &RSA_PKCS1_SHA256,
+            &aws_lc_rs::rand::SystemRandom::new(),
+            msg,
+            &mut signature,
+        )
+        .expect("RS256 signs");
+        Ok(signature)
+    }
+
+    async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        Ok(self.secret.clone())
+    }
+
+    async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+        use aws_lc_rs::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+        use base64::Engine as _;
+
+        let reply = |status: u16, body: &str| TokenReply {
+            status,
+            headers: Vec::new(),
+            body: SecureVec::from(body.as_bytes()),
+        };
+        let refused = reply(400, r#"{"error":"invalid_grant"}"#);
+        let body = core::str::from_utf8(call.body).unwrap();
+        if call.url != RSA_TOKEN_URI
+            || form::query_value(body, "grant_type").as_deref()
+                != Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+        {
+            return Ok(refused);
+        }
+        let Some(assertion) = form::query_value(body, "assertion") else {
+            return Ok(refused);
+        };
+        let Some((signing_input, signature)) = assertion.rsplit_once('.') else {
+            return Ok(refused);
+        };
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let Ok(signature) = b64.decode(signature) else {
+            return Ok(refused);
+        };
+        if UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &self.public_key)
+            .verify(signing_input.as_bytes(), &signature)
+            .is_err()
+        {
+            return Ok(refused);
+        }
+        let (header, claims) = signing_input.split_once('.').unwrap();
+        assert_eq!(
+            b64.decode(header).unwrap(),
+            br#"{"alg":"RS256","typ":"JWT"}"#
+        );
+        let claims = String::from_utf8(b64.decode(claims).unwrap()).unwrap();
+        self.verified.lock().unwrap().push(claims);
+        Ok(reply(
+            200,
+            r#"{"access_token":"minted-by-rsa","token_type":"Bearer","expires_in":3599}"#,
+        ))
+    }
+}
+
+/// The end-to-end mint with a real key: the plugin reads the generated service account, decodes its PEM to the
+/// PKCS#8 the host signs with, and posts an RS256 assertion the mock authorization server verifies under the
+/// generated public key before it answers the token.
+#[test]
+fn a_generated_rsa_service_account_mints_a_token_from_a_verified_assertion() {
+    let host = RsaHost::generate(1_700_000_000);
+    let answer = block_on(mint::outbound(&host, &binding(JWT), &Ask::default())).unwrap();
+    assert_eq!(
+        (credential_text(&answer.token), answer.cache_s),
+        ("minted-by-rsa", 3_599)
+    );
+    let verified = host.verified.lock().unwrap();
+    assert_eq!(
+        verified.len(),
+        1,
+        "one assertion reached the endpoint and verified"
+    );
+    assert_eq!(
+        verified[0],
+        format!(
+            r#"{{"aud":"{RSA_TOKEN_URI}","exp":1700003600,"iat":1700000000,"iss":"{RSA_CLIENT_EMAIL}","scope":"https://www.googleapis.com/auth/cloud-platform"}}"#
+        )
+    );
+}
+
+/// The mock endpoint is a real check: an assertion signed by any other key is refused, and so is the mint.
+#[test]
+fn an_assertion_signed_by_another_key_is_refused_by_the_mock_endpoint() {
+    let mut host = RsaHost::generate(1_700_000_000);
+    host.public_key = RsaHost::generate(1_700_000_000).public_key;
+    let fail = fail_of(block_on(mint::outbound(
+        &host,
+        &binding(JWT),
+        &Ask::default(),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_DENIED)
+    );
+    assert!(host.verified.lock().unwrap().is_empty());
+}
+
 fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     Grant {
         access: SecureVec::from(access.as_bytes()),
