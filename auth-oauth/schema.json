@@ -4,6 +4,20 @@
   "description": "One auth instance is one outbound binding: {style, credential, settings}. The credential is a bound secret handle. Every style takes the forwarded keys token_url, token_uri, scope and subject (core copies them from a provider entry); a style that does not read one drops it when it opens.",
   "type": "object",
   "properties": {
+    "$migrated": {
+      "description": "Core's migration marker (LEGACY-KEYFILE-MARKER r2): present only on the one converting open of an upgrade, naming the secret slots that still carry their 1.5.5 value. Core writes it and strips it; an operator never writes it.",
+      "type": "object",
+      "required": ["legacy"],
+      "properties": {
+        "legacy": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "format": "json-pointer" }
+        }
+      },
+      "additionalProperties": false
+    },
     "style": {
       "type": "string",
       "enum": ["jwt-bearer", "oauth-client-credentials", "oauth-token-exchange", "oauth-connection"]
@@ -35,5 +49,7 @@
     }
   },
   "required": ["style"],
+  "if": { "required": ["$migrated"] },
+  "then": { "properties": { "style": { "const": "jwt-bearer" } } },
   "additionalProperties": false
 }

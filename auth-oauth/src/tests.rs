@@ -1179,15 +1179,15 @@ fn a_marked_key_file_path_converts_and_the_instance_waits_for_the_restart() {
     }
 }
 
-/// A marked inline key is not converted: the bag goes back as written, without the marker, and it mints.
+/// A marked inline key is not converted: the slot is unchanged, so `open` answers no CONFIG (core settles the bag
+/// as bound, its marker stripped, #432), and it mints.
 #[test]
 fn a_marked_inline_key_is_not_converted_and_mints() {
     let io = Script::new(1_000, &format!(" \r\n{SERVICE_ACCOUNT}")).reply(200, &[], OK_TOKEN);
     let (oauth, notes) = open_with(&io, JWT_MARKED).unwrap();
-    assert_eq!(
-        oauth.settled.as_deref(),
-        Some(JWT.as_bytes()),
-        "the slot as written, the marker not answered back"
+    assert!(
+        oauth.settled.is_none(),
+        "dropping core's marker is not a change: no CONFIG is answered"
     );
     assert!(notes.is_empty());
     let answer = block_on(mint::outbound(
@@ -1293,4 +1293,63 @@ fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
     .unwrap();
     assert_eq!(credential_text(&answer.token), "minted-by-rsa");
     assert_eq!(restarted.verified.lock().unwrap().len(), 1);
+}
+
+/// LEGACY-KEYFILE-MARKER r2 (W06 change, 2026-11-17): core runs no D_SCHEMA validator, so on the one marked open the
+/// plugin's own schema must admit core's `"$migrated": {"legacy": [<JSON pointer>…]}`, and only beside the
+/// jwt-bearer style.
+#[test]
+fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let schema: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).expect("the schema is JSON");
+    let marker = schema
+        .get("properties")
+        .and_then(|p| p.get("$migrated"))
+        .expect("the schema declares $migrated");
+    assert_eq!(marker.get("type").and_then(|v| v.as_str()), Some("object"));
+    assert_eq!(
+        marker
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|r| r.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()),
+        Some(vec!["legacy"])
+    );
+    assert_eq!(
+        marker.get("additionalProperties").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let legacy = marker
+        .get("properties")
+        .and_then(|p| p.get("legacy"))
+        .expect("$migrated.legacy is declared");
+    assert_eq!(legacy.get("type").and_then(|v| v.as_str()), Some("array"));
+    assert_eq!(legacy.get("minItems").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        legacy.get("uniqueItems").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let items = legacy.get("items").expect("its items are declared");
+    assert_eq!(items.get("type").and_then(|v| v.as_str()), Some("string"));
+    assert_eq!(
+        items.get("format").and_then(|v| v.as_str()),
+        Some("json-pointer")
+    );
+    // Only beside jwt-bearer: a bag that carries the marker must name that style.
+    assert_eq!(
+        schema
+            .get("if")
+            .and_then(|i| i.get("required"))
+            .and_then(|r| r.get(0))
+            .and_then(|v| v.as_str()),
+        Some("$migrated")
+    );
+    assert_eq!(
+        schema
+            .get("then")
+            .and_then(|t| t.get("properties"))
+            .and_then(|p| p.get("style"))
+            .and_then(|s| s.get("const"))
+            .and_then(|v| v.as_str()),
+        Some("jwt-bearer")
+    );
 }
