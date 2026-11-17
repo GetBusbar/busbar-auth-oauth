@@ -385,6 +385,34 @@ fn a_malformed_service_account_is_refused_without_echoing_the_key() {
     }
 }
 
+/// AUTH-OAUTH-SELFMIGRATE §2 step 3: after the restart the file reference resolves to the file's contents; a file
+/// that does not hold a service-account key is refused `R_CONFIG` "credential: not a service-account key", with
+/// none of its contents echoed and nothing sent.
+#[test]
+fn a_restarted_key_file_that_is_not_a_service_account_key_is_refused_without_echo() {
+    for contents in [
+        r#"{"type":"service_account","private_key":"SECRET-MARK"#,
+        "{SECRET-MARK}",
+        r#"{"type":"service_account","private_key":"SECRET-MARK"}"#,
+    ] {
+        let io = Script::new(1, contents);
+        let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{contents}"
+        );
+        assert!(
+            fail.text()
+                .starts_with("credential: not a service-account key"),
+            "{contents}: {}",
+            fail.text()
+        );
+        assert!(!fail.text().contains("SECRET-MARK"));
+        assert!(io.posts().is_empty());
+    }
+}
+
 fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     Grant {
         access: SecureVec::from(access.as_bytes()),
