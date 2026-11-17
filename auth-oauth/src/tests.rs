@@ -413,6 +413,127 @@ fn a_restarted_key_file_that_is_not_a_service_account_key_is_refused_without_ech
     }
 }
 
+/// `open` over the scripted host: the instance `config` opens as, and the report lines of its conversion.
+fn open_with(io: &Script, config: &str) -> Result<(crate::OAuth, Vec<String>), Fail> {
+    let settled = migrate::settle(config.as_bytes())?;
+    block_on(crate::OAuth::from_settled(io, settled))
+}
+
+#[test]
+fn the_1_5_5_classification_of_a_jwt_bearer_credential() {
+    use migrate::{classify, KeyText};
+    for (resolved, want) in [
+        (&b" \r\n{\"type\":\"service_account\"}"[..], KeyText::Inline),
+        (b"/abs/key.json", KeyText::KeyFile("/abs/key.json")),
+        (b" key.json ", KeyText::KeyFile(" key.json ")),
+        (b"key.json\r\n", KeyText::KeyFile("key.json")),
+        (b"\r\n\r\nkey.json\n\r", KeyText::KeyFile("key.json")),
+        // Only the outer runs are the resolver's: CR/LF inside the name are kept.
+        (b"key\r\n.json", KeyText::KeyFile("key\r\n.json")),
+        // An inline JSON that is not UTF-8 stays the mint's refusal.
+        (b" {\xff", KeyText::Inline),
+    ] {
+        assert_eq!(classify(resolved).unwrap(), want, "{resolved:?}");
+    }
+    for empty in [&b""[..], b"\r\n", b"\n\r\n"] {
+        let fail = fail_of(classify(empty));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(fail.text(), "credential: empty");
+    }
+    let fail = fail_of(classify(b"/abs/\xffSECRET-MARK"));
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().starts_with("credential: "));
+    assert!(!fail.text().contains("SECRET-MARK"));
+}
+
+#[test]
+fn a_1_5_5_key_file_path_converts_the_bag_and_the_instance_waits_for_the_restart() {
+    for (path, file) in [
+        ("/abs/key.json", r#""/abs/key.json""#),
+        (" key.json ", r#"" key.json ""#),
+        (r#"/keys/"sa".json"#, r#""/keys/\"sa\".json""#),
+    ] {
+        let io = Script::new(1_000, path);
+        let (oauth, notes) = open_with(&io, JWT).unwrap();
+        assert_eq!(
+            String::from_utf8(oauth.settled.clone().expect("the converted bag")).unwrap(),
+            format!(r#"{{"style":"jwt-bearer","credential":{{"file":{file}}},"settings":{{}}}}"#)
+        );
+        assert_eq!(notes, vec![migrate::KEY_FILE_NOTE]);
+        let fail = fail_of(oauth.serving());
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(
+            fail.text(),
+            "credential: converted to a file reference; restart to load it"
+        );
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn an_inline_key_with_outer_whitespace_is_not_converted_and_mints() {
+    let io = Script::new(1_000, &format!(" \r\n{SERVICE_ACCOUNT}")).reply(200, &[], OK_TOKEN);
+    let (oauth, notes) = open_with(&io, JWT).unwrap();
+    assert!(oauth.settled.is_none() && notes.is_empty());
+    let answer = block_on(mint::outbound(
+        &io,
+        oauth.serving().unwrap(),
+        &Ask::default(),
+    ))
+    .unwrap();
+    assert_eq!(credential_text(&answer.token), "tok");
+}
+
+/// The whole path: the 1.5.5 first boot converts the key-file name and does not mint; core writes the bag back and
+/// restarts; the restarted boot binds the file reference to a handle again, resolves it to the key file's contents,
+/// converts nothing and mints.
+#[test]
+fn a_converted_key_file_mints_after_the_restart_loads_it() {
+    let first = Script::new(1_000, "/abs/key.json");
+    let (converted, _) = open_with(&first, JWT).unwrap();
+    assert!(converted.serving().is_err());
+    let written = String::from_utf8(converted.settled.clone().unwrap()).unwrap();
+    // Core's binder replaces the reference at D_SECRET_PATH `/credential` with its handle, as on every open.
+    let rebound = written.replace(r#"{"file":"/abs/key.json"}"#, r#"{"$secret":1}"#);
+    assert_ne!(rebound, written, "the written bag names the file");
+    let restarted = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    let (oauth, notes) = open_with(&restarted, &rebound).unwrap();
+    assert!(oauth.settled.is_none() && notes.is_empty());
+    let answer = block_on(mint::outbound(
+        &restarted,
+        oauth.serving().unwrap(),
+        &Ask::default(),
+    ))
+    .unwrap();
+    assert_eq!(
+        (credential_text(&answer.token), answer.cache_s),
+        ("tok", 120)
+    );
+    let posts = restarted.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].0, "https://oauth2.googleapis.com/token");
+    assert!(posts[0].1.starts_with(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="
+    ));
+    assert_eq!(restarted.signed.lock().unwrap()[0].0, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn only_a_jwt_bearer_credential_is_classified() {
+    for config in [CLIENT, EXCHANGE, CONNECTION] {
+        let io = Script::new(1, "/abs/key.json");
+        let (oauth, notes) = open_with(&io, config).unwrap();
+        assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert!(oauth.serving().is_ok(), "{config}");
+    }
+}
+
 fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     Grant {
         access: SecureVec::from(access.as_bytes()),
