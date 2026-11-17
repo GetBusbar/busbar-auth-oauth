@@ -30,3 +30,7 @@ sonic-rs = { workspace = true }
 [dev-dependencies]
 # The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.
 busbar-plugin-test = { workspace = true }
+# TESTS ONLY (fleet/deps.toml [plugin-deps.aws-lc-rs], PM ruling 2026-11-17): the jwt-bearer end-to-end mint test
+# generates its RSA service-account key at test time, signs with it as the host does and verifies the assertion at
+# the mock token endpoint. Never in the shipped image: the plugin signs only through `Host::sign`.
+aws-lc-rs = { workspace = true }
