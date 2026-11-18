@@ -296,7 +296,6 @@ pub(crate) struct Connection {
     pub issuer: String,
     pub resource: String,
     pub client_id: String,
-    pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub scopes: Vec<String>,
@@ -380,26 +379,33 @@ impl Binding {
                 subject_token_type: nonblank(&settings.subject_token_type),
                 max_response,
             }),
-            Style::Connection => Binding::Connection(Connection {
-                issuer: required(&settings.issuer, "issuer")?.to_owned(),
-                resource: required(&settings.resource, "resource")?.to_owned(),
-                client_id: required(&settings.client_id, "client_id")?.to_owned(),
-                redirect_uri: required(&settings.redirect_uri, "redirect_uri")?.to_owned(),
-                authorization_endpoint: url_of(
-                    &settings.authorization_endpoint,
-                    "authorization_endpoint",
-                )?
-                .to_owned(),
-                token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
-                scopes: settings
-                    .scopes
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .collect(),
-                max_response,
-            }),
+            Style::Connection => {
+                let issuer = required(&settings.issuer, "issuer")?.to_owned();
+                let resource = required(&settings.resource, "resource")?.to_owned();
+                let client_id = required(&settings.client_id, "client_id")?.to_owned();
+                // Required of the operator, never read here: each login carries the redirect URI core serves
+                // (L_REDIRECT_URI).
+                required(&settings.redirect_uri, "redirect_uri")?;
+                Binding::Connection(Connection {
+                    issuer,
+                    resource,
+                    client_id,
+                    authorization_endpoint: url_of(
+                        &settings.authorization_endpoint,
+                        "authorization_endpoint",
+                    )?
+                    .to_owned(),
+                    token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
+                    scopes: settings
+                        .scopes
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect(),
+                    max_response,
+                })
+            }
         })
     }
 
