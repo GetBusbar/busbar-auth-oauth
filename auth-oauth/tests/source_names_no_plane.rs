@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! BA-C1 and OP-C1: an auth plugin knows only how to talk to core. Its sources name no plane, no upstream product a
+//! plane serves and no type of a plane, and say nothing of what a plane does (core authenticates, then calls the
+//! plane; the two have no concept of each other). Its dependency-source allowlist names no other plugin's
+//! repository: it depends on none.
+//!
+//! The scan reads the files as text, word by word (a word is a run of ASCII letters and digits, compared without
+//! case), so `McpOAuthCfg` is the word `mcpoauthcfg` and `explanation` is not `plane`.
+
+use std::path::{Path, PathBuf};
+
+/// The words no source of this repository may hold: the plane terms, the planes' upstream products and catalog
+/// templates, and the one plane type an earlier revision named.
+const BANNED: &[&str] = &[
+    "plane",
+    "planes",
+    "mcp",
+    "llm",
+    "llms",
+    "a2a",
+    "model",
+    "models",
+    "anthropic",
+    "openai",
+    "gemini",
+    "bedrock",
+    "vertex",
+    "azure",
+    "mcpoauthcfg",
+];
+
+/// This file: it lists the words, so it is the one source not scanned.
+const SELF: &str = "source_names_no_plane.rs";
+
+fn crate_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Every file under `dir` (recursively), sorted.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            files_under(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The sources the scan reads: both crates' `src` and `tests`, and the settings schema.
+fn sources() -> Vec<PathBuf> {
+    let logic = crate_dir();
+    let image = logic.join("..").join("auth-oauth-plugin");
+    let mut files = Vec::new();
+    for dir in [
+        logic.join("src"),
+        logic.join("tests"),
+        image.join("src"),
+        image.join("tests"),
+    ] {
+        files_under(&dir, &mut files);
+    }
+    files.push(logic.join("schema.json"));
+    files.retain(|f| f.file_name().is_none_or(|n| n != SELF));
+    files
+}
+
+/// The banned words of `text`, each with its 1-based line.
+fn banned_words(text: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let lower = word.to_ascii_lowercase();
+            if BANNED.contains(&lower.as_str()) {
+                found.push((n + 1, lower));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_scan_finds_a_plane_word_and_passes_a_neutral_one() {
+    assert_eq!(
+        banned_words("/// `oauth-connection` settings: today's `McpOAuthCfg`, field for field."),
+        vec![(1, "mcpoauthcfg".to_owned())]
+    );
+    assert_eq!(
+        banned_words("core renders its connect-again\nanswer to the plane"),
+        vec![(2, "plane".to_owned())]
+    );
+    assert!(banned_words("an explanation of the explained planet").is_empty());
+}
+
+#[test]
+fn no_source_names_a_plane_or_what_a_plane_does() {
+    let files = sources();
+    assert!(
+        files.iter().any(|f| f.ends_with("config.rs")),
+        "the scan reads the plugin's sources"
+    );
+    let mut hits = Vec::new();
+    for file in &files {
+        let text =
+            std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        for (line, word) in banned_words(&text) {
+            hits.push(format!("{}:{line}: {word}", file.display()));
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "plane words in the plugin's sources:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn the_dependency_sources_name_no_other_plugin_repository() {
+    let deny =
+        std::fs::read_to_string(crate_dir().join("..").join("deny.toml")).expect("deny.toml");
+    let allow = deny
+        .split_once("allow-git = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(list, _)| list)
+        .expect("deny.toml has an allow-git list");
+    let repos: Vec<&str> = allow
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('"'))
+        .map(|l| l.trim_end_matches(',').trim_matches('"'))
+        .collect();
+    assert!(
+        repos.contains(&"https://github.com/GetBusbar/busbar"),
+        "core is allowed"
+    );
+    let plugins: Vec<&&str> = repos
+        .iter()
+        .filter(|r| r.starts_with("https://github.com/GetBusbar/busbar-"))
+        .collect();
+    assert!(
+        plugins.is_empty(),
+        "allow-git names other plugin repositories: {plugins:?}"
+    );
+}

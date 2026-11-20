@@ -27,6 +27,37 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
+mod verdict_facts;
+
+/// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
+/// reads plus the 1.5.5 shared keys, and refusing any other.
+#[test]
+fn every_style_states_its_settings_schema() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    for style in Style::ALL {
+        let schema: sonic_rs::Value = sonic_rs::from_str(style.settings_schema()).unwrap();
+        assert_eq!(
+            schema.get("additionalProperties").and_then(|v| v.as_bool()),
+            Some(false),
+            "{}",
+            style.word()
+        );
+        let properties = schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .unwrap();
+        let mut named: Vec<&str> = properties.iter().map(|(k, _)| k).collect();
+        named.sort_unstable();
+        let mut want: Vec<&str> = style.reads().to_vec();
+        for key in crate::config::LEGACY_SHARED_KEYS {
+            if !want.contains(key) {
+                want.push(*key);
+            }
+        }
+        want.sort_unstable();
+        assert_eq!(named, want, "{}", style.word());
+    }
+}
 
 /// One poll loop: every future the scripted Io returns is ready at once.
 fn block_on<F: Future>(f: F) -> F::Output {
@@ -329,7 +360,7 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
         .reply(200, &[], OK_TOKEN);
     let mut with_scope = Reply::new();
     with_scope
-        .put_text(atag::O_SCOPE, "tools.read tools.write")
+        .put_text(atag::O_SCOPE, "items.read items.write")
         .unwrap();
     let ask = Ask::parse(with_scope.as_bytes()).unwrap();
     mint_with(&io, EXCHANGE, &ask).unwrap();
@@ -340,7 +371,7 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=subject-token\
          &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
          &requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token\
-         &resource=https%3A%2F%2Fapi.example&scope=tools.read%20tools.write"
+         &resource=https%3A%2F%2Fapi.example&scope=items.read%20items.write"
     );
     assert!(!posts[1].1.contains("scope="));
 }
