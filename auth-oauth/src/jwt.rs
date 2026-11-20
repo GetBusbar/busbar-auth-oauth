@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 
 use crate::config::{config_refusal, Jwt, GOOGLE_TOKEN_URI};
-use crate::io::{credential_text, Io};
+use crate::io::Io;
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
 pub(crate) const ASSERTION_LIFETIME_S: u64 = 3_600;
@@ -28,12 +28,13 @@ pub(crate) const DEFAULT_SCOPE: &str = "https://www.googleapis.com/auth/cloud-pl
 
 /// The members of a service-account JSON this grant reads.
 #[derive(Deserialize)]
-struct ServiceAccount {
-    client_email: String,
-    #[serde(deserialize_with = "crate::io::secret_json")]
-    private_key: SecureVec,
-    #[serde(default)]
-    token_uri: Option<String>,
+struct ServiceAccount<'a> {
+    #[serde(borrow)]
+    client_email: &'a str,
+    #[serde(borrow)]
+    private_key: &'a str,
+    #[serde(default, borrow)]
+    token_uri: Option<&'a str>,
 }
 
 /// The assertion's claim set, members in key order (`aud`, `exp`, `iat`, `iss`, `scope`, `sub`).
@@ -58,6 +59,42 @@ pub(crate) struct Assertion {
     pub signed: SecureVec,
 }
 
+/// Judge a `jwt-bearer` credential as a mint reads it, signing nothing: `open` refuses a credential no mint could
+/// sign with, as 1.5.5 refused it at `--validate` and at boot.
+///
+/// # Errors
+/// [`account`]'s refusals.
+pub(crate) fn vet(credential: &[u8]) -> Result<(), Fail> {
+    let mut decoded = SecureVec::zeroed(credential.len());
+    account(credential, &mut decoded).map(drop)
+}
+
+/// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
+///
+/// # Errors
+/// REFUSED `R_CONFIG` for a credential that is not a service-account JSON, that names no `client_email`, or whose
+/// key is not a PKCS#8 PEM, by class only (never echoing any of it).
+fn account<'a>(
+    credential: &'a [u8],
+    decoded: &'a mut SecureVec,
+) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
+    let sa: ServiceAccount<'a> = sonic_rs::from_slice_borrowed(credential, decoded)
+        .map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
+    if sa.client_email.is_empty() {
+        return Err(config_refusal(
+            "credential: the service-account JSON names no client_email",
+        ));
+    }
+    let der = pem_to_pkcs8_der(sa.private_key)?;
+    Ok((sa, der))
+}
+
+/// The refusal of a credential that is not a service-account JSON (a key-file NAME, a PEM, any other text). It
+/// names the class and the remedy only, never a byte of the credential.
+const NOT_A_SERVICE_ACCOUNT: &str = "credential: service-account JSON is invalid: not a service-account key (\
+     the jwt-bearer credential is the service-account JSON with client_email and private_key; a 1.5.5 key-file \
+     name is not read as a path: name the file with an explicit file reference, api_key: {file: <path>})";
+
 /// The signed assertion for `now` under the service account in `credential`.
 ///
 /// # Errors
@@ -69,19 +106,9 @@ pub(crate) fn assertion<I: Io>(
     credential: &[u8],
     now: u64,
 ) -> Result<Assertion, Fail> {
-    let sa: ServiceAccount = sonic_rs::from_slice(credential).map_err(|_| {
-        config_refusal(
-            "credential: not a service-account key (the jwt-bearer credential is the service-account JSON, \
-             with client_email and private_key; a key file is named with a file reference)",
-        )
-    })?;
-    if sa.client_email.is_empty() {
-        return Err(config_refusal(
-            "credential: the service-account JSON names no client_email",
-        ));
-    }
-    let der = pem_to_pkcs8_der(credential_text(&sa.private_key))?;
-    let audience = sa.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI);
+    let mut decoded = SecureVec::zeroed(credential.len());
+    let (sa, der) = account(credential, &mut decoded)?;
+    let audience = sa.token_uri.unwrap_or(GOOGLE_TOKEN_URI);
     let exp = now.checked_add(ASSERTION_LIFETIME_S).ok_or_else(|| {
         config_refusal("the assertion's expiry overflows the clock; no assertion is signed")
     })?;
@@ -89,14 +116,12 @@ pub(crate) fn assertion<I: Io>(
         aud: audience,
         exp,
         iat: now,
-        iss: &sa.client_email,
+        iss: sa.client_email,
         scope: cfg.scope.as_deref().unwrap_or(DEFAULT_SCOPE),
         sub: cfg.subject.as_deref(),
     };
-    // The current sonic-rs writer requires WriteExt; the shared guarded sink is a producer
-    // follow-up. Keep its existing serialization and adopt the completed bytes immediately.
-    let body = sonic_rs::to_vec(&claims)
-        .map(SecureVec::from)
+    let mut body = SecureVec::new();
+    sonic_rs::to_writer_io(&mut body, &claims)
         .map_err(|_| config_refusal("the assertion's claims could not be written"))?;
     const HEADER: &[u8] = br#"{"alg":"RS256","typ":"JWT"}"#;
     let mut signed = SecureVec::new();

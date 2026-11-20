@@ -111,6 +111,41 @@ fn secret_text<'a>(bytes: &'a SecureVec, what: &str) -> Result<&'a str, Fail> {
         .map_err(|_| config_refusal(format!("credential: the {what} is not UTF-8 text")))
 }
 
+/// An `oauth-client-credentials` credential split at its first `:` into a non-empty client id and secret (so a
+/// secret may contain `:`), as a mint sends it and as `open` judges it.
+///
+/// # Errors
+/// REFUSED `R_CONFIG` naming the shape, never a byte of the credential.
+pub(crate) fn client_pair(secret: &SecureVec) -> Result<(&str, &str), Fail> {
+    let text = secret_text(secret, "client credential")?;
+    match text.split_once(':') {
+        Some((id, secret)) if !id.is_empty() && !secret.is_empty() => Ok((id, secret)),
+        _ => Err(config_refusal(
+            "credential: an oauth-client-credentials credential is `client_id:client_secret`",
+        )),
+    }
+}
+
+/// Judge the credential of `binding` as its mint reads it, sending nothing: the one SECRET read `open` makes so a
+/// credential no mint could use is refused at open (boot, apply, `--validate`), as 1.5.5 refused it. Styles whose
+/// credential is presented as it is (token exchange) or that take none (connection) are not judged here.
+///
+/// # Errors
+/// The SECRET Need's own failure; [`client_pair`]'s and [`jwt::vet`]'s refusals.
+pub(crate) async fn vet<I: Io>(io: &I, binding: &Binding) -> Result<(), Fail> {
+    match binding {
+        Binding::Jwt(cfg) => {
+            let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
+            jwt::vet(&secret)
+        }
+        Binding::Client(cfg) => {
+            let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
+            client_pair(&secret).map(drop)
+        }
+        Binding::Exchange(_) | Binding::Connection(_) => Ok(()),
+    }
+}
+
 async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
     let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
     let assertion = jwt::assertion(io, cfg, &secret, io.now_s())?;
@@ -125,15 +160,7 @@ async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
 
 async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail> {
     let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
-    let text = secret_text(&secret, "client credential")?;
-    let (client_id, client_secret) = match text.split_once(':') {
-        Some((id, secret)) if !id.is_empty() && !secret.is_empty() => (id, secret),
-        _ => {
-            return Err(config_refusal(
-                "credential: an oauth-client-credentials credential is `client_id:client_secret`",
-            ));
-        }
-    };
+    let (client_id, client_secret) = client_pair(&secret)?;
     let form = Form::new()
         .pair("grant_type", "client_credentials")
         .pair("client_id", client_id)
@@ -179,7 +206,7 @@ async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answ
     Ok(Answer::minted(token))
 }
 
-/// REFUSED `R_CONNECT_REQUIRED`: core deletes the grant and the plane renders its "connect again" answer.
+/// REFUSED `R_CONNECT_REQUIRED`: core deletes the grant and renders its "connect again" answer.
 fn connect_required(why: &'static str) -> Fail {
     Fail::refused_because(refused::R_CONNECT_REQUIRED, why)
 }

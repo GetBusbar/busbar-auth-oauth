@@ -11,11 +11,12 @@
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::need::need::NeedErr;
 use busbar_plugin_abi::secure::SecureVec;
-use sonic_rs::{JsonValueTrait, LazyValue};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
 use crate::errors;
 use crate::form::Form;
-use crate::io::{Io, TokenCall, TokenReply};
+use crate::io::{credential_text, Io, TokenCall, TokenReply};
 
 /// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
 /// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
@@ -127,9 +128,10 @@ fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
 
 /// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
 fn oauth_error(body: &[u8]) -> Option<String> {
-    let value = borrowed_body(body).ok()?;
-    let error = value.get("error")?;
-    let code = error.as_str()?;
+    let mut decoded = SecureVec::zeroed(body.len());
+    let fields = response_fields(body, &mut decoded).ok()?;
+    let code = field_text(fields.error)?;
+    let code = credential_text(&code);
     plain_word(code).then(|| code.to_owned())
 }
 
@@ -148,20 +150,15 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one that is no header value
 /// (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
-    let value = borrowed_body(body).map_err(|_| {
+    let mut decoded = SecureVec::zeroed(body.len());
+    let fields = response_fields(body, &mut decoded).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint answered a body that is not JSON",
         )
         .with_error(errors::MINT_FAILED)
     })?;
-    let text = |name: &str| value.get(name).and_then(|v| v.as_str().map(str::to_owned));
-    let secret = |name: &str| {
-        let field = value.get(name)?;
-        let mut de = sonic_rs::Deserializer::from_str(field.as_raw_str());
-        crate::io::secret_json(&mut de).ok()
-    };
-    let access = match secret("access_token") {
+    let access = match field_text(fields.access) {
         Some(a) if !a.is_empty() => a,
         _ => {
             return Err(Fail::failed_because(
@@ -178,8 +175,8 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         )
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
-    if let Some(kind) = text("token_type") {
-        if !kind.eq_ignore_ascii_case("bearer") {
+    if let Some(kind) = field_text(fields.kind) {
+        if !credential_text(&kind).eq_ignore_ascii_case("bearer") {
             return Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token endpoint answered a token_type that is not bearer",
@@ -189,37 +186,113 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     }
     Ok(Token {
         access,
-        expires_in: value
-            .get("expires_in")
-            .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(&v).unwrap_or(0)),
-        refresh: secret("refresh_token").filter(|t| !t.is_empty()),
-        scope: text("scope").filter(|t| !t.is_empty()),
-        issued_token_type: text("issued_token_type").filter(|t| !t.is_empty()),
+        expires_in: fields
+            .expires
+            .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
+        refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
+        scope: field_text(fields.scope)
+            .filter(|t| !t.is_empty())
+            .map(|text| credential_text(&text).to_owned()),
+        issued_token_type: field_text(fields.issued)
+            .filter(|t| !t.is_empty())
+            .map(|text| credential_text(&text).to_owned()),
     })
 }
 
 /// An `expires_in` read tolerantly: RFC 6749 states a number of seconds, and real issuers also send a decimal or a
 /// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
 /// (`None`, which the caller states as 0).
-fn expires_in_s(value: &LazyValue<'_>) -> Option<u64> {
-    if let Some(n) = value.as_u64() {
-        return Some(n);
-    }
-    if let Some(f) = value.as_f64() {
-        return float_secs(f);
-    }
-    let text = value.as_str()?.trim();
+fn expires_in_s(value: BorrowedRaw<'_>) -> Option<u64> {
+    let decoded;
+    let text = match value.kind() {
+        JsonType::Number => value.as_json(),
+        JsonType::String => {
+            decoded = field_text(Some(value))?;
+            credential_text(&decoded).trim()
+        }
+        _ => return None,
+    };
     if let Ok(n) = text.parse::<u64>() {
         return Some(n);
     }
     text.parse::<f64>().ok().and_then(float_secs)
 }
 
-/// Validate the entire document, then borrow its raw fields without a credential-bearing DOM.
-/// `from_slice::<LazyValue>` owns escaped documents; the slice getter retains the input borrow.
-fn borrowed_body(body: &[u8]) -> sonic_rs::Result<LazyValue<'_>> {
-    let _: serde::de::IgnoredAny = sonic_rs::from_slice(body)?;
-    sonic_rs::get_from_slice(body, std::iter::empty::<&str>())
+/// Original raw members selected by their first decoded key, including a null/wrong-shaped value.
+#[derive(Default)]
+struct ResponseFields<'a> {
+    access: Option<BorrowedRaw<'a>>,
+    refresh: Option<BorrowedRaw<'a>>,
+    kind: Option<BorrowedRaw<'a>>,
+    expires: Option<BorrowedRaw<'a>>,
+    scope: Option<BorrowedRaw<'a>>,
+    issued: Option<BorrowedRaw<'a>>,
+    error: Option<BorrowedRaw<'a>>,
+}
+
+impl<'de> Deserialize<'de> for ResponseFields<'de> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ResponseFields<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an OAuth response object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields = ResponseFields::default();
+                while let Some(name) = map.next_key::<&'de str>()? {
+                    let raw = map.next_value::<BorrowedRaw<'de>>()?;
+                    let slot = match name {
+                        "access_token" => Some(&mut fields.access),
+                        "refresh_token" => Some(&mut fields.refresh),
+                        "token_type" => Some(&mut fields.kind),
+                        "expires_in" => Some(&mut fields.expires),
+                        "scope" => Some(&mut fields.scope),
+                        "issued_token_type" => Some(&mut fields.issued),
+                        "error" => Some(&mut fields.error),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        if slot.is_none() {
+                            *slot = Some(raw);
+                        }
+                    }
+                }
+                Ok(fields)
+            }
+        }
+        decoder.deserialize_map(Fields)
+    }
+}
+
+/// Complete native depth/numeric/UTF validation precedes any response-field projection.
+fn response_fields<'a>(
+    body: &'a [u8],
+    decoded: &'a mut [u8],
+) -> Result<ResponseFields<'a>, BorrowedError> {
+    let object = {
+        let raw: BorrowedRaw<'_> = sonic_rs::from_slice_borrowed_native(body, decoded)?;
+        raw.kind() == JsonType::Object
+    };
+    if !object {
+        return Ok(ResponseFields::default());
+    }
+    // The raw-root borrow is gone, so the same guarded arena may hold decoded field names.
+    sonic_rs::from_slice_borrowed(body, decoded)
+}
+
+/// Selected strings use an independent guarded arena; only final guarded bytes escape it.
+fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
+    let field = field?;
+    if field.kind() != JsonType::String {
+        return None;
+    }
+    let raw = field.as_json().as_bytes();
+    let mut decoded = SecureVec::zeroed(raw.len());
+    let text: &str = sonic_rs::from_slice_borrowed(raw, &mut decoded).ok()?;
+    Some(SecureVec::from(text.as_bytes()))
 }
 
 fn float_secs(f: f64) -> Option<u64> {

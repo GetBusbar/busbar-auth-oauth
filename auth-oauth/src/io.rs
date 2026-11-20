@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What a mint or a login asks of the host: the clock, an RS256 signature, a secret by handle and one FETCH. The
-//! production [`HostIo`] maps each onto the one host service or Need step it is (IF §5.1, §6.3); the unit tests
-//! drive the same mint and login code through a scripted double, so the token-endpoint behaviour is tested
-//! without an ABI host. There is no `random` and no `digest` here: core mints the PKCE pair, the state and the
-//! nonce (round 22), so this plugin cannot draw or hash one of its own.
+//! What a mint or a login asks of the host: the clock, an RS256 signature, random bytes, a SHA-256 digest, a secret
+//! by handle and one FETCH. The production [`HostIo`] maps each onto the one host service or Need step it is (IF
+//! §5.1, §6.3); the unit tests drive the same mint and login code through a scripted double, so the token-endpoint
+//! behaviour is tested without an ABI host. `random` and `digest` serve the login's PKCE pair, which this plugin
+//! mints itself (E01 phase 2): core mints only the state key and the nonce. The plugin holds no DRBG and no hash of
+//! its own.
 
 use core::future::Future;
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Host, HostExt, SignAlg};
+use busbar_plugin_abi::fail::{failed, Fail};
+use busbar_plugin_abi::host::{Hash, Host, HostExt, SignAlg};
 use busbar_plugin_abi::need::need::{self, Fetch, NeedErr};
 use busbar_plugin_abi::need::{egress, SecretHandle, TrustHandle};
 use busbar_plugin_abi::secure::SecureVec;
-use serde::de::{Deserializer, Visitor};
 
 /// One token-endpoint request: always a POST of an `application/x-www-form-urlencoded` body (RFC 6749 §3.2).
 pub(crate) struct TokenCall<'a> {
@@ -48,6 +48,11 @@ pub(crate) trait Io: Sync {
     fn now_s(&self) -> u64;
     /// An RS256 (RSASSA-PKCS1-v1_5 SHA-256) signature of `msg` with the PKCS#8 key `pkcs8` (`Host::sign`).
     fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail>;
+    /// Fills `buf` from the host DRBG (`HostExt::random_into`). Any failure is FAILED and `buf` is not used:
+    /// there is no fallback source.
+    fn random(&self, buf: &mut [u8]) -> Result<(), Fail>;
+    /// The SHA-256 of `data` (`HostExt::digest(Hash::Sha256, ..)`).
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail>;
     /// The value behind a secret handle (the SECRET Need).
     fn secret(
         &self,
@@ -86,6 +91,23 @@ impl Io for HostIo {
         Ok(self.host.sign(SignAlg::Rs256, pkcs8, msg)?)
     }
 
+    fn random(&self, buf: &mut [u8]) -> Result<(), Fail> {
+        // `random_into` zeroes `buf` on every Err; whatever the status, a login without host randomness fails.
+        self.host.random_into(buf).map_err(|_| {
+            Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the host could not draw random bytes",
+            )
+        })
+    }
+
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail> {
+        let digest = self.host.digest(Hash::Sha256, data)?;
+        <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
+            Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
+        })
+    }
+
     async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         need::secret(handle).await
     }
@@ -99,6 +121,8 @@ impl Io for HostIo {
             max_body: call.max_body,
             trust: TrustHandle::NONE,
             cert: None,
+            // The class of a dial to an upstream data source (core's generic providers library); core's guard
+            // judges the destination.
             egress: egress::PROVIDER,
         };
         let fetched = need::fetch(&fetch).await?;
@@ -108,46 +132,6 @@ impl Io for HostIo {
             body: fetched.body,
         })
     }
-}
-
-/// Read a JSON credential string straight into guarded bytes, including escaped input.
-pub(crate) fn secret_json<'de, D: Deserializer<'de>>(de: D) -> Result<SecureVec, D::Error> {
-    struct Text;
-    impl Visitor<'_> for Text {
-        type Value = SecureVec;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a credential string")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<SecureVec, E> {
-            Ok(SecureVec::from(value.as_bytes()))
-        }
-    }
-    de.deserialize_str(Text)
-}
-
-/// The optional string in an encoded caller grant.
-pub(crate) fn optional_secret_json<'de, D: Deserializer<'de>>(
-    de: D,
-) -> Result<Option<SecureVec>, D::Error> {
-    struct Optional;
-    impl<'de> Visitor<'de> for Optional {
-        type Value = Option<SecureVec>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a credential string or null")
-        }
-
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
-            secret_json(de).map(Some)
-        }
-    }
-    de.deserialize_option(Optional)
 }
 
 /// Text that was validated before entering the byte owner.
