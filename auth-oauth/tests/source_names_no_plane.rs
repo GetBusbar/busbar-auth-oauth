@@ -127,7 +127,7 @@ fn the_dependency_sources_name_no_other_plugin_repository() {
         std::fs::read_to_string(crate_dir().join("..").join("deny.toml")).expect("deny.toml");
     let allow = deny
         .split_once("allow-git = [")
-        .and_then(|(_, rest)| rest.split_once(']'))
+        .and_then(|(_, rest)| rest.split_once("\n]"))
         .map(|(list, _)| list)
         .expect("deny.toml has an allow-git list");
     let repos: Vec<&str> = allow
