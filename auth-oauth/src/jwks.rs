@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! JSON Web Keys (RFC 7517), compact JWS (RFC 7515) and the JWK thumbprint (RFC 7638): pure data, no I/O. The
+//! verifier reads two kinds of key: the authorization server's key set (fetched in `open` and `refresh`, decoded
+//! once per fetch) and the public key a DPoP proof carries in its header (RFC 9449 section 4.2). Both become the
+//! host's [`Key`] form; the host verifies every signature (`HostExt::verify`), the plugin holds no primitive.
+//!
+//! Only asymmetric algorithms exist here (RFC 9068 section 4, RFC 9449 section 4.3 (5)): `none` and the HMAC family
+//! are not algorithms a key of this module fits.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use busbar_plugin_abi::host::{Key, Sig};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+
+/// The least RSA modulus, in bytes: RFC 7518 sections 3.3 and 3.5, "a key of size 2048 bits or larger MUST be
+/// used".
+const RSA_MIN_MODULUS_BYTES: usize = 256;
+
+/// A JWS `alg` this module verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alg {
+    Rs256,
+    Rs384,
+    Rs512,
+    Ps256,
+    Ps384,
+    Ps512,
+    Es256,
+    Es384,
+    EdDsa,
+}
+
+impl Alg {
+    /// The algorithm a JOSE header's `alg` names, `None` for any other (`none` and `HS*` included).
+    pub(crate) fn from_name(name: &str) -> Option<Alg> {
+        Some(match name {
+            "RS256" => Alg::Rs256,
+            "RS384" => Alg::Rs384,
+            "RS512" => Alg::Rs512,
+            "PS256" => Alg::Ps256,
+            "PS384" => Alg::Ps384,
+            "PS512" => Alg::Ps512,
+            "ES256" => Alg::Es256,
+            "ES384" => Alg::Es384,
+            "EdDSA" => Alg::EdDsa,
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Alg::Rs256 => "RS256",
+            Alg::Rs384 => "RS384",
+            Alg::Rs512 => "RS512",
+            Alg::Ps256 => "PS256",
+            Alg::Ps384 => "PS384",
+            Alg::Ps512 => "PS512",
+            Alg::Es256 => "ES256",
+            Alg::Es384 => "ES384",
+            Alg::EdDsa => "EdDSA",
+        }
+    }
+
+    /// The host's verify algorithm.
+    pub(crate) const fn sig(self) -> Sig {
+        match self {
+            Alg::Rs256 => Sig::Rs256,
+            Alg::Rs384 => Sig::Rs384,
+            Alg::Rs512 => Sig::Rs512,
+            Alg::Ps256 => Sig::Ps256,
+            Alg::Ps384 => Sig::Ps384,
+            Alg::Ps512 => Sig::Ps512,
+            Alg::Es256 => Sig::Es256,
+            Alg::Es384 => Sig::Es384,
+            Alg::EdDsa => Sig::Ed25519,
+        }
+    }
+
+    /// The exact signature length the algorithm defines, where it defines one (RFC 7518 section 3.4: ES256 is 64
+    /// bytes, ES384 96; RFC 8037 section 3.1: Ed25519 64).
+    const fn signature_len(self) -> Option<usize> {
+        match self {
+            Alg::Es256 | Alg::EdDsa => Some(64),
+            Alg::Es384 => Some(96),
+            _ => None,
+        }
+    }
+}
+
+/// The verify-ready public key material of one JWK.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Material {
+    /// RSA modulus and public exponent, big-endian.
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    /// A P-256 point, uncompressed SEC1 (`0x04 || X || Y`).
+    P256(Vec<u8>),
+    /// A P-384 point, uncompressed SEC1.
+    P384(Vec<u8>),
+    /// An Ed25519 public key (RFC 8037 `OKP`, 32 bytes).
+    Ed25519(Vec<u8>),
+}
+
+impl Material {
+    /// The key in the host's form.
+    pub(crate) fn key(&self) -> Key<'_> {
+        match self {
+            Material::Rsa { n, e } => Key::Rsa { n, e },
+            Material::P256(point) | Material::P384(point) => Key::EcPoint(point),
+            Material::Ed25519(x) => Key::Raw(x),
+        }
+    }
+
+    /// Whether `alg` is an algorithm this key verifies.
+    pub(crate) fn fits(&self, alg: Alg) -> bool {
+        match self {
+            Material::Rsa { .. } => matches!(
+                alg,
+                Alg::Rs256 | Alg::Rs384 | Alg::Rs512 | Alg::Ps256 | Alg::Ps384 | Alg::Ps512
+            ),
+            Material::P256(_) => alg == Alg::Es256,
+            Material::P384(_) => alg == Alg::Es384,
+            Material::Ed25519(_) => alg == Alg::EdDsa,
+        }
+    }
+}
+
+/// Whether `text` is base64url without padding, the alphabet every JWK key member uses.
+fn is_b64url(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A string member of a JSON object: absent or `null` is `Ok(None)`, any other type is `Err`.
+fn member<'v>(v: &'v Value, name: &str) -> Result<Option<&'v str>, &'static str> {
+    match v.get(name) {
+        None => Ok(None),
+        Some(m) if m.is_null() => Ok(None),
+        Some(m) => m.as_str().map(Some).ok_or("a key member is not a string"),
+    }
+}
+
+/// A key member that must be base64url, decoded.
+fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static str> {
+    let text = member(v, name)?.ok_or("a key member is missing")?;
+    if !is_b64url(text) {
+        return Err("a key member is not base64url");
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(text)
+        .map_err(|_| "a key member is not base64url")?;
+    Ok((text, bytes))
+}
+
+/// The public key a JWK object holds, and its RFC 7638 thumbprint input (the required members, in lexicographic
+/// order, no whitespace).
+///
+/// # Errors
+/// Text naming why the object is not a usable public key (never echoing it): a private key (`d`), a symmetric key,
+/// an unknown key type or curve, a member that is missing or not base64url, a coordinate of the wrong length, an RSA
+/// modulus under 2048 bits.
+pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str> {
+    if !jwk.is_object() {
+        return Err("the key is not a JSON object");
+    }
+    if jwk.get("d").is_some() || jwk.get("k").is_some() {
+        return Err("the key carries private or symmetric material");
+    }
+    let kty = member(jwk, "kty")?.ok_or("the key names no kty")?;
+    match kty {
+        "RSA" => {
+            let (n_text, n) = bytes_of(jwk, "n")?;
+            let (e_text, e) = bytes_of(jwk, "e")?;
+            let significant = n.iter().skip_while(|b| **b == 0).count();
+            if significant < RSA_MIN_MODULUS_BYTES {
+                return Err("the RSA modulus is shorter than 2048 bits");
+            }
+            let input = format!(r#"{{"e":"{e_text}","kty":"RSA","n":"{n_text}"}}"#);
+            Ok((Material::Rsa { n, e }, input))
+        }
+        "EC" => {
+            let crv = member(jwk, "crv")?.ok_or("an EC key names no crv")?;
+            let width = match crv {
+                "P-256" => 32,
+                "P-384" => 48,
+                _ => return Err("the EC curve is not P-256 or P-384"),
+            };
+            let (x_text, x) = bytes_of(jwk, "x")?;
+            let (y_text, y) = bytes_of(jwk, "y")?;
+            // RFC 7518 sections 6.2.1.2 and 6.2.1.3: each coordinate is exactly the curve's width.
+            if x.len() != width || y.len() != width {
+                return Err("an EC coordinate is not the curve's width");
+            }
+            let mut point = Vec::with_capacity(1 + 2 * width);
+            point.push(0x04);
+            point.extend_from_slice(&x);
+            point.extend_from_slice(&y);
+            let input = format!(r#"{{"crv":"{crv}","kty":"EC","x":"{x_text}","y":"{y_text}"}}"#);
+            let material = if width == 32 {
+                Material::P256(point)
+            } else {
+                Material::P384(point)
+            };
+            Ok((material, input))
+        }
+        "OKP" => {
+            if member(jwk, "crv")? != Some("Ed25519") {
+                return Err("the OKP curve is not Ed25519");
+            }
+            let (x_text, x) = bytes_of(jwk, "x")?;
+            if x.len() != 32 {
+                return Err("an Ed25519 key is not 32 bytes");
+            }
+            let input = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x_text}"}}"#);
+            Ok((Material::Ed25519(x), input))
+        }
+        _ => Err("the key type is not RSA, EC or OKP"),
+    }
+}
+
+/// One usable signing key of a key set.
+#[derive(Clone, Debug)]
+pub(crate) struct Jwk {
+    /// Matched against a JWS header's `kid`.
+    pub kid: Option<String>,
+    /// The one algorithm the key is for (RFC 7517 section 4.4), when it names one.
+    pub alg: Option<String>,
+    pub material: Material,
+}
+
+impl Jwk {
+    /// Whether this key may verify a JWS signed with `alg`: its own `alg` absent or equal, and its type fitting.
+    fn fits(&self, alg: Alg) -> bool {
+        self.alg.as_deref().is_none_or(|a| a == alg.name()) && self.material.fits(alg)
+    }
+}
+
+/// An authorization server's signing keys.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JwkSet {
+    pub keys: Vec<Jwk>,
+    /// Entries skipped as not usable signing keys (RFC 7517 section 5: a consumer ignores keys it cannot use).
+    pub skipped: usize,
+}
+
+impl JwkSet {
+    /// A key-set document. Entries that are not usable signing keys (encryption keys, `key_ops` without
+    /// `verify`, unknown types, private material) are skipped; a set whose every entry is skipped is an error.
+    ///
+    /// # Errors
+    /// Text naming why the body is not a key set (never echoing it).
+    pub(crate) fn parse(body: &[u8]) -> Result<JwkSet, &'static str> {
+        let value: Value =
+            sonic_rs::from_slice(body).map_err(|_| "the key set is not a JSON document")?;
+        let Some(entries) = value.get("keys").and_then(|k| k.as_array()) else {
+            return Err("the key set has no `keys` array");
+        };
+        let mut set = JwkSet::default();
+        for entry in entries.iter() {
+            match signing_key(entry) {
+                Some(key) => set.keys.push(key),
+                None => set.skipped += 1,
+            }
+        }
+        if set.keys.is_empty() && set.skipped > 0 {
+            return Err("the key set holds no usable signing key");
+        }
+        Ok(set)
+    }
+
+    /// The keys a JWS naming `kid` and signed with `alg` is tried against: every fitting key of that `kid`; for a
+    /// JWS naming none, the set's one fitting key when there is exactly one.
+    pub(crate) fn select<'a>(&'a self, kid: Option<&'a str>, alg: Alg) -> Vec<&'a Jwk> {
+        let fitting = self.keys.iter().filter(|k| k.fits(alg));
+        match kid {
+            Some(kid) => fitting.filter(|k| k.kid.as_deref() == Some(kid)).collect(),
+            None => {
+                let all: Vec<&Jwk> = fitting.collect();
+                if all.len() == 1 {
+                    all
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+/// One key-set entry as a signing key, `None` when it is not one.
+fn signing_key(entry: &Value) -> Option<Jwk> {
+    if member(entry, "use").ok()?.is_some_and(|u| u != "sig") {
+        return None;
+    }
+    if let Some(ops) = entry.get("key_ops").filter(|v| !v.is_null()) {
+        let ops = ops.as_array()?;
+        if !ops.iter().any(|op| op.as_str() == Some("verify")) {
+            return None;
+        }
+    }
+    let (material, _) = public_key(entry).ok()?;
+    Some(Jwk {
+        kid: member(entry, "kid").ok()?.map(str::to_owned),
+        alg: member(entry, "alg").ok()?.map(str::to_owned),
+        material,
+    })
+}
+
+/// A compact JWS, decoded but not verified.
+pub(crate) struct Jws<'t> {
+    /// `<header>.<payload>` as presented: the bytes the signature covers.
+    pub signing_input: &'t str,
+    pub header: Value,
+    pub payload: Value,
+    pub signature: Vec<u8>,
+}
+
+impl<'t> Jws<'t> {
+    /// `text` as a compact JWS: three base64url parts, a JSON-object header and payload. `None` for anything else.
+    pub(crate) fn parse(text: &'t str) -> Option<Jws<'t>> {
+        let mut parts = text.split('.');
+        let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() || header.is_empty() || payload.is_empty() {
+            return None;
+        }
+        let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).ok();
+        let header_value: Value = sonic_rs::from_slice(&decode(header)?).ok()?;
+        let payload_value: Value = sonic_rs::from_slice(&decode(payload)?).ok()?;
+        if !header_value.is_object() || !payload_value.is_object() {
+            return None;
+        }
+        let signature = decode(signature)?;
+        Some(Jws {
+            signing_input: &text[..header.len() + 1 + payload.len()],
+            header: header_value,
+            payload: payload_value,
+            signature,
+        })
+    }
+
+    /// A string member of the header.
+    pub(crate) fn header_str(&self, name: &str) -> Option<&str> {
+        self.header.get(name).and_then(|v| v.as_str())
+    }
+
+    /// A string member of the payload.
+    pub(crate) fn claim_str(&self, name: &str) -> Option<&str> {
+        self.payload.get(name).and_then(|v| v.as_str())
+    }
+
+    /// An integer member of the payload (a NumericDate, RFC 7519 section 2, in whole seconds).
+    pub(crate) fn claim_u64(&self, name: &str) -> Option<u64> {
+        self.payload.get(name).and_then(|v| v.as_u64())
+    }
+
+    /// Whether the signature has the length `alg` defines (where it defines one).
+    pub(crate) fn signature_fits(&self, alg: Alg) -> bool {
+        alg.signature_len()
+            .is_none_or(|len| self.signature.len() == len)
+    }
+}

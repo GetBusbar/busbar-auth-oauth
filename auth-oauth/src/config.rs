@@ -9,6 +9,11 @@
 //! keys a 1.5.5 binding carried whatever its style (`token_url`, `token_uri`, `scope`, `subject`) are accepted on
 //! every style and dropped by `migrate` from a style that does not read them. Every other key a style does not read
 //! is refused.
+//!
+//! The other shape is an access-token verifier, `{verify: {issuer, jwks_url, jwks_ttl_secs?,
+//! max_response_bytes?}}` ([`AccessCfg`]): an instance that judges the OAuth access tokens one external authorization
+//! server issues (RFC 9068), sender-constrained ones (RFC 9449) included. It names no style, credential or
+//! settings. [`Instance`] is either.
 
 use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
 use busbar_plugin_abi::fail::{refused, Fail};
@@ -81,8 +86,44 @@ impl Style {
         Some(body)
     }
 
+    /// The JSON Schema of this style's binding `settings` (D_STYLE_SCHEMA): the keys the style reads, plus the 1.5.5
+    /// shared keys every style accepts (`migrate` drops those a style does not read). Any other key is refused.
+    pub(crate) const fn settings_schema(self) -> &'static str {
+        match self {
+            Style::JwtBearer => concat!(
+                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
+                r#""token_uri":{"type":["string","null"]},"scope":{"type":["string","null"]},"#,
+                r#""subject":{"type":["string","null"]},"token_url":{"type":["string","null"]},"#,
+                r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
+            ),
+            Style::ClientCredentials => concat!(
+                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
+                r#""token_url":{"type":["string","null"]},"scope":{"type":["string","null"]},"#,
+                r#""token_uri":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
+                r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
+            ),
+            Style::TokenExchange => concat!(
+                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
+                r#""token_url":{"type":["string","null"]},"resource":{"type":["string","null"]},"#,
+                r#""subject_token_type":{"type":["string","null"]},"token_uri":{"type":["string","null"]},"#,
+                r#""scope":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
+                r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
+            ),
+            Style::Connection => concat!(
+                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
+                r#""issuer":{"type":["string","null"]},"resource":{"type":["string","null"]},"#,
+                r#""client_id":{"type":["string","null"]},"redirect_uri":{"type":["string","null"]},"#,
+                r#""authorization_endpoint":{"type":["string","null"]},"token_endpoint":{"type":["string","null"]},"#,
+                r#""scopes":{"type":["array","null"],"items":{"type":"string"}},"#,
+                r#""token_url":{"type":["string","null"]},"token_uri":{"type":["string","null"]},"#,
+                r#""scope":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
+                r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
+            ),
+        }
+    }
+
     /// The settings keys the style reads.
-    const fn reads(self) -> &'static [&'static str] {
+    pub(crate) const fn reads(self) -> &'static [&'static str] {
         match self {
             Style::JwtBearer => &["token_uri", "scope", "subject", "max_response_bytes"],
             Style::ClientCredentials => &["token_url", "scope", "max_response_bytes"],
@@ -198,13 +239,142 @@ pub(crate) struct Bag {
     pub style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<SecretRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Settings>,
+    /// An access-token verifier's settings: present only on that shape, which names no style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifySettings>,
     /// Core's migration marker (LEGACY-KEYFILE-MARKER r2, IF r35 M-1): present only on the one migrating open,
     /// `{"legacy": [<pointer>…]}`, naming the secret slots that still carry their 1.5.5 value. `migrate::settle`
     /// reads it, refuses one this plugin cannot honour and never writes it back.
     #[serde(default, rename = "$migrated", skip_serializing)]
     pub migrated: Option<sonic_rs::Value>,
+}
+
+/// The wire form of an access-token verifier's `verify` member.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<u64>,
+}
+
+/// The default `jwks_ttl_secs`: how long a fetched key set serves before `refresh` fetches it again. One hour, the
+/// fleet's key-set lifetime (auth-oidc's `jwks_ttl_secs` default). A key the set does not name is KEYS_STALE and
+/// core refreshes then, whatever this says.
+pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3_600;
+
+/// The validated access-token verifier: the one authorization server whose tokens it judges and where its keys are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AccessCfg {
+    /// The issuer identifier a token's `iss` must equal exactly (RFC 9068 section 4).
+    pub issuer: String,
+    /// The authorization server's key set (RFC 8414 `jwks_uri`).
+    pub jwks_url: String,
+    /// When `refresh` runs again on its own.
+    pub jwks_ttl_secs: u64,
+    /// The cap on the key-set body.
+    pub max_response: u64,
+}
+
+impl AccessCfg {
+    /// The verifier a `{verify: {...}}` bag states.
+    ///
+    /// # Errors
+    /// `R_CONFIG` naming the field: a style, credential or settings beside `verify`, a blank `issuer`, a
+    /// `jwks_url` that is not an http(s) URL, a `jwks_ttl_secs` of 0, a `max_response_bytes` out of range.
+    pub(crate) fn from_bag(bag: &Bag) -> Result<AccessCfg, Fail> {
+        let Some(verify) = &bag.verify else {
+            return Err(config_refusal("verify: required"));
+        };
+        if bag.style.is_some() || bag.credential.is_some() || bag.settings.is_some() {
+            return Err(config_refusal(
+                "verify: an access-token verifier takes no style, credential or settings",
+            ));
+        }
+        let issuer = required_in("verify", &verify.issuer, "issuer")?.to_owned();
+        let jwks_url = required_in("verify", &verify.jwks_url, "jwks_url")?;
+        if !is_http_url(jwks_url) {
+            return Err(config_refusal(
+                "verify.jwks_url: must be an http or https URL",
+            ));
+        }
+        let jwks_ttl_secs = match verify.jwks_ttl_secs {
+            None => DEFAULT_JWKS_TTL_SECS,
+            Some(0) => return Err(config_refusal("verify.jwks_ttl_secs: must be at least 1")),
+            Some(n) => n,
+        };
+        let max_response = match verify.max_response_bytes {
+            None => DEFAULT_MAX_RESPONSE,
+            Some(n) if MAX_RESPONSE_RANGE.contains(&n) => n,
+            Some(_) => {
+                return Err(config_refusal(
+                    "verify.max_response_bytes: must be from 1024 to 1048576",
+                ));
+            }
+        };
+        Ok(AccessCfg {
+            issuer,
+            jwks_url: jwks_url.to_owned(),
+            jwks_ttl_secs,
+            max_response,
+        })
+    }
+}
+
+/// What one instance is: an outbound binding, or an access-token verifier.
+pub(crate) enum Instance {
+    /// `{style, credential, settings}`.
+    Outbound(Binding),
+    /// `{verify: {...}}`.
+    Verify(AccessCfg),
+}
+
+impl Instance {
+    /// Parses a settled bag (see `migrate::settle`).
+    pub(crate) fn parse(bag: &[u8]) -> Result<Instance, Fail> {
+        let bag: Bag = sonic_rs::from_slice(bag).map_err(|_| config_refusal(SHAPES))?;
+        Instance::from_bag(&bag)
+    }
+
+    pub(crate) fn from_bag(bag: &Bag) -> Result<Instance, Fail> {
+        if bag.verify.is_some() {
+            Ok(Instance::Verify(AccessCfg::from_bag(bag)?))
+        } else {
+            Ok(Instance::Outbound(Binding::from_bag(bag)?))
+        }
+    }
+
+    /// Every URL the config names, with the egress class of its dial: the token endpoints of a binding
+    /// ([`Binding::endpoints`], the class of a dial to an upstream data source) and a verifier's key set (a public
+    /// document of the authorization server, the open-web class).
+    pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
+        use busbar_plugin_abi::need::egress;
+        match self {
+            Instance::Outbound(binding) => binding
+                .endpoints()
+                .into_iter()
+                .map(|url| (url, egress::PROVIDER))
+                .collect(),
+            Instance::Verify(cfg) => vec![(cfg.jwks_url.as_str(), egress::OPEN_WEB)],
+        }
+    }
+}
+
+/// The refusal of a bag in neither shape.
+const SHAPES: &str = "config: expected {style, credential, settings} or {verify}";
+
+fn required_in<'a>(member: &str, value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
+    match value.as_deref() {
+        Some(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(config_refusal(format!("{member}.{key}: required"))),
+    }
 }
 
 /// A config refusal: `R_CONFIG`, the text names the field and never a value.
