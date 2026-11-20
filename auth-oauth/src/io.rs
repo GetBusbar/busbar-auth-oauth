@@ -65,6 +65,16 @@ pub(crate) trait Io: Sync {
     ) -> impl Future<Output = Result<TokenReply, NeedErr>> + Send;
 }
 
+/// The host as an access-token verifier's key fetch sees it: one GET of the authorization server's key set (the
+/// FETCH Need, egress class OPEN_WEB, the policy roots), in `open` and `refresh` only.
+pub(crate) trait KeysIo: Sync {
+    fn get(
+        &self,
+        url: &str,
+        max_body: u64,
+    ) -> impl Future<Output = Result<TokenReply, NeedErr>> + Send;
+}
+
 /// The production host.
 pub(crate) struct HostIo {
     host: &'static Host,
@@ -124,6 +134,31 @@ impl Io for HostIo {
             // The class of a dial to an upstream data source (core's generic providers library); core's guard
             // judges the destination.
             egress: egress::PROVIDER,
+        };
+        let fetched = need::fetch(&fetch).await?;
+        Ok(TokenReply {
+            status: fetched.status,
+            headers: fetched.headers,
+            body: fetched.body,
+        })
+    }
+}
+
+/// The request headers of a key-set fetch.
+const JSON_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/json")];
+
+impl KeysIo for HostIo {
+    async fn get(&self, url: &str, max_body: u64) -> Result<TokenReply, NeedErr> {
+        let fetch = Fetch {
+            method: "GET",
+            url,
+            headers: JSON_HEADERS,
+            body: &[],
+            max_body,
+            trust: TrustHandle::NONE,
+            cert: None,
+            // A public document of the authorization server; core's guard judges the destination.
+            egress: egress::OPEN_WEB,
         };
         let fetched = need::fetch(&fetch).await?;
         Ok(TokenReply {

@@ -23,7 +23,7 @@ use crate::io::Io;
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
 pub(crate) const ASSERTION_LIFETIME_S: u64 = 3_600;
 
-/// The `scope` of an assertion when the binding states none (the Vertex and GCP common case).
+/// The `scope` of an assertion when the binding states none: the Google Cloud service-account default.
 pub(crate) const DEFAULT_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
 /// The members of a service-account JSON this grant reads.

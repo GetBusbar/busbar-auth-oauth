@@ -10,7 +10,7 @@
 //! - an absent or `null` `settings` becomes `{}`;
 //! - a 1.5.5 shared key (`token_url`, `token_uri`, `scope`, `subject`: a 1.5.5 binding carried them whatever its
 //!   style) that the binding's style does not read is dropped, with one report line per key
-//!   (the Azure `oauth-client-credentials` template carries `token_url` and `scope`; a `jwt-bearer` binding takes
+//!   (an `oauth-client-credentials` binding reads `token_url` and `scope`; a `jwt-bearer` binding takes
 //!   `scope` and `subject`; every other style ignores them as it always did);
 //! - a key that is `null` is the same as absent.
 //!
@@ -32,7 +32,7 @@ use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
-use crate::config::{config_refusal, drop_unread, Bag, Binding, Settings, Style};
+use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style};
 use crate::io::Io;
 
 /// The report line of a converted 1.5.5 key-file credential. It never names the path.
@@ -77,7 +77,8 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
     // Core's marker is a fact about this open, never part of the canonical bag: it is dropped here. Dropping it is
     // not a change: core strips it from whatever it settles (an unchanged converting open settles as bound, #432).
     let marker = bag.migrated.take();
-    if bag.settings.is_none() {
+    // An access-token verifier names no settings; an outbound binding's absent settings are `{}`.
+    if bag.settings.is_none() && bag.verify.is_none() {
         bag.settings = Some(Default::default());
         changed = true;
     }
@@ -91,8 +92,9 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
             changed = true;
         }
     }
-    // The checks the style makes of its settings run on the converted bag, so a refusal names what is left.
-    Binding::from_bag(&bag)?;
+    // The checks the style (or the verifier) makes of its settings run on the converted bag, so a refusal names what
+    // is left.
+    Instance::from_bag(&bag)?;
     let legacy_credential = match &marker {
         Some(marker) => legacy_slots(marker, style)?,
         None => false,
