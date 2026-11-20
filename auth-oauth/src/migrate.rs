@@ -8,8 +8,8 @@
 //!
 //! The shapes handled:
 //! - an absent or `null` `settings` becomes `{}`;
-//! - a forwarded key (`token_url`, `token_uri`, `scope`, `subject`: core copies them from the 1.5.5 provider entry
-//!   into every binding's settings) that the binding's style does not read is dropped, with one report line per key
+//! - a 1.5.5 shared key (`token_url`, `token_uri`, `scope`, `subject`: a 1.5.5 binding carried them whatever its
+//!   style) that the binding's style does not read is dropped, with one report line per key
 //!   (the Azure `oauth-client-credentials` template carries `token_url` and `scope`; a `jwt-bearer` binding takes
 //!   `scope` and `subject`; every other style ignores them as it always did);
 //! - a key that is `null` is the same as absent.

@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Consumer shape and custody cases; Linux Q24 runs require the sanctioned jemalloc settings.
+
+use super::*;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[test]
+fn escaped_service_account_members_preserve_the_signed_request() {
+    let plain = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    let escaped = Script::new(
+        1_000,
+        r#"{"client_\u0065mail":"sa\u0040p.iam","private_\u006bey":"-----BEGIN PRIVATE KEY-----\n\u0041AEC\nAw==\n-----END PRIVATE KEY-----\n"}"#,
+    )
+    .reply(200, &[], OK_TOKEN);
+    mint_with(&plain, JWT, &Ask::default()).unwrap();
+    mint_with(&escaped, JWT, &Ask::default()).unwrap();
+    assert_eq!(
+        *escaped.signed.lock().unwrap(),
+        *plain.signed.lock().unwrap()
+    );
+    assert_eq!(escaped.posts(), plain.posts());
+}
+
+#[test]
+fn grant_decode_keeps_duplicate_null_and_complete_document_rules() {
+    for body in [
+        br#"{"access":"a","access":"b","expires_at":1}"#.as_slice(),
+        br#"{"access":"a","acc\u0065ss":"b","expires_at":1}"#,
+        br#"{"access":"a","refresh":null,"refresh":"later","expires_at":1}"#,
+        br#"{"access":"a","refresh":null,"refr\u0065sh":"later","expires_at":1}"#,
+        br#"{"access":"a","expires_at":18446744073709551616}"#,
+        br#"{"access":"a","expires_at":"1"}"#,
+        br#"{"access":"a","expires_at":1,"unknown":{"v":"bad\q"}}"#,
+        br#"{"access":"a","expires_at":1,"unknown":"\ud800"}"#,
+        br#"{"access":"a","expires_at":1} trailing"#,
+        b"{\"access\":\"a\",\"expires_at\":1,\"unknown\":\"\xff\"}",
+    ] {
+        assert!(Grant::decode(body).is_none());
+    }
+    let held = Grant::decode(
+        br#"{"access":"a\u0062","refresh":null,"expires_at":18446744073709551615,"scope":null,"unknown":[{"x":"\u0061"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(held.access.as_slice(), b"ab");
+    assert!(held.refresh.is_none());
+    assert_eq!(held.expires_at, u64::MAX);
+    assert!(held.scope.is_none());
+}
+
+#[test]
+fn token_decode_keeps_first_entry_even_after_null_and_checks_the_whole_body() {
+    for body in [
+        br#"{"access_token":"first","access_token":"second"}"#.as_slice(),
+        br#"{"access_token":"first","access_\u0074oken":"second"}"#,
+        br#"{"access_token":"first","token_type":null,"token_type":"mac"}"#,
+    ] {
+        assert_eq!(token::parse(body).unwrap().access.as_slice(), b"first");
+    }
+    for body in [
+        br#"{"access_token":null,"access_token":"second"}"#.as_slice(),
+        br#"{"access_token":null,"access_\u0074oken":"second"}"#,
+    ] {
+        assert_eq!(
+            fail_of(token::parse(body)).error(),
+            errors::EMPTY_ACCESS_TOKEN
+        );
+    }
+    for body in [
+        br#"{"access_token":"first","unknown":{"v":"bad\q"}}"#.as_slice(),
+        br#"{"access_token":"first","unknown":"\ud800"}"#,
+        br#"{"access_token":"first"} trailing"#,
+        b"{\"access_token\":\"first\",\"unknown\":\"\xff\"}",
+    ] {
+        assert_eq!(fail_of(token::parse(body)).error(), errors::MINT_FAILED);
+    }
+}
+
+#[test]
+fn ignored_grant_subtrees_keep_the_existing_typed_decoder_depth_policy() {
+    #[derive(serde::Deserialize)]
+    struct Previous {
+        access: String,
+        expires_at: u64,
+    }
+    for depth in [1, 64, 127, 128, 129, 256, 1_024] {
+        let body = format!(
+            "{{\"access\":\"a\",\"expires_at\":1,\"unknown\":{}0{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let previous = sonic_rs::from_slice::<Previous>(body.as_bytes());
+        assert_eq!(Grant::decode(body.as_bytes()).is_some(), previous.is_ok());
+        if let Ok(previous) = previous {
+            assert_eq!((previous.access.as_str(), previous.expires_at), ("a", 1));
+        }
+    }
+}
+
+#[test]
+fn token_response_keeps_the_original_native_document_numeric_and_depth_acceptance() {
+    for numeric in [
+        "0",
+        "-0",
+        "1e400",
+        "1e-400",
+        "18446744073709551616",
+        "0.12345678901234567890123456789",
+    ] {
+        let body = format!("{{\"access_token\":\"t\",\"unknown\":{numeric}}}");
+        assert_eq!(
+            token::parse(body.as_bytes()).is_ok(),
+            sonic_rs::from_slice::<sonic_rs::Value>(body.as_bytes()).is_ok(),
+            "native numeric acceptance for {numeric}"
+        );
+    }
+    for depth in [1, 64, 127, 128, 129, 256] {
+        let body = format!(
+            "{{\"access_token\":\"t\",\"unknown\":{}0{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        assert_eq!(
+            token::parse(body.as_bytes()).is_ok(),
+            sonic_rs::from_slice::<sonic_rs::Value>(body.as_bytes()).is_ok(),
+            "original native depth acceptance at {depth}"
+        );
+    }
+}
+
+#[test]
+fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
+    for (wire, expected) in [
+        ("1e3", 1_000),
+        ("1.9", 1),
+        ("-0", 0),
+        ("18446744073709551616", u64::MAX),
+        ("null", 0),
+        ("true", 0),
+        ("[]", 0),
+        ("{}", 0),
+        ("\" 7.5 \"", 7),
+    ] {
+        let body = format!(
+            r#"{{"access_token":"a\u0062","expires_in":{wire},"token_type":null,"token_type":"mac"}}"#
+        );
+        let token = token::parse(body.as_bytes()).unwrap();
+        assert_eq!(token.access.as_slice(), b"ab");
+        assert_eq!(token.expires_in, expected, "expires_in {wire}");
+    }
+    for body in [
+        br#"{"access_token":{},"access_token":"later"}"#.as_slice(),
+        br#"{"access_token":null,"access_\u0074oken":"later"}"#,
+    ] {
+        assert_eq!(
+            fail_of(token::parse(body)).error(),
+            errors::EMPTY_ACCESS_TOKEN
+        );
+    }
+    let token = token::parse(br#"{"access_token":"a","refresh_token":null,"refresh_token":"later","scope":null,"scope":"later"}"#).unwrap();
+    assert!(token.refresh.is_none());
+    assert!(token.scope.is_none());
+}
+
+#[cfg(target_os = "linux")]
+mod q24 {
+    use super::*;
+    use busbar_plugin_test::canary_scan::{WipeProof, CANARY_LEN, OFFSET, PAYLOAD_LEN};
+    use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+
+    fn document(proof: &WipeProof, escaped: bool, prefix: &[u8], suffix: &[u8]) -> SecureVec {
+        let mut credential = SecureVec::zeroed(PAYLOAD_LEN);
+        credential.fill(b'P');
+        proof.write_canary(&mut credential[OFFSET..OFFSET + CANARY_LEN]);
+        let mut input = SecureVec::new();
+        input.extend_from_slice(prefix);
+        if escaped {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for byte in credential.iter() {
+                input.extend_from_slice(br"\u00");
+                input.extend_from_slice(&[
+                    HEX[usize::from(*byte >> 4)],
+                    HEX[usize::from(*byte & 15)],
+                ]);
+            }
+        } else {
+            input.extend_from_slice(&credential);
+        }
+        input.extend_from_slice(suffix);
+        input
+    }
+
+    #[test]
+    fn grant_roundtrip_releases_plain_escaped_and_serialized_credential_copies() {
+        for escaped in [false, true] {
+            let proof = WipeProof::new_text();
+            {
+                let input = document(&proof, escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                let held = Grant::decode(&input).unwrap();
+                assert_eq!(held.access.len(), PAYLOAD_LEN);
+                let encoded = held.encode().unwrap();
+                std::hint::black_box(encoded.as_slice());
+            }
+            proof.assert_absent("OAuth grant decode and encode final-owner drop");
+        }
+    }
+
+    #[test]
+    fn malformed_later_grant_members_drop_decoder_scratch_and_error_excerpts() {
+        for suffix in [
+            br#"","expires_at":"wrong"}"#.as_slice(),
+            br#"","expires_at":1,"unknown":"bad\q"}"#,
+            br#"","expires_at":1,"access":"duplicate"}"#,
+            br#"","expires_at":1} trailing"#,
+        ] {
+            let proof = WipeProof::new_text();
+            {
+                let input = document(&proof, true, br#"{"access":""#, suffix);
+                assert!(Grant::decode(&input).is_none());
+            }
+            proof.assert_absent("OAuth escaped grant refusal after credential decode");
+        }
+    }
+
+    struct PendingPost(Arc<AtomicBool>);
+
+    impl Io for PendingPost {
+        fn now_s(&self) -> u64 {
+            1
+        }
+        fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
+            panic!("refresh must not sign")
+        }
+        fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
+            panic!("refresh must not draw random bytes")
+        }
+        fn sha256(&self, _: &[u8]) -> Result<[u8; 32], Fail> {
+            panic!("refresh must not hash")
+        }
+        async fn secret(&self, _: SecretHandle) -> Result<SecureVec, NeedErr> {
+            panic!("caller refresh must not resolve another secret")
+        }
+        async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+            self.0.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            std::hint::black_box(call.body);
+            panic!("pending refresh resumed")
+        }
+    }
+
+    #[test]
+    fn cancelling_pending_refresh_drops_decoded_grant_and_live_form() {
+        let proof = WipeProof::new_text();
+        let input = document(
+            &proof,
+            true,
+            br#"{"access":"public","refresh":""#,
+            br#"","expires_at":0}"#,
+        );
+        let reached = Arc::new(AtomicBool::new(false));
+        let io = PendingPost(reached.clone());
+        let binding = binding(CONNECTION);
+        let mut operation = Box::pin(async move {
+            let ask = Ask {
+                grant: Some(input),
+                ..Ask::default()
+            };
+            mint::outbound(&io, &binding, &ask).await
+        });
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert!(reached.load(Ordering::SeqCst));
+        drop(operation);
+        proof.assert_absent("OAuth pending refresh cancellation with decoded grant and form");
+    }
+
+    #[test]
+    fn ordinary_decoded_grant_copy_is_detected_by_the_same_scanner() {
+        let proof = WipeProof::new_text();
+        let raw = {
+            let input = document(&proof, true, br#"{"access":""#, br#"","expires_at":1}"#);
+            Grant::decode(&input).unwrap().access.as_slice().to_vec()
+        };
+        drop(std::hint::black_box(raw));
+        assert!(proof.canary_copies("OAuth unwiped final-owner negative control") > 0);
+    }
+
+    #[test]
+    fn native_token_success_drops_raw_decoded_and_final_credential_copies() {
+        for escaped in [false, true] {
+            let proof = WipeProof::new_text();
+            {
+                let body = document(
+                    &proof,
+                    escaped,
+                    br#"{"access_token":""#,
+                    br#"","token_type":"bEaReR"}"#,
+                );
+                let token = token::parse(&body).unwrap();
+                assert_eq!(token.access.len(), PAYLOAD_LEN);
+                std::hint::black_box(token.access.as_slice());
+            }
+            proof.assert_absent("OAuth native token success and final owner drop");
+        }
+    }
+
+    #[test]
+    fn native_token_late_failure_retains_only_the_sanitized_consumer_error() {
+        for suffix in [
+            br#"","unknown":"bad\q"}"#.as_slice(),
+            br#"","unknown":"\ud800"}"#,
+            br#""} trailing"#,
+            br#"","token_type":"mac"}"#,
+        ] {
+            let proof = WipeProof::new_text();
+            let (fail, text) = {
+                let body = document(&proof, true, br#"{"access_token":""#, suffix);
+                let fail = fail_of(token::parse(&body));
+                assert_eq!(fail.error(), errors::MINT_FAILED);
+                let text = fail.text().to_owned();
+                (fail, text)
+            };
+            proof.assert_absent("OAuth native token late refusal with retained Fail/text");
+            std::hint::black_box((&fail, &text));
+        }
+    }
+
+    struct ImmediateReply(Mutex<Option<TokenReply>>);
+
+    impl Io for ImmediateReply {
+        fn now_s(&self) -> u64 {
+            1
+        }
+        fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
+            panic!("error projection must not sign")
+        }
+        fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
+            panic!("error projection must not draw random bytes")
+        }
+        fn sha256(&self, _: &[u8]) -> Result<[u8; 32], Fail> {
+            panic!("error projection must not hash")
+        }
+        async fn secret(&self, _: SecretHandle) -> Result<SecureVec, NeedErr> {
+            panic!("error projection must not resolve another secret")
+        }
+        async fn post(&self, _: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+            Ok(self.0.lock().unwrap().take().unwrap())
+        }
+    }
+
+    #[test]
+    fn native_error_body_retains_no_unknown_credential_or_parse_excerpt() {
+        for suffix in [
+            br#"","error":"server_error"}"#.as_slice(),
+            br#"","late":"bad\q"}"#,
+        ] {
+            let proof = WipeProof::new_text();
+            let (fail, text) = {
+                let body = document(&proof, true, br#"{"private":""#, suffix);
+                let io = ImmediateReply(Mutex::new(Some(TokenReply {
+                    status: 503,
+                    headers: vec![],
+                    body,
+                })));
+                let result = block_on(token::exchange(
+                    &io,
+                    "https://idp.example/token",
+                    &Form::new(),
+                    1_048_576,
+                ));
+                let fail = match result {
+                    Err(token::Rejected::Fail(fail)) => fail,
+                    _ => panic!("503 must be a failed mint"),
+                };
+                assert_eq!(
+                    (fail.status(), fail.code()),
+                    (Status::FAILED, failed::F_UPSTREAM)
+                );
+                let text = fail.text().to_owned();
+                (fail, text)
+            };
+            proof.assert_absent("OAuth native error body with retained Fail/text");
+            std::hint::black_box((&fail, &text));
+        }
+    }
+}

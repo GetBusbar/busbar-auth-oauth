@@ -18,7 +18,7 @@ use busbar_plugin_test::FakeNeeds;
 const CLIENT: &[u8] = br#"{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}"#;
 
 /// A per-caller connection: a public client, no credential.
-const CONNECTION: &[u8] = br#"{"style":"oauth-connection","settings":{"issuer":"https://as.example","resource":"https://mcp.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}"#;
+const CONNECTION: &[u8] = br#"{"style":"oauth-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}"#;
 
 fn client_needs() -> FakeNeeds {
     let mut needs = FakeNeeds::new();
@@ -36,9 +36,9 @@ fn the_connection_image_passes_the_generic_auth_suite() {
     suites::auth(&PLUGIN, CONNECTION, FakeNeeds::new(), &[]);
 }
 
-/// A forwarded key the style does not read is dropped on `open` and the canonical bag is handed back.
+/// A 1.5.5 provider key the style does not read is dropped on `open` and the canonical bag is handed back.
 #[test]
-fn a_forwarded_key_the_style_does_not_read_is_dropped_and_handed_back() {
+fn a_legacy_provider_key_the_style_does_not_read_is_dropped_and_handed_back() {
     suites::migrate(
         &PLUGIN,
         br#"{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read","subject":"x","token_uri":"https://old.example/t"}}"#,
@@ -57,7 +57,7 @@ fn an_absent_settings_object_is_filled_in() {
         br#"{"style":"jwt-bearer","credential":{"env":"SA_KEY"}}"#,
         {
             let mut needs = FakeNeeds::new();
-            needs.secret("/credential", b"{}");
+            needs.secret("/credential", SERVICE_ACCOUNT);
             needs
         },
         MigrateExpect::Settled {
@@ -127,8 +127,9 @@ const LEGACY: &[&str] = &["/credential"];
 /// The one report line of a conversion. It never names the path.
 const KEY_FILE_NOTE: &str = "credential: a 1.5.5 key-file path became a file reference";
 
-/// A service account in the jwt-bearer shape (nothing here signs with it). KEY-BYTES marks its key material.
-const SERVICE_ACCOUNT: &[u8] = br#"{"type":"service_account","client_email":"sa@p.iam","private_key":"-----BEGIN PRIVATE KEY-----\nKEY-BYTES\n-----END PRIVATE KEY-----\n"}"#;
+/// A well-formed service account in the jwt-bearer shape (nothing here signs with it): its key body is the base64
+/// of KEY-BYTES, which marks its key material (`open` judges a key that does not base64-decode).
+const SERVICE_ACCOUNT: &[u8] = br#"{"type":"service_account","client_email":"sa@p.iam","private_key":"-----BEGIN PRIVATE KEY-----\nS0VZLUJZVEVT\n-----END PRIVATE KEY-----\n"}"#;
 
 /// Key-file contents that are not a service-account JSON (they do not start with `{`).
 const NOT_JSON_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nKEY-BYTES\n-----END PRIVATE KEY-----\n";
@@ -147,10 +148,12 @@ fn json_text(text: &str) -> String {
         .replace('\r', "\\r")
 }
 
-/// The converted bag: the binding with its credential a file reference to `path`, verbatim.
+/// The converted bag: the binding with its credential a file reference to `path`, verbatim, as core hands the
+/// settled CONFIG back: re-encoded by core's JSON, whose objects keep their members in key order (busbar
+/// dd39de9dbd, sonic-rs `sort_keys`).
 fn file_bag(path: &str) -> String {
     format!(
-        r#"{{"style":"jwt-bearer","credential":{{"file":"{}"}},"settings":{{}}}}"#,
+        r#"{{"credential":{{"file":"{}"}},"settings":{{}},"style":"jwt-bearer"}}"#,
         json_text(path)
     )
 }
@@ -167,9 +170,7 @@ enum Boot {
 /// What one open of `bag` answered: the settled CONFIG core writes back (None = nothing) and every line the plugin
 /// logged. Panics when the open is refused.
 fn open(bag: &[u8], resolved: &[u8], boot: Boot) -> (Option<String>, Vec<String>) {
-    let harness = Harness::admit(&PLUGIN, resolving(resolved))
-        .ok()
-        .expect("the image is admitted");
+    let harness = Harness::admit(&PLUGIN, resolving(resolved)).expect("the image is admitted");
     let opened = match boot {
         Boot::Marked => {
             harness.mark_legacy("jwt", LEGACY);
@@ -195,9 +196,7 @@ fn open(bag: &[u8], resolved: &[u8], boot: Boot) -> (Option<String>, Vec<String>
 
 /// The refusal of the marked converting open of `bag`, as its debug text.
 fn refused_marked_open(bag: &[u8], resolved: &[u8]) -> String {
-    let harness = Harness::admit(&PLUGIN, resolving(resolved))
-        .ok()
-        .expect("the image is admitted");
+    let harness = Harness::admit(&PLUGIN, resolving(resolved)).expect("the image is admitted");
     harness.mark_legacy("jwt", LEGACY);
     let Err(error) = harness.open_converting("jwt", bag) else {
         panic!("the binding opened: {}", String::from_utf8_lossy(bag));
@@ -214,7 +213,9 @@ fn assert_clean(config: &str) {
         "the marker reached the write-back: {config}"
     );
     assert!(
-        !config.contains("KEY-BYTES") && !config.contains("PRIVATE KEY"),
+        !config.contains("KEY-BYTES")
+            && !config.contains("S0VZLUJZVEVT")
+            && !config.contains("PRIVATE KEY"),
         "key bytes reached the write-back: {config}"
     );
 }
@@ -254,11 +255,18 @@ fn a_marked_1_5_5_key_file_path_becomes_a_file_reference() {
     );
 }
 
-/// The SDK migration suite over the same conversion: the settled CONFIG is the file reference, and it is a fixed
-/// point (reopened unmarked, it converts nothing).
+/// The same conversion is a fixed point: after the restart core binds the file reference and the file secret reads
+/// the key file's CONTENTS (not the 1.5.5 path text), so the reopened bag opens, converts nothing and answers no
+/// CONFIG. (The SDK migration suite's fixed-point case reopens with the path text still resolving, which `open`
+/// now refuses as not a service-account key, as 1.5.5 boot did; so the fixed point is driven here.)
 #[test]
-fn the_marked_conversion_passes_the_migration_suite() {
-    migrate_marked(b"/abs/key.json", Some(file_bag("/abs/key.json").as_bytes()));
+fn the_marked_conversion_is_a_fixed_point_once_the_restart_reads_the_file() {
+    let (converted, _) = open(JWT_1_5_5, b"/abs/key.json", Boot::Marked);
+    let converted = converted.expect("the converted bag is handed back");
+    assert_eq!(converted, file_bag("/abs/key.json"));
+    let (again, logs) = open(converted.as_bytes(), SERVICE_ACCOUNT, Boot::Stamped);
+    assert_eq!(again, None, "the converted bag is a fixed point");
+    assert!(logs.iter().all(|line| line != KEY_FILE_NOTE), "{logs:?}");
 }
 
 #[cfg(unix)]
@@ -334,28 +342,97 @@ fn a_marker_on_a_style_with_no_1_5_5_key_file_is_refused() {
     assert!(text.contains("$migrated"), "{text}");
 }
 
-/// PM ruling (security): an unmarked credential is never classified. A `{file:}` reference resolves to the key
-/// itself; contents that do not start with `{` are left for the mint to refuse, never rewritten.
-#[test]
-fn an_unmarked_file_reference_to_a_non_json_key_is_never_rewritten() {
-    let file_ref = file_bag("/abs/key.pem");
-    let (config, _) = open(file_ref.as_bytes(), NOT_JSON_KEY, Boot::Stamped);
-    assert_eq!(config, None, "nothing is answered back");
+/// The refusal of a stamped (unmarked) open of `bag` whose credential resolves to `resolved`, as its debug text:
+/// refused `R_CONFIG`, nothing settled, none of `marks` echoed, nothing logged as a conversion.
+fn refused_stamped_open(bag: &[u8], resolved: &[u8], marks: &[&str]) -> String {
+    let harness = Harness::admit(&PLUGIN, resolving(resolved)).expect("the image is admitted");
+    let Err(error) = harness.open("jwt", bag) else {
+        panic!("the binding opened: {}", String::from_utf8_lossy(bag));
+    };
+    assert_eq!(status_code(&error), Some(R_CONFIG), "{error:?}");
+    assert!(harness.settled("jwt").is_none(), "nothing is answered back");
+    let text = format!("{error:?}");
+    for mark in marks {
+        assert!(!text.contains(mark), "the credential is echoed: {text}");
+    }
+    assert!(
+        harness
+            .logs()
+            .iter()
+            .all(|line| line.message != KEY_FILE_NOTE),
+        "an unmarked credential is never converted"
+    );
+    text
 }
 
-/// An unmarked binding is never classified, whatever its credential resolves to.
+/// PM ruling (security): an unmarked credential is never classified. A `{file:}` reference resolves to the key
+/// itself; contents that are not a service-account JSON are never rewritten, and `open` refuses them (as 1.5.5
+/// refused them at boot), echoing none of them.
 #[test]
-fn an_unmarked_credential_that_reads_like_a_path_is_not_converted() {
+fn an_unmarked_file_reference_to_a_non_json_key_is_never_rewritten_and_is_refused_at_open() {
+    let file_ref = file_bag("/abs/key.pem");
+    let text = refused_stamped_open(file_ref.as_bytes(), NOT_JSON_KEY, &["KEY-BYTES"]);
+    assert!(text.contains("not a service-account key"), "{text}");
+}
+
+/// An unmarked binding is never classified, whatever its credential resolves to: a value that is not a
+/// service-account JSON is refused at open, never converted.
+#[test]
+fn an_unmarked_credential_that_reads_like_a_path_is_not_converted_and_is_refused_at_open() {
     for resolved in [&b"/abs/key.json"[..], b"not json", b""] {
-        let (config, logs) = open(JWT_1_5_5, resolved, Boot::Stamped);
-        assert_eq!(config, None, "{resolved:?}");
-        assert!(logs.iter().all(|line| line != KEY_FILE_NOTE), "{logs:?}");
+        let text = refused_stamped_open(JWT_1_5_5, resolved, &["/abs/key.json", "not json"]);
+        assert!(
+            text.contains("not a service-account key"),
+            "{resolved:?}: {text}"
+        );
+        assert!(
+            text.contains("api_key: {file: <path>}"),
+            "{resolved:?}: {text}"
+        );
     }
 }
 
 /// No other style is affected: an unmarked client credential that reads like a path is not converted.
 #[test]
 fn a_client_credentials_credential_is_never_converted() {
-    let (config, _) = open(CLIENT, b"/abs/key.json", Boot::Stamped);
+    let (config, _) = open(CLIENT, b"/abs/key.json:client-secret", Boot::Stamped);
     assert_eq!(config, None);
+}
+
+/// 1.5.5 refused a malformed provider credential at boot (`egress_auth::*::build`): `open` judges the credential
+/// as a mint reads it, so boot refuses it, naming the shape and echoing none of it; a well-formed one opens.
+#[test]
+fn open_refuses_a_credential_no_mint_could_use_without_echo() {
+    for (bag, resolved, want) in [
+        (
+            CLIENT,
+            &b"no-colon-SECRET-MARK"[..],
+            "client_id:client_secret",
+        ),
+        (CLIENT, b":SECRET-MARK", "client_id:client_secret"),
+        (CLIENT, b"SECRET-MARK:", "client_id:client_secret"),
+        (
+            JWT_1_5_5,
+            br#"{"client_email":"a@b","private_key":"SECRET-MARK"}"#,
+            "private_key does not base64-decode",
+        ),
+        (
+            JWT_1_5_5,
+            br#"{"client_email":"","private_key":"AAEC"}"#,
+            "names no client_email",
+        ),
+        (
+            JWT_1_5_5,
+            b"client-id:SECRET-MARK",
+            "not a service-account key",
+        ),
+    ] {
+        let text = refused_stamped_open(bag, resolved, &["SECRET-MARK"]);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert_eq!(
+        open(CLIENT, b"client:secret:with:colons", Boot::Stamped).0,
+        None
+    );
+    assert_eq!(open(JWT_1_5_5, SERVICE_ACCOUNT, Boot::Stamped).0, None);
 }
