@@ -47,14 +47,14 @@ fn every_style_states_its_settings_schema() {
             .and_then(|p| p.as_object())
             .unwrap();
         let mut named: Vec<&str> = properties.iter().map(|(k, _)| k).collect();
-        named.sort_unstable();
+        named.sort();
         let mut want: Vec<&str> = style.reads().to_vec();
         for key in crate::config::LEGACY_SHARED_KEYS {
             if !want.contains(key) {
                 want.push(*key);
             }
         }
-        want.sort_unstable();
+        want.sort();
         assert_eq!(named, want, "{}", style.word());
     }
 }
