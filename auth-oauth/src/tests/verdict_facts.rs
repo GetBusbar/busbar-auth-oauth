@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The verdict facts of an external access token (E01: VF_AUDIENCE, VF_BOUND, VF_LIVE_UNTIL), judged by an
+//! access-token verifier over keys it holds: real ES256 keys (the authorization server's and the client's DPoP key)
+//! signed and checked with the house crypto library, standing in for the host's `verify`.
+//!
+//! A sender-constrained token (RFC 9449) answers VF_BOUND only with a valid proof; the same token with no proof, or
+//! a proof for another URL, key or token, is refused, never admitted without the fact. An audience is answered as
+//! the opaque text the token carries.
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    EcdsaKeyPair, KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+    ECDSA_P256_SHA256_FIXED_SIGNING,
+};
+use busbar_plugin_abi::auth::{self as kind, tag as atag, ReplayRec};
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
+use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Records, Reply};
+use busbar_plugin_abi::types::Status;
+
+use super::{b64url, fail_of, sha256};
+use crate::access::{self, Live, Request, Resource, Verdict};
+use crate::config::{AccessCfg, Instance};
+use crate::jwks::JwkSet;
+use crate::migrate;
+
+const NOW: u64 = 1_700_000_000;
+const ISSUER: &str = "https://as.example";
+const AUDIENCE: &str = "https://rs.example/api";
+const VERIFIER: &str =
+    r#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}"#;
+
+/// The host's signature check and digest, done by the house crypto library (ES256 only: the keys here are P-256).
+struct TestCrypto;
+
+impl access::Crypto for TestCrypto {
+    fn verify(
+        &self,
+        sig: Sig,
+        key: Key<'_>,
+        msg: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CryptoErr> {
+        match (sig, key) {
+            (Sig::Es256, Key::EcPoint(point)) => {
+                Ok(UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+                    .verify(msg, signature)
+                    .is_ok())
+            }
+            _ => Err(CryptoErr::Unavailable),
+        }
+    }
+
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
+        Ok(sha256(data))
+    }
+}
+
+/// One P-256 key pair, generated per test.
+struct Signer {
+    pair: EcdsaKeyPair,
+}
+
+impl Signer {
+    fn new() -> Signer {
+        Signer {
+            pair: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap(),
+        }
+    }
+
+    /// The public point's coordinates, base64url.
+    fn xy(&self) -> (String, String) {
+        let point = self.pair.public_key().as_ref();
+        assert_eq!(point.len(), 65);
+        (b64url(&point[1..33]), b64url(&point[33..65]))
+    }
+
+    fn jwk(&self) -> String {
+        let (x, y) = self.xy();
+        format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}"}}"#)
+    }
+
+    /// RFC 7638: SHA-256 of the required members in lexicographic order.
+    fn thumbprint(&self) -> String {
+        let (x, y) = self.xy();
+        b64url(&sha256(
+            format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#).as_bytes(),
+        ))
+    }
+
+    fn jws(&self, header: &str, payload: &str) -> String {
+        let input = format!(
+            "{}.{}",
+            b64url(header.as_bytes()),
+            b64url(payload.as_bytes())
+        );
+        let signature = self
+            .pair
+            .sign(&SystemRandom::new(), input.as_bytes())
+            .unwrap();
+        format!("{input}.{}", b64url(signature.as_ref()))
+    }
+}
+
+/// The authorization server's key set holding `signer` under kid `as-1`.
+fn key_set(signer: &Signer) -> JwkSet {
+    let (x, y) = signer.xy();
+    let body = format!(
+        r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"as-1","use":"sig","alg":"ES256","x":"{x}","y":"{y}"}}]}}"#
+    );
+    JwkSet::parse(body.as_bytes()).unwrap()
+}
+
+/// A verifier opened from its config, holding `signer`'s key set.
+fn verifier(signer: &Signer) -> Resource {
+    let Instance::Verify(cfg) =
+        Instance::parse(migrate::settle(VERIFIER.as_bytes()).unwrap().bag()).unwrap()
+    else {
+        panic!("a {{verify}} bag opens a verifier");
+    };
+    let resource = Resource::new(cfg);
+    resource.hold_keys(key_set(signer));
+    resource
+}
+
+/// An RFC 9068 access token from `issuer`, its `aud` the JSON `aud`, bound to `jkt` when one is given.
+fn token(issuer: &Signer, aud: &str, jkt: Option<&str>) -> String {
+    let cnf = jkt
+        .map(|j| format!(r#","cnf":{{"jkt":"{j}"}}"#))
+        .unwrap_or_default();
+    issuer.jws(
+        r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"user-1","client_id":"client-1","aud":{aud},"exp":{},"iat":{},"jti":"t-1","scope":"read write"{cnf}}}"#,
+            NOW + 600,
+            NOW - 10
+        ),
+    )
+}
+
+/// A DPoP proof by `client` for `htm` `htu`, over `token` (its `ath`).
+fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
+    let ath = b64url(&sha256(token.as_bytes()));
+    client.jws(
+        &format!(
+            r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{}}}"#,
+            client.jwk()
+        ),
+        &format!(r#"{{"jti":"p-1","htm":"{htm}","htu":"{htu}","iat":{NOW},"ath":"{ath}"}}"#),
+    )
+}
+
+/// A GET of `https://rs.example/api/items` carrying `headers`.
+fn request<'r>(headers: &'r [(&'r str, String)]) -> Request<'r> {
+    Request {
+        method: "GET",
+        authority: "rs.example",
+        path: "/api/items",
+        headers: headers.iter().map(|(n, v)| (*n, v.as_bytes())).collect(),
+        now_s: NOW,
+    }
+}
+
+fn judge(resource: &Resource, headers: &[(&str, String)]) -> Verdict {
+    resource.judge(&TestCrypto, &request(headers)).unwrap()
+}
+
+fn live(verdict: Verdict) -> Live {
+    match verdict {
+        Verdict::Live(live) => live,
+        other => panic!("expected a live token, got {other:?}"),
+    }
+}
+
+fn refused_bad(verdict: Verdict) -> String {
+    match verdict {
+        Verdict::Refused { code, why } => {
+            assert_eq!(code, kind::BAD_CREDENTIAL, "{why}");
+            why
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// What a live answer writes: its facts (key, value), its text facts (key, text) and its replay claims (ttl, key).
+fn answer_of(live: &Live) -> (Vec<(u32, u64)>, Vec<(u32, String)>, Vec<(u64, String)>) {
+    let mut reply = Reply::new();
+    live.write(&mut reply).unwrap();
+    let (mut facts, mut texts, mut replays) = (Vec::new(), Vec::new(), Vec::new());
+    for rec in Records::new(reply.as_bytes()) {
+        let rec = rec.unwrap();
+        match rec.tag {
+            tag::FACT => {
+                let fact: FactRec = rec.pod().unwrap();
+                facts.push((fact.key, fact.value));
+            }
+            tag::FACT_TEXT => {
+                let (fact, text): (FactTextRec, &[u8]) = rec.pod_tail().unwrap();
+                texts.push((fact.key, String::from_utf8(text.to_vec()).unwrap()));
+            }
+            atag::REPLAY => {
+                let (claim, key): (ReplayRec, &[u8]) = rec.pod_tail().unwrap();
+                replays.push((claim.ttl_s, String::from_utf8(key.to_vec()).unwrap()));
+            }
+            _ => {}
+        }
+    }
+    (facts, texts, replays)
+}
+
+#[test]
+fn a_bound_token_with_a_valid_proof_answers_vf_bound() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let token = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let headers = [
+        ("authorization", format!("DPoP {token}")),
+        (
+            "dpop",
+            proof(&client, "GET", "https://rs.example/api/items", &token),
+        ),
+    ];
+    let live = live(judge(&resource, &headers));
+    assert_eq!(live.subject, "user-1");
+    assert_eq!(live.client_id.as_deref(), Some("client-1"));
+    let (facts, texts, replays) = answer_of(&live);
+    assert!(facts.contains(&(kind::VF_BOUND, 1)), "{facts:?}");
+    assert!(
+        facts.contains(&(kind::VF_LIVE_UNTIL, NOW + 600)),
+        "{facts:?}"
+    );
+    assert_eq!(texts, vec![(kind::VF_AUDIENCE, AUDIENCE.to_owned())]);
+    // The proof's jti is single use, claimed under its key for as long as the proof would still pass.
+    assert_eq!(
+        replays,
+        vec![(
+            access::MAX_PROOF_AGE_S,
+            format!("dpop/{}/p-1", client.thumbprint())
+        )]
+    );
+}
+
+#[test]
+fn the_bound_token_with_no_proof_is_refused() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let token = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    // Under DPoP with no proof, and presented as a plain bearer: both refused, neither admitted without VF_BOUND.
+    let why = refused_bad(judge(
+        &resource,
+        &[("authorization", format!("DPoP {token}"))],
+    ));
+    assert!(why.contains("without a DPoP proof"), "{why}");
+    let why = refused_bad(judge(
+        &resource,
+        &[("authorization", format!("Bearer {token}"))],
+    ));
+    assert!(why.contains("as a bearer"), "{why}");
+    // Two proofs: which one is meant is not decidable.
+    let one = proof(&client, "GET", "https://rs.example/api/items", &token);
+    refused_bad(judge(
+        &resource,
+        &[
+            ("authorization", format!("DPoP {token}")),
+            ("dpop", one.clone()),
+            ("dpop", one),
+        ],
+    ));
+}
+
+#[test]
+fn a_proof_for_another_url_method_key_or_token_is_refused() {
+    let (issuer, client, other) = (Signer::new(), Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let token = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let other_token = self::token(&issuer, &format!(r#""{AUDIENCE}""#), None);
+    for (proof, words) in [
+        (
+            proof(&client, "GET", "https://rs.example/api/other", &token),
+            "htu",
+        ),
+        (
+            proof(&client, "GET", "http://rs.example/api/items", &token),
+            "htu",
+        ),
+        (
+            proof(&client, "POST", "https://rs.example/api/items", &token),
+            "htm",
+        ),
+        (
+            proof(&other, "GET", "https://rs.example/api/items", &token),
+            "bound to",
+        ),
+        (
+            proof(&client, "GET", "https://rs.example/api/items", &other_token),
+            "ath",
+        ),
+    ] {
+        let headers = [("authorization", format!("DPoP {token}")), ("dpop", proof)];
+        let why = refused_bad(judge(&resource, &headers));
+        assert!(why.contains(words), "{words}: {why}");
+    }
+    // A proof whose signature is not its key's.
+    let good = proof(&client, "GET", "https://rs.example/api/items", &token);
+    let (head, _) = good.rsplit_once('.').unwrap();
+    let forged = format!("{head}.{}", b64url(&[7u8; 64]));
+    let why = refused_bad(judge(
+        &resource,
+        &[("authorization", format!("DPoP {token}")), ("dpop", forged)],
+    ));
+    assert!(why.contains("signature"), "{why}");
+    // The query is no part of htu: a proof for the same URL matches.
+    let with_query = proof(
+        &client,
+        "GET",
+        "https://RS.example:443/api/items?x=1",
+        &token,
+    );
+    live(judge(
+        &resource,
+        &[
+            ("authorization", format!("DPoP {token}")),
+            ("dpop", with_query),
+        ],
+    ));
+}
+
+#[test]
+fn an_audience_is_answered_as_opaque_text() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    // Not a URL, not normalised, not compared: core compares it with the route's configured audience.
+    for (aud, want) in [
+        (
+            r#""urn:example:Resource A/ x""#,
+            Some("urn:example:Resource A/ x"),
+        ),
+        (
+            r#"["HTTPS://RS.EXAMPLE/API/"]"#,
+            Some("HTTPS://RS.EXAMPLE/API/"),
+        ),
+        (r#"["https://a.example","https://b.example"]"#, None),
+    ] {
+        let token = token(&issuer, aud, None);
+        let live = live(judge(
+            &resource,
+            &[("authorization", format!("Bearer {token}"))],
+        ));
+        assert_eq!(live.audience.as_deref(), want, "{aud}");
+        let (facts, texts, replays) = answer_of(&live);
+        assert_eq!(
+            texts,
+            want.map(|w| vec![(kind::VF_AUDIENCE, w.to_owned())])
+                .unwrap_or_default()
+        );
+        // An unbound token is never stated bound and claims no replay.
+        assert!(
+            !facts.iter().any(|(k, _)| *k == kind::VF_BOUND),
+            "{facts:?}"
+        );
+        assert!(replays.is_empty());
+    }
+    // RFC 9068 makes aud required.
+    let token = token(&issuer, "[]", None);
+    refused_bad(judge(
+        &resource,
+        &[("authorization", format!("Bearer {token}"))],
+    ));
+}
+
+#[test]
+fn an_unbound_token_under_dpop_and_an_unverifiable_confirmation_are_refused() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let unbound = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
+    let headers = [
+        ("authorization", format!("DPoP {unbound}")),
+        (
+            "dpop",
+            proof(&client, "GET", "https://rs.example/api/items", &unbound),
+        ),
+    ];
+    refused_bad(judge(&resource, &headers));
+    let mtls = issuer.jws(
+        r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"u","aud":"{AUDIENCE}","exp":{},"cnf":{{"x5t#S256":"abc"}}}}"#,
+            NOW + 60
+        ),
+    );
+    let why = refused_bad(judge(
+        &resource,
+        &[("authorization", format!("Bearer {mtls}"))],
+    ));
+    assert!(why.contains("confirmation"), "{why}");
+}
+
+#[test]
+fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_refused() {
+    let (issuer, stranger) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    // Not a JWT, and a JWT of another issuer: the next instance in the chain may own them.
+    for credential in ["opaque-token".to_owned(), {
+        stranger.jws(
+            r#"{"typ":"at+jwt","alg":"ES256"}"#,
+            &format!(
+                r#"{{"iss":"https://other.example","sub":"u","aud":"a","exp":{}}}"#,
+                NOW + 60
+            ),
+        )
+    }] {
+        let verdict = judge(
+            &resource,
+            &[("authorization", format!("Bearer {credential}"))],
+        );
+        assert!(matches!(verdict, Verdict::NotMine(_)), "{verdict:?}");
+    }
+    assert!(matches!(judge(&resource, &[]), Verdict::NotMine(_)));
+    // This issuer, a key id the held set does not name: core refreshes once and asks again.
+    let rotated = stranger.jws(
+        r#"{"typ":"at+jwt","alg":"ES256","kid":"as-2"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"u","aud":"a","exp":{}}}"#,
+            NOW + 60
+        ),
+    );
+    assert_eq!(
+        judge(&resource, &[("authorization", format!("Bearer {rotated}"))]),
+        Verdict::KeysStale
+    );
+    // This issuer's key, but signed by another: refused.
+    let forged = stranger.jws(
+        r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"u","aud":"a","exp":{}}}"#,
+            NOW + 60
+        ),
+    );
+    refused_bad(judge(
+        &resource,
+        &[("authorization", format!("Bearer {forged}"))],
+    ));
+    // Not an access token (RFC 9068 typ).
+    let id_token = issuer.jws(
+        r#"{"typ":"JWT","alg":"ES256","kid":"as-1"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"u","aud":"a","exp":{}}}"#,
+            NOW + 60
+        ),
+    );
+    refused_bad(judge(
+        &resource,
+        &[("authorization", format!("Bearer {id_token}"))],
+    ));
+    let expired = issuer.jws(
+        r#"{"typ":"application/at+jwt","alg":"ES256","kid":"as-1"}"#,
+        &format!(r#"{{"iss":"{ISSUER}","sub":"u","aud":"a","exp":{NOW}}}"#),
+    );
+    assert!(matches!(
+        judge(&resource, &[("authorization", format!("Bearer {expired}"))]),
+        Verdict::Refused {
+            code: kind::EXPIRED,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_verifier_with_no_key_set_yet_fails_and_never_admits() {
+    let issuer = Signer::new();
+    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
+        panic!("a verifier");
+    };
+    let resource = Resource::new(cfg);
+    let token = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
+    let fail = fail_of(resource.judge(
+        &TestCrypto,
+        &request(&[("authorization", format!("Bearer {token}"))]),
+    ));
+    assert_eq!(fail.status(), Status::FAILED);
+}
+
+#[test]
+fn the_verifier_config_is_its_own_shape() {
+    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
+        panic!("a verifier");
+    };
+    assert_eq!(
+        cfg,
+        AccessCfg {
+            issuer: ISSUER.to_owned(),
+            jwks_url: "https://as.example/jwks".to_owned(),
+            jwks_ttl_secs: crate::config::DEFAULT_JWKS_TTL_SECS,
+            max_response: crate::config::DEFAULT_MAX_RESPONSE,
+        }
+    );
+    // The settled bag is unchanged: a verifier names no settings, so none is filled in.
+    let settled = migrate::settle(VERIFIER.as_bytes()).unwrap();
+    assert!(!settled.changed);
+    for bad in [
+        r#"{"style":"oauth-client-credentials","verify":{"issuer":"i","jwks_url":"https://as.example/k"}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k"},"settings":{}}"#,
+        r#"{"verify":{"jwks_url":"https://as.example/k"}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"ftp://as.example/k"}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","jwks_ttl_secs":0}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","audience":"x"}}"#,
+    ] {
+        let fail = fail_of(migrate::settle(bad.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{bad}"
+        );
+    }
+}
