@@ -4,17 +4,29 @@
 //! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `oauth-connection`
 //! instance, a public PKCE client.
 //!
-//! BEGIN answers REDIRECT (the `authorization_endpoint` with `response_type=code`, `client_id`, `redirect_uri`,
-//! `scope`, `state`, `code_challenge` + `code_challenge_method=S256`, `resource`) and STATE = (issuer, resource).
-//! COMPLETE checks the RFC 9207 `iss` against the configured issuer, FETCHes the token endpoint
-//! (`grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`, `resource`) and answers
-//! GRANT: this plugin's own encoding of (access token, refresh token, expiry, scope), opaque to core.
+//! BEGIN mints the PKCE pair (RFC 7636): 32 bytes from the host DRBG (`random`) are the `code_verifier`, base64url
+//! without padding (43 characters, section 4.1), and the `code_challenge` is base64url-no-pad of its SHA-256 through
+//! the host `digest` (S256, section 4.2). A DRBG failure is FAILED; there is no fallback. BEGIN answers REDIRECT (the
+//! `authorization_endpoint` with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`,
+//! `code_challenge` + `code_challenge_method=S256`, `resource`) and STATE = (issuer, resource, verifier).
+//! COMPLETE takes the verifier only from STATE, checks the RFC 9207 `iss` against the configured issuer, FETCHes the
+//! token endpoint (`grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`,
+//! `resource`) and answers GRANT: this plugin's own encoding of (access token, refresh token, expiry, scope), opaque
+//! to core.
 //!
-//! Core mints the PKCE pair, the state key and the nonce (round 22): this plugin draws no random bytes and
-//! computes no digest, so it cannot hold a verifier or a challenge of its own. STATE carries neither.
+//! Core mints the state key and the nonce and keeps STATE in a sealed server-side row, so the verifier never
+//! reaches the user agent (E01 phase 2). Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired) are never read.
+//!
+//! **STATE layout.** One JSON object with exactly the named members `issuer`, `resource` and `verifier` (all
+//! strings; `verifier` is the 43-character base64url code_verifier). JSON members are self-delimiting and named, so
+//! no value can run into another; a duplicate or missing member, a verifier of another length or alphabet, or bytes
+//! that are not this object are REFUSED SECURITY_CHECK at COMPLETE. The encoded STATE and its decode arena are held
+//! in the shared guarded byte owner, wiped on drop.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::records::{Full, Records, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
@@ -44,16 +56,16 @@ struct WireRef<'a> {
     scope: Option<&'a str>,
 }
 
-/// The encoded grant, owned.
+/// The encoded grant, borrowed from guarded input and the shared decoder's guarded arena.
 #[derive(Deserialize)]
-struct Wire {
-    #[serde(deserialize_with = "crate::io::secret_json")]
-    access: SecureVec,
-    #[serde(default, deserialize_with = "crate::io::optional_secret_json")]
-    refresh: Option<SecureVec>,
+struct Wire<'a> {
+    #[serde(borrow)]
+    access: &'a str,
+    #[serde(default, borrow)]
+    refresh: Option<&'a str>,
     expires_at: u64,
-    #[serde(default)]
-    scope: Option<String>,
+    #[serde(default, borrow)]
+    scope: Option<&'a str>,
 }
 
 impl Grant {
@@ -65,36 +77,69 @@ impl Grant {
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
         };
-        // sonic-rs requires WriteExt rather than std::io::Write. Keep the existing serializer
-        // until its shared guarded sink is available; adopting the result does not wipe its scratch.
-        sonic_rs::to_vec(&wire).map(SecureVec::from).map_err(|_| {
+        let mut encoded = SecureVec::new();
+        sonic_rs::to_writer_io(&mut encoded, &wire).map_err(|_| {
             Fail::failed_because(
                 busbar_plugin_abi::fail::failed::F_INTERNAL,
                 "the grant could not be encoded",
             )
-        })
+        })?;
+        Ok(encoded)
     }
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
-        let wire: Wire = sonic_rs::from_slice(bytes).ok()?;
+        let mut decoded = SecureVec::zeroed(bytes.len());
+        let wire: Wire<'_> = sonic_rs::from_slice_borrowed(bytes, &mut decoded).ok()?;
         if wire.access.is_empty() {
             return None;
         }
         Some(Grant {
-            access: wire.access,
-            refresh: wire.refresh.filter(|r| !r.is_empty()),
+            access: SecureVec::from(wire.access.as_bytes()),
+            refresh: wire
+                .refresh
+                .filter(|r| !r.is_empty())
+                .map(|r| SecureVec::from(r.as_bytes())),
             expires_at: wire.expires_at,
-            scope: wire.scope,
+            scope: wire.scope.map(str::to_owned),
         })
     }
 }
 
-/// STATE: what `login` needs of BEGIN at COMPLETE besides core's own values.
+/// The random bytes one code_verifier draws (RFC 7636 section 4.1: 32 octets).
+const VERIFIER_BYTES: usize = 32;
+/// The code_verifier's length: base64url without padding of [`VERIFIER_BYTES`].
+const VERIFIER_LEN: usize = 43;
+
+/// STATE: what `login` needs of BEGIN at COMPLETE besides core's own values (the layout is in the module docs).
+/// Borrowed for both directions: encoded from BEGIN's values, decoded from guarded input into a guarded arena.
 #[derive(Serialize, Deserialize)]
-struct State {
-    issuer: String,
-    resource: String,
+#[serde(deny_unknown_fields)]
+struct State<'a> {
+    #[serde(borrow)]
+    issuer: &'a str,
+    #[serde(borrow)]
+    resource: &'a str,
+    #[serde(borrow)]
+    verifier: &'a str,
+}
+
+impl State<'_> {
+    /// The STATE core seals.
+    fn encode(&self) -> Result<SecureVec, Fail> {
+        let mut encoded = SecureVec::new();
+        sonic_rs::to_writer_io(&mut encoded, self)
+            .map_err(|_| internal("the login state could not be encoded"))?;
+        Ok(encoded)
+    }
+}
+
+/// A code_verifier this plugin minted: exactly [`VERIFIER_LEN`] base64url characters.
+fn is_verifier(text: &str) -> bool {
+    text.len() == VERIFIER_LEN
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// BEGIN's inputs.
@@ -102,7 +147,6 @@ pub(crate) struct Begin {
     connect: bool,
     redirect_uri: Option<String>,
     state_key: Option<String>,
-    code_challenge: Option<String>,
     scope: Option<String>,
 }
 
@@ -110,9 +154,8 @@ pub(crate) struct Begin {
 pub(crate) struct Complete {
     connect: bool,
     callback_query: Option<SecureVec>,
-    state: Option<Vec<u8>>,
+    state: Option<SecureVec>,
     redirect_uri: Option<String>,
-    code_verifier: Option<SecureVec>,
 }
 
 /// One login step's input.
@@ -128,7 +171,6 @@ impl LoginIn {
             connect: false,
             redirect_uri: None,
             state_key: None,
-            code_challenge: None,
             scope: None,
         };
         let mut complete = Complete {
@@ -136,7 +178,6 @@ impl LoginIn {
             callback_query: None,
             state: None,
             redirect_uri: None,
-            code_verifier: None,
         };
         let text = |rec: &busbar_plugin_abi::records::Rec<'_>| -> Result<String, Fail> {
             Ok(rec.text()?.to_owned())
@@ -154,15 +195,13 @@ impl LoginIn {
                     begin.redirect_uri = Some(uri);
                 }
                 atag::L_STATE_KEY => begin.state_key = Some(text(&rec)?),
-                atag::L_CODE_CHALLENGE => begin.code_challenge = Some(text(&rec)?),
                 atag::L_SCOPE => begin.scope = Some(text(&rec)?),
                 atag::L_CALLBACK_QUERY => {
                     complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
                 }
-                atag::L_STATE => complete.state = Some(rec.body.to_vec()),
-                atag::L_CODE_VERIFIER => {
-                    complete.code_verifier = Some(SecureVec::from(rec.text()?.as_bytes()));
-                }
+                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
+                // Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, still sent until phase 2) fall here:
+                // this plugin mints its own PKCE pair and never reads them.
                 _ => {}
             }
         }
@@ -179,8 +218,8 @@ impl LoginIn {
 
 /// What `login` answers.
 pub(crate) enum LoginAnswer {
-    /// BEGIN: the authorization URL and the STATE core stores.
-    Redirect { url: String, state: Vec<u8> },
+    /// BEGIN: the authorization URL and the STATE core seals (it holds the code_verifier, so it is guarded).
+    Redirect { url: String, state: SecureVec },
     /// COMPLETE: the caller's grant.
     Grant(SecureVec),
 }
@@ -204,7 +243,7 @@ pub(crate) async fn login<I: Io>(
     step: LoginIn,
 ) -> Result<LoginAnswer, Fail> {
     match step {
-        LoginIn::Begin(input) => begin(conn, &input),
+        LoginIn::Begin(input) => begin(io, conn, &input),
         LoginIn::Complete(input) => complete(io, conn, input).await,
     }
 }
@@ -224,7 +263,28 @@ fn security(what: &'static str) -> Fail {
     Fail::refused_because(kind::SECURITY_CHECK, what)
 }
 
-fn begin(conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
+fn internal(what: &'static str) -> Fail {
+    Fail::failed_because(failed::F_INTERNAL, what)
+}
+
+/// A fresh code_verifier (RFC 7636 section 4.1): [`VERIFIER_BYTES`] from the host DRBG, base64url without padding.
+/// A DRBG failure is the host's FAILED; nothing is drawn any other way.
+fn new_verifier<I: Io>(io: &I) -> Result<SecureVec, Fail> {
+    let mut drawn = SecureVec::zeroed(VERIFIER_BYTES);
+    io.random(&mut drawn)?;
+    let mut verifier = SecureVec::zeroed(VERIFIER_LEN);
+    match URL_SAFE_NO_PAD.encode_slice(drawn.as_slice(), &mut verifier) {
+        Ok(VERIFIER_LEN) => Ok(verifier),
+        _ => Err(internal("the code verifier could not be encoded")),
+    }
+}
+
+/// The S256 code_challenge of `verifier` (RFC 7636 section 4.2): base64url-no-pad of SHA-256, hashed by the host.
+fn challenge_of<I: Io>(io: &I, verifier: &[u8]) -> Result<String, Fail> {
+    Ok(URL_SAFE_NO_PAD.encode(io.sha256(verifier)?))
+}
+
+fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
     if !input.connect {
         return Err(only_connect());
     }
@@ -236,10 +296,8 @@ fn begin(conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
         .state_key
         .as_deref()
         .ok_or_else(|| missing("the login carries no L_STATE_KEY"))?;
-    let challenge = input
-        .code_challenge
-        .as_deref()
-        .ok_or_else(|| missing("the login carries no L_CODE_CHALLENGE"))?;
+    let verifier = new_verifier(io)?;
+    let challenge = challenge_of(io, &verifier)?;
     let scope = match input.scope.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(s) => Some(s.to_owned()),
         None if conn.scopes.is_empty() => None,
@@ -251,20 +309,16 @@ fn begin(conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
         .pair("redirect_uri", redirect_uri)
         .pair_opt("scope", scope.as_deref())
         .pair("state", state_key)
-        .pair("code_challenge", challenge)
+        .pair("code_challenge", &challenge)
         .pair("code_challenge_method", "S256")
         .pair("resource", &conn.resource)
         .into_query();
-    let state = sonic_rs::to_vec(&State {
-        issuer: conn.issuer.clone(),
-        resource: conn.resource.clone(),
-    })
-    .map_err(|_| {
-        Fail::failed_because(
-            busbar_plugin_abi::fail::failed::F_INTERNAL,
-            "the login state could not be encoded",
-        )
-    })?;
+    let state = State {
+        issuer: &conn.issuer,
+        resource: &conn.resource,
+        verifier: credential_text(&verifier),
+    }
+    .encode()?;
     Ok(LoginAnswer::Redirect {
         url: form::with_query(&conn.authorization_endpoint, &query),
         state,
@@ -284,19 +338,22 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         .redirect_uri
         .as_deref()
         .ok_or_else(|| missing("the login carries no L_REDIRECT_URI"))?;
-    let verifier = input
-        .code_verifier
-        .as_deref()
-        .map(credential_text)
-        .ok_or_else(|| missing("the login carries no L_CODE_VERIFIER"))?;
-    let state: State = input
+    // The verifier comes only from STATE, which core sealed at BEGIN: a STATE without one, or one that is not
+    // this plugin's layout, fails the state check.
+    let sealed = input
         .state
         .as_deref()
-        .and_then(|bytes| sonic_rs::from_slice(bytes).ok())
         .ok_or_else(|| security("the login state is missing or unreadable"))?;
+    let mut arena = SecureVec::zeroed(sealed.len());
+    let state: State<'_> = sonic_rs::from_slice_borrowed(sealed, &mut arena)
+        .map_err(|_| security("the login state is missing or unreadable"))?;
+    if !is_verifier(state.verifier) {
+        return Err(security("the login state holds no code verifier"));
+    }
     if state.issuer != conn.issuer || state.resource != conn.resource {
         return Err(security("the login state is not this connection's"));
     }
+    let verifier = state.verifier;
     if let Some(declined) = form::query_value(query, "error") {
         let named = if plain_word(&declined) {
             declined

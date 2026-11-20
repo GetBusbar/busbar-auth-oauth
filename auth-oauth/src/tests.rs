@@ -25,6 +25,9 @@ use crate::io::{credential_text, Io, TokenCall, TokenReply};
 use crate::mint::{self, Answer, Ask};
 use crate::{errors, migrate, token};
 
+#[path = "custody_tests.rs"]
+mod custody;
+
 /// One poll loop: every future the scripted Io returns is ready at once.
 fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = core::pin::pin!(f);
@@ -36,11 +39,12 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-/// A scripted host: the clock, one secret, a fake signature, and the token endpoint's replies in order. Every
-/// POST is recorded as (url, form body).
+/// A scripted host: the clock, one secret, a fake signature, a deterministic DRBG (byte i of a draw is i, or a
+/// failure), a real SHA-256, and the token endpoint's replies in order. Every POST is recorded as (url, form body).
 struct Script {
     now: u64,
     secret: SecureVec,
+    rng_down: bool,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
     posts: Mutex<Vec<(String, String)>>,
     signed: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -51,10 +55,17 @@ impl Script {
         Script {
             now,
             secret: SecureVec::from(secret.as_bytes()),
+            rng_down: false,
             replies: Mutex::new(VecDeque::new()),
             posts: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The host's DRBG fails.
+    fn rng_down(mut self) -> Script {
+        self.rng_down = true;
+        self
     }
 
     fn reply(self, status: u16, headers: &[(&str, &str)], body: &str) -> Script {
@@ -96,6 +107,24 @@ impl Io for Script {
         Ok(vec![1, 2, 3])
     }
 
+    fn random(&self, buf: &mut [u8]) -> Result<(), Fail> {
+        if self.rng_down {
+            buf.fill(0);
+            return Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the DRBG failed",
+            ));
+        }
+        for (b, v) in buf.iter_mut().zip((0..=u8::MAX).cycle()) {
+            *b = v;
+        }
+        Ok(())
+    }
+
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail> {
+        Ok(sha256(data))
+    }
+
     async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         Ok(self.secret.clone())
     }
@@ -111,6 +140,18 @@ impl Io for Script {
             .pop_front()
             .expect("the mint made a call the script did not expect")
     }
+}
+
+/// SHA-256 with the house crypto library, independent of the plugin.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
+    <[u8; 32]>::try_from(digest.as_ref()).unwrap()
+}
+
+/// base64url without padding (RFC 7636 appendix A).
+fn b64url(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 fn binding(config: &str) -> Binding {
@@ -146,7 +187,7 @@ const EXCHANGE: &str = r#"{"style":"oauth-token-exchange","credential":{"$secret
     "settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
 const JWT: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#;
 const CONNECTION: &str = r#"{"style":"oauth-connection","settings":{
-    "issuer":"https://as.example","resource":"https://mcp.example","client_id":"cid",
+    "issuer":"https://as.example","resource":"https://rs.example","client_id":"cid",
     "redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize",
     "token_endpoint":"https://as.example/token","scopes":["a","b"]}}"#;
 const OK_TOKEN: &str = r#"{"access_token":"tok","token_type":"Bearer","expires_in":120}"#;
@@ -387,7 +428,7 @@ fn a_malformed_service_account_is_refused_without_echoing_the_key() {
 
 /// AUTH-OAUTH-SELFMIGRATE §2 step 3 with LEGACY-KEYFILE-MARKER r1: a credential whose contents are not a
 /// service-account key (a `{file:}` reference to a PEM or any non-JSON file, never converted) is refused at the mint
-/// `R_CONFIG` "credential: not a service-account key", with none of its contents echoed and nothing sent.
+/// `R_CONFIG` "credential: service-account JSON is invalid: not a service-account key", with none of its contents echoed and nothing sent.
 #[test]
 fn a_credential_that_is_not_a_service_account_key_is_refused_without_echo() {
     for contents in [
@@ -404,8 +445,9 @@ fn a_credential_that_is_not_a_service_account_key_is_refused_without_echo() {
             "{contents}"
         );
         assert!(
-            fail.text()
-                .starts_with("credential: not a service-account key"),
+            fail.text().starts_with(
+                "credential: service-account JSON is invalid: not a service-account key"
+            ),
             "{contents}: {}",
             fail.text()
         );
@@ -488,6 +530,14 @@ impl Io for RsaHost {
         )
         .expect("RS256 signs");
         Ok(signature)
+    }
+
+    fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
+        panic!("a mint draws no random bytes")
+    }
+
+    fn sha256(&self, _: &[u8]) -> Result<[u8; 32], Fail> {
+        panic!("a mint hashes nothing")
     }
 
     async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
@@ -638,7 +688,7 @@ fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
         io.posts(),
         vec![(
             "https://as.example/token".to_owned(),
-            "grant_type=refresh_token&refresh_token=r1&client_id=cid&resource=https%3A%2F%2Fmcp.example"
+            "grant_type=refresh_token&refresh_token=r1&client_id=cid&resource=https%3A%2F%2Frs.example"
                 .to_owned()
         )]
     );
@@ -717,8 +767,11 @@ fn connection_cfg(config: &str) -> Binding {
     binding(config)
 }
 
+/// BEGIN's code_challenge is S256 of the verifier it drew from the host and sealed in STATE, never core's (retired)
+/// L_CODE_CHALLENGE; COMPLETE over that STATE sends exactly that verifier, never core's (retired) L_CODE_VERIFIER,
+/// so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
 #[test]
-fn begin_redirects_with_the_pkce_challenge_core_minted_and_keeps_only_issuer_and_resource() {
+fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state() {
     let begin = login_records(&[
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
@@ -727,7 +780,11 @@ fn begin_redirects_with_the_pkce_challenge_core_minted_and_keeps_only_issuer_and
         (atag::L_NONCE, "nonce"),
     ]);
     let b = connection_cfg(CONNECTION);
-    let io = Script::new(1, "");
+    let io = Script::new(5_000, "").reply(
+        200,
+        &[],
+        r#"{"access_token":"acc","refresh_token":"ref","expires_in":3600}"#,
+    );
     let answer = block_on(connect::login(
         &io,
         b.connection().unwrap(),
@@ -737,17 +794,68 @@ fn begin_redirects_with_the_pkce_challenge_core_minted_and_keeps_only_issuer_and
     let LoginAnswer::Redirect { url, state } = answer else {
         panic!("BEGIN answers a redirect");
     };
+    // The verifier is the host's 32 drawn bytes, base64url without padding (RFC 7636 section 4.1).
+    let drawn: Vec<u8> = (0..32u8).collect();
+    let verifier = b64url(&drawn);
+    assert_eq!(verifier.len(), 43);
+    let challenge = b64url(&sha256(verifier.as_bytes()));
+    assert_ne!(challenge, "challenge-from-core");
     assert_eq!(
         url,
-        "https://as.example/authorize?response_type=code&client_id=cid\
-         &redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb&scope=a%20b&state=state-key\
-         &code_challenge=challenge-from-core&code_challenge_method=S256\
-         &resource=https%3A%2F%2Fmcp.example"
+        format!(
+            "https://as.example/authorize?response_type=code&client_id=cid\
+             &redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb&scope=a%20b&state=state-key\
+             &code_challenge={challenge}&code_challenge_method=S256\
+             &resource=https%3A%2F%2Frs.example"
+        )
     );
+    assert!(!url.contains("challenge-from-core"));
+    let sealed = std::str::from_utf8(&state).unwrap().to_owned();
     assert_eq!(
-        String::from_utf8(state).unwrap(),
-        r#"{"issuer":"https://as.example","resource":"https://mcp.example"}"#
+        sealed,
+        format!(
+            r#"{{"issuer":"https://as.example","resource":"https://rs.example","verifier":"{verifier}"}}"#
+        )
     );
+    assert!(io.posts().is_empty(), "BEGIN calls no endpoint");
+
+    // COMPLETE over the STATE core sealed, while core still sends a different (retired) L_CODE_VERIFIER.
+    let input = complete_input("code=the-code&state=state-key", &sealed);
+    block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &input),
+    ))
+    .unwrap();
+    let posts = io.posts();
+    assert_eq!(posts.len(), 1);
+    let sent = form::query_value(&posts[0].1, "code_verifier").unwrap();
+    assert_eq!(sent, verifier);
+    assert_ne!(sent, "verifier-from-core");
+    let (_, query) = url.split_once('?').unwrap();
+    assert_eq!(
+        form::query_value(query, "code_challenge").unwrap(),
+        b64url(&sha256(sent.as_bytes())),
+        "the authorize URL's challenge is S256 of the verifier the token exchange sends"
+    );
+}
+
+#[test]
+fn a_drbg_failure_at_begin_is_failed_and_answers_no_redirect() {
+    let begin = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
+        (atag::L_STATE_KEY, "state-key"),
+        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
+    ]);
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "").rng_down();
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &begin),
+    )));
+    assert_eq!(fail.status(), Status::FAILED);
     assert!(io.posts().is_empty());
 }
 
@@ -759,7 +867,6 @@ fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_min
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "u"),
         (atag::L_STATE_KEY, "k"),
-        (atag::L_CODE_CHALLENGE, "c"),
         (atag::L_SCOPE, "only.this"),
     ]);
     let LoginAnswer::Redirect { url, .. } = block_on(connect::login(
@@ -771,15 +878,15 @@ fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_min
         panic!("redirect");
     };
     assert!(url.contains("scope=only.this"));
-    let no_challenge = login_records(&[
+    let no_state_key = login_records(&[
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "u"),
-        (atag::L_STATE_KEY, "k"),
+        (atag::L_CODE_CHALLENGE, "c"),
     ]);
     let fail = fail_of(block_on(connect::login(
         &io,
         b.connection().unwrap(),
-        login_in(kind::LOGIN_BEGIN, &no_challenge),
+        login_in(kind::LOGIN_BEGIN, &no_state_key),
     )));
     assert_eq!(fail.code(), refused::R_INVALID);
 }
@@ -804,6 +911,7 @@ fn complete_input(query: &str, state: &str) -> Reply {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_CALLBACK_QUERY, query),
+        // Core keeps sending its (retired) verifier until phase 2; the plugin must never read it.
         (atag::L_CODE_VERIFIER, "verifier-from-core"),
         (atag::L_NONCE, "n"),
     ]);
@@ -811,10 +919,13 @@ fn complete_input(query: &str, state: &str) -> Reply {
     reply
 }
 
-const STATE: &str = r#"{"issuer":"https://as.example","resource":"https://mcp.example"}"#;
+/// A verifier as BEGIN mints one: 43 base64url characters.
+const STATE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const STATE: &str = r#"{"issuer":"https://as.example","resource":"https://rs.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#;
 
 #[test]
-fn complete_exchanges_the_code_with_cores_verifier_and_answers_the_grant() {
+fn complete_exchanges_the_code_with_the_verifier_from_state_and_answers_the_grant() {
+    assert!(STATE.contains(STATE_VERIFIER));
     let io = Script::new(5_000, "").reply(
         200,
         &[],
@@ -833,7 +944,8 @@ fn complete_exchanges_the_code_with_cores_verifier_and_answers_the_grant() {
         vec![(
             "https://as.example/token".to_owned(),
             "grant_type=authorization_code&code=the-code&redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb\
-             &client_id=cid&code_verifier=verifier-from-core&resource=https%3A%2F%2Fmcp.example"
+             &client_id=cid&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\
+             &resource=https%3A%2F%2Frs.example"
                 .to_owned()
         )]
     );
@@ -867,11 +979,36 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
     );
     let foreign_state = run(
         "code=c",
-        r#"{"issuer":"https://as.example","resource":"https://other.example"}"#,
+        r#"{"issuer":"https://as.example","resource":"https://other.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#,
     );
     assert_eq!(foreign_state.code(), kind::SECURITY_CHECK);
     let no_state = run("code=c", "not json");
     assert_eq!(no_state.code(), kind::SECURITY_CHECK);
+    // A STATE that holds no verifier (core's L_CODE_VERIFIER is never a substitute), or one this plugin did not
+    // mint, fails the state check before anything is sent.
+    let no_verifier = run(
+        "code=c",
+        r#"{"issuer":"https://as.example","resource":"https://rs.example"}"#,
+    );
+    assert_eq!(
+        (no_verifier.status(), no_verifier.code()),
+        (Status::REFUSED, kind::SECURITY_CHECK)
+    );
+    for verifier in [
+        "",
+        "short",
+        "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX",
+        "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk=",
+        "dBjftJeZ4CVP+mB92K27uhbUJU1p1r/wW1gFWFOEjXk",
+    ] {
+        let bad = run(
+            "code=c",
+            &format!(
+                r#"{{"issuer":"https://as.example","resource":"https://rs.example","verifier":"{verifier}"}}"#
+            ),
+        );
+        assert_eq!(bad.code(), kind::SECURITY_CHECK, "verifier {verifier:?}");
+    }
     let declined = run("error=access_denied&state=k", STATE);
     assert_eq!(declined.code(), refused::R_DENIED);
     assert!(declined.text().contains("access_denied"));
@@ -938,7 +1075,7 @@ fn check_states_every_token_endpoint_the_config_names() {
 }
 
 #[test]
-fn forwarded_keys_a_style_does_not_read_are_dropped_with_a_report_line_each() {
+fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each() {
     let bag = r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{
         "token_url":"https://sts.example/t","resource":"r","scope":"s","subject":"x","token_uri":null}}"#;
     let settled = migrate::settle(bag.as_bytes()).unwrap();
@@ -1211,26 +1348,32 @@ fn a_marked_empty_credential_is_refused_without_echo() {
 }
 
 /// PM ruling (security): without the marker nothing is classified, so key bytes never reach the settled bag. A
-/// path-like or non-JSON credential opens unchanged and the mint refuses it, echoing nothing.
+/// path-like or non-JSON credential is never converted: `open` refuses it (1.5.5 refused it at boot), echoing
+/// nothing, and the mint refuses it the same way.
 #[test]
-fn an_unmarked_credential_is_never_converted_and_a_non_key_is_refused_at_the_mint() {
+fn an_unmarked_credential_is_never_converted_and_a_non_key_is_refused_at_open_and_at_the_mint() {
     for resolved in [
         "/abs/key.json",
         "-----BEGIN PRIVATE KEY-----\nSECRET-MARK\n-----END PRIVATE KEY-----\n",
         "",
     ] {
         let io = Script::new(1, resolved);
-        let (oauth, notes) = open_with(&io, JWT).unwrap();
-        assert!(oauth.settled.is_none() && notes.is_empty(), "{resolved:?}");
+        let fail = fail_of(open_with(&io, JWT));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{resolved:?}");
+        assert!(fail
+            .text()
+            .starts_with("credential: service-account JSON is invalid: not a service-account key"));
+        assert!(fail.text().contains("api_key: {file: <path>}"));
+        assert!(!fail.text().contains("SECRET-MARK") && !fail.text().contains("/abs/key.json"));
         let fail = fail_of(block_on(mint::outbound(
             &io,
-            oauth.serving().unwrap(),
+            &binding(JWT),
             &Ask::default(),
         )));
         assert_eq!(fail.code(), refused::R_CONFIG, "{resolved:?}");
         assert!(fail
             .text()
-            .starts_with("credential: not a service-account key"));
+            .starts_with("credential: service-account JSON is invalid: not a service-account key"));
         assert!(!fail.text().contains("SECRET-MARK"));
         assert!(io.posts().is_empty());
     }
@@ -1258,11 +1401,60 @@ fn a_marker_this_plugin_cannot_honour_is_refused_naming_it() {
 
 #[test]
 fn only_a_marked_jwt_bearer_credential_is_classified() {
-    for config in [CLIENT, EXCHANGE, CONNECTION, JWT] {
-        let io = Script::new(1, "/abs/key.json");
+    // Each unmarked credential reads like a 1.5.5 key-file path and is otherwise well formed for its style.
+    for (config, resolved) in [
+        (CLIENT, "/abs/key.json:client-secret"),
+        (EXCHANGE, "/abs/key.json"),
+        (CONNECTION, "/abs/key.json"),
+    ] {
+        let io = Script::new(1, resolved);
         let (oauth, notes) = open_with(&io, config).unwrap();
         assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
         assert!(oauth.serving().is_ok(), "{config}");
+    }
+    // An unmarked jwt-bearer path is not converted: it is not a service-account JSON, so `open` refuses it.
+    let fail = fail_of(open_with(&Script::new(1, "/abs/key.json"), JWT));
+    assert!(fail
+        .text()
+        .starts_with("credential: service-account JSON is invalid: not a service-account key"));
+}
+
+/// 1.5.5 refused a malformed provider credential at boot (`egress_auth::*::build`): `open` judges the credential
+/// as the mint reads it, with one SECRET read and no call or signature, echoing none of it.
+#[test]
+fn open_judges_the_credential_as_the_mint_reads_it() {
+    for (config, resolved, want) in [
+        (CLIENT, "no-colon-SECRET-MARK", "`client_id:client_secret`"),
+        (CLIENT, ":SECRET-MARK", "`client_id:client_secret`"),
+        (CLIENT, "SECRET-MARK:", "`client_id:client_secret`"),
+        (
+            JWT,
+            r#"{"client_email":"a@b","private_key":"SECRET-MARK"}"#,
+            "private_key does not base64-decode",
+        ),
+        (
+            JWT,
+            r#"{"client_email":"","private_key":"AAEC"}"#,
+            "names no client_email",
+        ),
+        (JWT, "client-id:SECRET-MARK", "not a service-account key"),
+    ] {
+        let io = Script::new(1, resolved);
+        let fail = fail_of(open_with(&io, config));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{resolved}"
+        );
+        assert!(fail.text().contains(want), "{resolved}: {}", fail.text());
+        assert!(!fail.text().contains("SECRET-MARK"), "{}", fail.text());
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+    }
+    for (config, resolved) in [(CLIENT, "id:sec:ret"), (JWT, SERVICE_ACCOUNT)] {
+        let io = Script::new(1, resolved);
+        let (oauth, notes) = open_with(&io, config).unwrap();
+        assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
 }
 

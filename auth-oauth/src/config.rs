@@ -6,8 +6,9 @@
 //! the handle and reads the value with a SECRET Need on each call, never in long-lived state.
 //!
 //! [`Bag`] is the wire shape (`serde`), [`Binding`] the validated one. A style reads only its own keys; the four
-//! keys core forwards to every style (`token_url`, `token_uri`, `scope`, `subject`) are accepted on every style
-//! and dropped by `migrate` from a style that does not read them. Every other key a style does not read is refused.
+//! keys a 1.5.5 binding carried whatever its style (`token_url`, `token_uri`, `scope`, `subject`) are accepted on
+//! every style and dropped by `migrate` from a style that does not read them. Every other key a style does not read
+//! is refused.
 
 use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
 use busbar_plugin_abi::fail::{refused, Fail};
@@ -105,8 +106,9 @@ impl Style {
     }
 }
 
-/// The keys core forwards from its shared provider schema to every style.
-pub(crate) const FORWARDED: &[&str] = &["token_url", "token_uri", "scope", "subject"];
+/// The 1.5.5 settings shape: a binding carried every one of these keys whatever its style. They are this plugin's
+/// own styles' settings; `migrate` drops one from a style that does not read it.
+pub(crate) const LEGACY_SHARED_KEYS: &[&str] = &["token_url", "token_uri", "scope", "subject"];
 
 /// The wire form of `settings`: the union of every style's keys.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -168,7 +170,7 @@ impl Settings {
         keys
     }
 
-    /// The key removed (a forwarded key a style does not read).
+    /// The key removed (a 1.5.5 shared key a style does not read).
     pub(crate) fn drop_key(&mut self, name: &str) {
         match name {
             "token_url" => self.token_url = None,
@@ -291,7 +293,7 @@ pub(crate) struct Exchange {
     pub max_response: u64,
 }
 
-/// `oauth-connection` settings: today's `McpOAuthCfg`, field for field.
+/// `oauth-connection` settings: one upstream authorization server a caller consents to.
 pub(crate) struct Connection {
     pub issuer: String,
     pub resource: String,
@@ -303,7 +305,7 @@ pub(crate) struct Connection {
 }
 
 impl Binding {
-    /// Parses a settled bag (see `migrate::settle`; unread forwarded keys are already dropped).
+    /// Parses a settled bag (see `migrate::settle`; unread 1.5.5 shared keys are already dropped).
     pub(crate) fn parse(bag: &[u8]) -> Result<Binding, Fail> {
         let bag: Bag = sonic_rs::from_slice(bag)
             .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
@@ -430,12 +432,12 @@ impl Binding {
     }
 }
 
-/// `settings` reduced to the keys `style` reads, with the forwarded keys it does not read dropped; the dropped
+/// `settings` reduced to the keys `style` reads, with the 1.5.5 shared keys it does not read dropped; the dropped
 /// key names, in order.
 pub(crate) fn drop_unread(style: Style, settings: &mut Settings) -> Vec<&'static str> {
     let mut dropped = Vec::new();
     for key in settings.stated() {
-        if !style.reads().contains(&key) && FORWARDED.contains(&key) {
+        if !style.reads().contains(&key) && LEGACY_SHARED_KEYS.contains(&key) {
             settings.drop_key(key);
             dropped.push(key);
         }
