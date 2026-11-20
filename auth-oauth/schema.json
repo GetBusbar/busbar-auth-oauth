@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "OAuth outbound binding",
-  "description": "One auth instance is one outbound binding: {style, credential, settings}. The credential is a bound secret handle. Every style takes the forwarded keys token_url, token_uri, scope and subject (core copies them from a provider entry); a style that does not read one drops it when it opens.",
+  "description": "One auth instance is one outbound binding: {style, credential, settings}. The credential is a bound secret handle. Every style takes the 1.5.5 shared keys token_url, token_uri, scope and subject (a 1.5.5 binding carried them whatever its style); a style that does not read one drops it when it opens.",
   "type": "object",
   "properties": {
     "$migrated": {

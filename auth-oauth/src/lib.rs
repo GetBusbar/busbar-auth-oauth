@@ -12,7 +12,8 @@
 //! * `oauth-token-exchange` (RFC 8693): the credential is busbar's own subject token; the per-call down-scope comes
 //!   as O_SCOPE (`STYLE_SCOPE`).
 //! * `oauth-connection` (§8.3 caller connections): a public PKCE client. `login` with L_CONNECT runs the
-//!   authorization-code flow with core's PKCE pair and answers the caller's GRANT; `outbound` presents the
+//!   authorization-code flow with a PKCE pair it mints itself (host `random` and `digest`; the verifier rides in
+//!   the STATE core seals) and answers the caller's GRANT; `outbound` presents the
 //!   caller's grant (O_CALLER_GRANT, `STYLE_CALLER`), refreshing it when its remaining validity is below
 //!   F_MIN_VALID_S (GRANT_UPDATE), and answers R_CONNECT_REQUIRED when there is none or the refresh token is dead.
 //!
@@ -96,6 +97,11 @@ impl OAuth {
     ) -> Result<(OAuth, Vec<String>), Fail> {
         let binding = Binding::parse(settled.bag())?;
         let awaiting_restart = migrate::key_file(io, &binding, &mut settled).await?;
+        // A converted key-file name is loaded only by the restart that follows the write-back; every other
+        // credential is judged now, so boot refuses a credential no mint could use (1.5.5's boot and --validate).
+        if !awaiting_restart {
+            mint::vet(io, &binding).await?;
+        }
         let oauth = OAuth {
             binding,
             settled: settled.changed.then_some(settled.canonical),
