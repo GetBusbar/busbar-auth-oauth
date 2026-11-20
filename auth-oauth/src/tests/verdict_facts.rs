@@ -184,8 +184,11 @@ fn refused_bad(verdict: Verdict) -> String {
     }
 }
 
+/// The records of a live answer, in the order `answer_of` returns them.
+type Answer3 = (Vec<(u32, u64)>, Vec<(u32, String)>, Vec<(u64, String)>);
+
 /// What a live answer writes: its facts (key, value), its text facts (key, text) and its replay claims (ttl, key).
-fn answer_of(live: &Live) -> (Vec<(u32, u64)>, Vec<(u32, String)>, Vec<(u64, String)>) {
+fn answer_of(live: &Live) -> Answer3 {
     let mut reply = Reply::new();
     live.write(&mut reply).unwrap();
     let (mut facts, mut texts, mut replays) = (Vec::new(), Vec::new(), Vec::new());

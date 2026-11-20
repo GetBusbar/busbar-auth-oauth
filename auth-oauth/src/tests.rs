@@ -47,14 +47,14 @@ fn every_style_states_its_settings_schema() {
             .and_then(|p| p.as_object())
             .unwrap();
         let mut named: Vec<&str> = properties.iter().map(|(k, _)| k).collect();
-        named.sort();
+        named.sort_unstable();
         let mut want: Vec<&str> = style.reads().to_vec();
         for key in crate::config::LEGACY_SHARED_KEYS {
             if !want.contains(key) {
                 want.push(*key);
             }
         }
-        want.sort();
+        want.sort_unstable();
         assert_eq!(named, want, "{}", style.word());
     }
 }
@@ -186,7 +186,9 @@ fn b64url(bytes: &[u8]) -> String {
 }
 
 fn binding(config: &str) -> Binding {
-    Binding::parse(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap()
+    let bag: crate::config::Bag =
+        sonic_rs::from_slice(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap();
+    Binding::from_bag(&bag).unwrap()
 }
 
 fn fail_of<T>(r: Result<T, Fail>) -> Fail {

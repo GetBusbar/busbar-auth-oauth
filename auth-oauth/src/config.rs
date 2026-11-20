@@ -475,13 +475,6 @@ pub(crate) struct Connection {
 }
 
 impl Binding {
-    /// Parses a settled bag (see `migrate::settle`; unread 1.5.5 shared keys are already dropped).
-    pub(crate) fn parse(bag: &[u8]) -> Result<Binding, Fail> {
-        let bag: Bag = sonic_rs::from_slice(bag)
-            .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
-        Binding::from_bag(&bag)
-    }
-
     pub(crate) fn from_bag(bag: &Bag) -> Result<Binding, Fail> {
         let word = bag
             .style
