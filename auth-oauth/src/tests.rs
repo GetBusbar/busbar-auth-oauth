@@ -501,7 +501,11 @@ fn jwt_bearer_signs_through_the_host_and_posts_the_assertion() {
 fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     let with_sub = r#"{"style":"jwt-bearer","credential":{"$secret":1},
         "settings":{"subject":"admin@corp.example","scope":"s1","token_uri":"https://idp.example/t"}}"#;
-    let io = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    let credential = SERVICE_ACCOUNT.replace(
+        r#""client_email":"#,
+        r#""token_uri":"urn:example:audience","client_email":"#,
+    );
+    let io = Script::new(1_000, &credential).reply(200, &[], OK_TOKEN);
     mint_with(&io, with_sub, &Ask::default()).unwrap();
     let input = String::from_utf8(io.signed.lock().unwrap()[0].1.clone()).unwrap();
     use base64::Engine as _;
@@ -511,6 +515,7 @@ fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     let claims = String::from_utf8(claims).unwrap();
     assert!(claims.contains(r#""scope":"s1""#) && claims.contains(r#""sub":"admin@corp.example""#));
     // The binding's token_uri is dialled; the service account's own stays the audience.
+    assert!(claims.contains(r#""aud":"urn:example:audience""#));
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
 }
 
