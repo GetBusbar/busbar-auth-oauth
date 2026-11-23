@@ -413,6 +413,29 @@ fn an_unbound_token_under_dpop_and_an_unverifiable_confirmation_are_refused() {
 }
 
 #[test]
+fn a_token_without_a_key_id_is_refused_when_multiple_held_keys_fit() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    let token = issuer.jws(
+        r#"{"typ":"at+jwt","alg":"ES256"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"user-1","client_id":"client-1","aud":"{AUDIENCE}","exp":{},"iat":{},"jti":"t-1","scope":"read write"}}"#,
+            NOW + 600,
+            NOW - 10
+        ),
+    );
+    let headers = [("authorization", format!("Bearer {token}"))];
+    assert!(matches!(judge(&resource, &headers), Verdict::Live(_)));
+
+    let mut keys = key_set(&issuer);
+    let mut second_key = key_set(&Signer::new()).keys.pop().unwrap();
+    second_key.kid = Some("as-2".to_owned());
+    keys.keys.push(second_key);
+    resource.hold_keys(keys);
+    refused_bad(judge(&resource, &headers));
+}
+
+#[test]
 fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_refused() {
     let (issuer, stranger) = (Signer::new(), Signer::new());
     let resource = verifier(&issuer);
