@@ -488,6 +488,26 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
 }
 
 #[test]
+fn token_exchange_refuses_a_stated_blank_scope_before_io() {
+    for scope in ["", " ", " \t\n "] {
+        let mut request = Reply::new();
+        request.put_text(atag::O_SCOPE, scope).unwrap();
+        let ask = Ask::parse(request.as_bytes()).unwrap();
+        let io = Script::new(1, "subject-token").reply(200, &[], OK_TOKEN);
+
+        let fail = fail_of(mint_with(&io, EXCHANGE, &ask));
+
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_INVALID),
+            "scope {scope:?}"
+        );
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 0);
+        assert!(io.posts().is_empty());
+    }
+}
+
+#[test]
 fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
     let mut request = Reply::new();
     request.put_text(atag::O_SCOPE, "read write").unwrap();
