@@ -127,25 +127,68 @@ fn encryption_only_jwks_parses_as_an_empty_signing_set() {
     assert!(!set.contains_kid("unknown"));
 }
 
+const RSA_MODULUS: &str = concat!(
+    "rkRzxM3wwHpbRBE2RgH9QK132L29Mg8wk2J3x2B-",
+    "wPwxufInwPYMlKCeY715RfngfI8Zh9tLeDPSIJgmDGY-weJeq5aES18pP0fJo8sMWQkbGEY3a",
+    "Vkas8A5STXsOv20cp9VMTd6N0myfdjP6WuXey3LgxlGbP4CMVRK41EGO9a_sK0hqQzueV1MLv",
+    "CRaBryHo7QDp1kLt8yfpbgq_HiYRBQHZF-vhNznOdzPjPKZ-",
+    "72fVOYoSpqmsp7r2F34CdKgIZLl2sDpYTSqZoNBgRBF6Pqle5PGDUjYyJWSDsBMXZVCbeOkuV",
+    "sCJ4aZbEFDAJpn_O_RcCmSgXRpEN82hxWrw",
+);
+
 #[test]
 fn rsa_oaep_jwks_preserves_encryption_key_identifiers() {
-    const MODULUS: &str = concat!(
-        "rkRzxM3wwHpbRBE2RgH9QK132L29Mg8wk2J3x2B-",
-        "wPwxufInwPYMlKCeY715RfngfI8Zh9tLeDPSIJgmDGY-weJeq5aES18pP0fJo8sMWQkbGEY3a",
-        "Vkas8A5STXsOv20cp9VMTd6N0myfdjP6WuXey3LgxlGbP4CMVRK41EGO9a_sK0hqQzueV1MLv",
-        "CRaBryHo7QDp1kLt8yfpbgq_HiYRBQHZF-vhNznOdzPjPKZ-",
-        "72fVOYoSpqmsp7r2F34CdKgIZLl2sDpYTSqZoNBgRBF6Pqle5PGDUjYyJWSDsBMXZVCbeOkuV",
-        "sCJ4aZbEFDAJpn_O_RcCmSgXRpEN82hxWrw",
-    );
     for (alg, kid) in [("RSA-OAEP-384", "oaep-384"), ("RSA-OAEP-512", "oaep-512")] {
         let body = format!(
-            r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"{alg}","kid":"{kid}","n":"{MODULUS}","e":"AQAB"}}]}}"#
+            r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"{alg}","kid":"{kid}","n":"{RSA_MODULUS}","e":"AQAB"}}]}}"#
         );
         let set = JwkSet::parse(body.as_bytes()).unwrap_or_else(|why| panic!("{alg}: {why}"));
         assert!(set.keys.is_empty(), "{alg}");
         assert_eq!(set.skipped, 1, "{alg}");
         assert!(set.contains_kid(kid), "{alg}");
     }
+}
+
+#[test]
+fn rsa_public_jwk_refuses_private_member_names() {
+    let public = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"}}"#);
+    let jwk = sonic_rs::from_str(&public).unwrap();
+    assert!(crate::jwks::public_key(&jwk).is_ok());
+
+    for name in ["p", "q", "dp", "dq", "qi", "oth"] {
+        let entry = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB","{name}":null}}"#);
+        let jwk = sonic_rs::from_str(&entry).unwrap();
+        assert_eq!(
+            crate::jwks::public_key(&jwk).unwrap_err(),
+            "the key carries private or symmetric material",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn signing_jwks_skips_keys_with_unusable_algorithm_metadata() {
+    let (x, y) = Signer::new().xy();
+    let entry = |alg| {
+        format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}","use":"sig","alg":"{alg}"}}"#)
+    };
+    for alg in ["RS256", "unsupported"] {
+        let body = format!(r#"{{"keys":[{}]}}"#, entry(alg));
+        assert_eq!(
+            JwkSet::parse(body.as_bytes()).unwrap_err(),
+            "the key set holds no usable signing key",
+            "{alg}"
+        );
+    }
+    let body = format!(
+        r#"{{"keys":[{},{},{}]}}"#,
+        entry("ES256"),
+        entry("RS256"),
+        entry("unsupported")
+    );
+    let set = JwkSet::parse(body.as_bytes()).unwrap();
+    assert_eq!(set.keys.len(), 1);
+    assert_eq!(set.skipped, 2);
 }
 
 #[test]

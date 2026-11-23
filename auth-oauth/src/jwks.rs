@@ -158,7 +158,7 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
 /// order, no whitespace).
 ///
 /// # Errors
-/// Text naming why the object is not a usable public key (never echoing it): a private key (`d`), a symmetric key,
+/// Text naming why the object is not a usable public key (never echoing it): private or symmetric material,
 /// an unknown key type or curve, a member that is missing or not base64url, a coordinate of the wrong length, an RSA
 /// modulus under 2048 bits.
 pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str> {
@@ -171,6 +171,12 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
     let kty = member(jwk, "kty")?.ok_or("the key names no kty")?;
     match kty {
         "RSA" => {
+            if ["p", "q", "dp", "dq", "qi", "oth"]
+                .iter()
+                .any(|&name| jwk.get(name).is_some())
+            {
+                return Err("the key carries private or symmetric material");
+            }
             let (n_text, n) = bytes_of(jwk, "n")?;
             let (e_text, e) = bytes_of(jwk, "e")?;
             let first = n.iter().position(|&byte| byte != 0).unwrap_or(n.len());
@@ -314,9 +320,13 @@ fn signing_key(entry: &Value) -> Option<Jwk> {
         }
     }
     let (material, _) = public_key(entry).ok()?;
+    let alg = member(entry, "alg").ok()?;
+    if alg.is_some_and(|name| Alg::from_name(name).is_none_or(|alg| !material.fits(alg))) {
+        return None;
+    }
     Some(Jwk {
         kid: member(entry, "kid").ok()?.map(str::to_owned),
-        alg: member(entry, "alg").ok()?.map(str::to_owned),
+        alg: alg.map(str::to_owned),
         material,
     })
 }
@@ -335,24 +345,16 @@ fn is_public_encryption_key(entry: &Value) -> bool {
         return false;
     };
     let (algorithms, operations): (&[&str], &[&str]) = match material {
-        Material::Rsa { .. } => {
-            if ["p", "q", "dp", "dq", "qi", "oth"]
-                .iter()
-                .any(|name| entry.get(*name).is_some())
-            {
-                return false;
-            }
-            (
-                &[
-                    "RSA1_5",
-                    "RSA-OAEP",
-                    "RSA-OAEP-256",
-                    "RSA-OAEP-384",
-                    "RSA-OAEP-512",
-                ],
-                &["encrypt", "wrapKey"],
-            )
-        }
+        Material::Rsa { .. } => (
+            &[
+                "RSA1_5",
+                "RSA-OAEP",
+                "RSA-OAEP-256",
+                "RSA-OAEP-384",
+                "RSA-OAEP-512",
+            ],
+            &["encrypt", "wrapKey"],
+        ),
         Material::P256(_) | Material::P384(_) => (
             &[
                 "ECDH-ES",
