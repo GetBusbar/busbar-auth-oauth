@@ -145,14 +145,14 @@ impl Io for HostIo {
 }
 
 /// The request headers of a key-set fetch.
-const JSON_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/json")];
+const JWKS_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/jwk-set+json, application/json")];
 
 impl KeysIo for HostIo {
     async fn get(&self, url: &str, max_body: u64) -> Result<TokenReply, NeedErr> {
         let fetch = Fetch {
             method: "GET",
             url,
-            headers: JSON_HEADERS,
+            headers: JWKS_HEADERS,
             body: &[],
             max_body,
             trust: TrustHandle::NONE,
