@@ -147,25 +147,30 @@ pub(crate) async fn vet<I: Io>(io: &I, binding: &Binding) -> Result<(), Fail> {
 }
 
 async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
-    let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
-    let assertion = jwt::assertion(io, cfg, &secret, io.now_s())?;
-    let form = Form::new()
-        .pair("grant_type", JWT_GRANT)
-        .pair("assertion", credential_text(&assertion.signed));
-    let token = token::exchange(io, &assertion.endpoint, &form, cfg.max_response)
+    let (endpoint, form) = {
+        let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
+        let jwt::Assertion { endpoint, signed } = jwt::assertion(io, cfg, &secret, io.now_s())?;
+        let form = Form::new()
+            .pair("grant_type", JWT_GRANT)
+            .pair("assertion", credential_text(&signed));
+        (endpoint, form)
+    };
+    let token = token::exchange(io, &endpoint, &form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
     Ok(Answer::minted(token))
 }
 
 async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail> {
-    let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
-    let (client_id, client_secret) = client_pair(&secret)?;
-    let form = Form::new()
-        .pair("grant_type", "client_credentials")
-        .pair("client_id", client_id)
-        .pair("client_secret", client_secret)
-        .pair_opt("scope", cfg.scope.as_deref());
+    let form = {
+        let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
+        let (client_id, client_secret) = client_pair(&secret)?;
+        Form::new()
+            .pair("grant_type", "client_credentials")
+            .pair("client_id", client_id)
+            .pair("client_secret", client_secret)
+            .pair_opt("scope", cfg.scope.as_deref())
+    };
     let token = token::exchange(io, &cfg.token_url, &form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
@@ -173,24 +178,26 @@ async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail>
 }
 
 async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answer, Fail> {
-    let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
-    let subject = secret_text(&secret, "subject token")?;
-    if subject.is_empty() {
-        return Err(config_refusal("credential: the subject token is empty"));
-    }
-    let scope = ask.scope.as_deref().filter(|s| !s.trim().is_empty());
-    let form = Form::new()
-        .pair("grant_type", EXCHANGE_GRANT)
-        .pair("subject_token", subject)
-        .pair(
-            "subject_token_type",
-            cfg.subject_token_type
-                .as_deref()
-                .unwrap_or(ACCESS_TOKEN_TYPE),
-        )
-        .pair("requested_token_type", ACCESS_TOKEN_TYPE)
-        .pair("resource", &cfg.resource)
-        .pair_opt("scope", scope);
+    let form = {
+        let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
+        let subject = secret_text(&secret, "subject token")?;
+        if subject.is_empty() {
+            return Err(config_refusal("credential: the subject token is empty"));
+        }
+        let scope = ask.scope.as_deref().filter(|s| !s.trim().is_empty());
+        Form::new()
+            .pair("grant_type", EXCHANGE_GRANT)
+            .pair("subject_token", subject)
+            .pair(
+                "subject_token_type",
+                cfg.subject_token_type
+                    .as_deref()
+                    .unwrap_or(ACCESS_TOKEN_TYPE),
+            )
+            .pair("requested_token_type", ACCESS_TOKEN_TYPE)
+            .pair("resource", &cfg.resource)
+            .pair_opt("scope", scope)
+    };
     let token = token::exchange(io, &cfg.token_url, &form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
