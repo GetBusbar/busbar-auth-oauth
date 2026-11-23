@@ -235,7 +235,7 @@ pub(crate) enum Verdict {
         code: u32,
         why: String,
     },
-    /// The token names a key the held set does not.
+    /// The host should refresh the issuer's key set before trying again.
     KeysStale,
 }
 
@@ -314,8 +314,8 @@ impl Resource {
     /// Judge `req`.
     ///
     /// # Errors
-    /// FAILED `F_UNAVAILABLE` when no key set has been fetched yet (an outage, never a verdict on the token), and
-    /// the host's crypto failure.
+    /// FAILED `F_UNAVAILABLE` when no key set has been fetched and the token does not name a key.
+    /// Host crypto failures are propagated.
     pub(crate) fn judge<C: Crypto + ?Sized>(
         &self,
         crypto: &C,
@@ -342,12 +342,6 @@ impl Resource {
                 "the token does not name this issuer",
             )));
         }
-        let Some(keys) = self.keys() else {
-            return Err(Fail::failed_because(
-                failed::F_UNAVAILABLE,
-                "the issuer's key set has not been fetched yet; the token cannot be judged",
-            ));
-        };
         if !at_jwt(jws.header_str("typ")) {
             return Ok(bad("the token's typ is not at+jwt (RFC 9068 section 4)"));
         }
@@ -361,9 +355,18 @@ impl Resource {
                 "the token's algorithm is not an asymmetric one this verifier reads",
             ));
         };
-        if !jws.signature_fits(alg) {
-            return Ok(bad("the token's signature is not the algorithm's length"));
+        if jws.signature.is_empty() || !jws.signature_fits(alg) {
+            return Ok(bad("the token's signature has an invalid length"));
         }
+        let Some(keys) = self.keys() else {
+            if jws.header_str("kid").is_some_and(|kid| !kid.is_empty()) {
+                return Ok(Verdict::KeysStale);
+            }
+            return Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the issuer's key set has not been fetched yet; the token cannot be judged",
+            ));
+        };
         let candidates = keys.select(jws.header_str("kid"), alg);
         if candidates.is_empty() {
             return Ok(Verdict::KeysStale);
