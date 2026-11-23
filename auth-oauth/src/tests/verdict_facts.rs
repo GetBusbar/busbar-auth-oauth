@@ -15,10 +15,10 @@ use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use busbar_plugin_abi::auth::{self as kind, tag as atag, ReplayRec};
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
 use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Records, Reply};
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_abi::types::{Bytes, Pair, Status, Str};
 
 use super::{b64url, fail_of, sha256};
 use crate::access::{self, Live, Request, Resource, Verdict};
@@ -153,18 +153,29 @@ fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
 }
 
 /// A GET of `https://rs.example/api/items` carrying `headers`.
-fn request<'r>(headers: &'r [(&'r str, String)]) -> Request<'r> {
+fn request<'r>(headers: &'r [Pair<'r>]) -> Request<'r> {
     Request {
         method: "GET",
         authority: "rs.example",
         path: "/api/items",
-        headers: headers.iter().map(|(n, v)| (*n, v.as_bytes())).collect(),
+        headers,
         now_s: NOW,
     }
 }
 
+fn judge_result(resource: &Resource, headers: &[(&str, String)]) -> Result<Verdict, Fail> {
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| Pair {
+            name: Str::new(name),
+            value: Bytes::new(value.as_bytes()),
+        })
+        .collect();
+    resource.judge(&TestCrypto, &request(&headers))
+}
+
 fn judge(resource: &Resource, headers: &[(&str, String)]) -> Verdict {
-    resource.judge(&TestCrypto, &request(headers)).unwrap()
+    judge_result(resource, headers).unwrap()
 }
 
 fn live(verdict: Verdict) -> Live {
