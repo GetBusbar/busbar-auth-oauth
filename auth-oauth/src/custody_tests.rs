@@ -394,10 +394,21 @@ mod q24 {
         }
     }
 
-    struct ImmediateReply(Mutex<Option<TokenReply>>);
+    struct ImmediateReply {
+        reply: Mutex<Option<TokenReply>>,
+        form_release: Mutex<Option<WipeProof>>,
+    }
 
     impl Io for ImmediateReply {
         fn now_s(&self) -> u64 {
+            let proof = self.form_release.lock().unwrap().take();
+            if let Some(proof) = proof {
+                assert!(
+                    self.reply.lock().unwrap().is_none(),
+                    "POST must have returned"
+                );
+                proof.assert_absent("OAuth form before interpreting the token endpoint error");
+            }
             1
         }
         fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
@@ -413,8 +424,44 @@ mod q24 {
             panic!("error projection must not resolve another secret")
         }
         async fn post(&self, _: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
-            Ok(self.0.lock().unwrap().take().unwrap())
+            Ok(self.reply.lock().unwrap().take().unwrap())
         }
+    }
+
+    #[test]
+    fn token_exchange_wipes_the_form_before_interpreting_an_error_reply() {
+        let (_scan, proof) = wipe_proof();
+        let form = {
+            let credential = document(&proof, false, b"", b"");
+            let form = Form::new().pair("client_secret", credential_text(&credential));
+            assert!(form.bytes().ends_with(&credential));
+            form
+        };
+        let io = ImmediateReply {
+            reply: Mutex::new(Some(TokenReply {
+                status: 503,
+                headers: vec![],
+                body: SecureVec::from(br#"{"error":"server_error"}"#.as_slice()),
+            })),
+            form_release: Mutex::new(Some(proof)),
+        };
+        let result = block_on(token::exchange(
+            &io,
+            "https://idp.example/token",
+            form,
+            1_048_576,
+        ));
+        let Err(token::Rejected::Fail(fail)) = result else {
+            panic!("503 must be a failed mint");
+        };
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        assert!(
+            io.form_release.lock().unwrap().is_none(),
+            "error handling must observe form release"
+        );
     }
 
     #[test]
@@ -426,11 +473,14 @@ mod q24 {
             let (_scan, proof) = wipe_proof();
             let (fail, text) = {
                 let body = document(&proof, true, br#"{"private":""#, suffix);
-                let io = ImmediateReply(Mutex::new(Some(TokenReply {
-                    status: 503,
-                    headers: vec![],
-                    body,
-                })));
+                let io = ImmediateReply {
+                    reply: Mutex::new(Some(TokenReply {
+                        status: 503,
+                        headers: vec![],
+                        body,
+                    })),
+                    form_release: Mutex::new(None),
+                };
                 let result = block_on(token::exchange(
                     &io,
                     "https://idp.example/token",
