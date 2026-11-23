@@ -226,10 +226,9 @@ impl Open for OAuth {
             });
         }
         // The carriers a verifier reads: the token's line (`Bearer` or `DPoP`, so no one scheme word) and the DPoP
-        // proof. Core strips both from every upstream request. Both names until E01 phase 2: the cohort engine reads
-        // only D_CRED_HEADER.
+        // proof. Core strips both from every upstream request.
         for (field, flags) in [(access::AUTHORIZATION, 0), (access::DPOP, kind::CF_PROOF)] {
-            d.item_text(atag::D_CRED_HEADER, field).item_pod_nested(
+            d.item_pod_nested(
                 atag::D_CARRIER,
                 &kind::CarrierRec {
                     place: kind::CF_HEADER,
