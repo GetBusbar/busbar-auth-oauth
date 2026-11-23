@@ -127,6 +127,27 @@ fn encryption_only_jwks_parses_as_an_empty_signing_set() {
 }
 
 #[test]
+fn rsa_oaep_jwks_preserves_encryption_key_identifiers() {
+    const MODULUS: &str = concat!(
+        "rkRzxM3wwHpbRBE2RgH9QK132L29Mg8wk2J3x2B-",
+        "wPwxufInwPYMlKCeY715RfngfI8Zh9tLeDPSIJgmDGY-weJeq5aES18pP0fJo8sMWQkbGEY3a",
+        "Vkas8A5STXsOv20cp9VMTd6N0myfdjP6WuXey3LgxlGbP4CMVRK41EGO9a_sK0hqQzueV1MLv",
+        "CRaBryHo7QDp1kLt8yfpbgq_HiYRBQHZF-vhNznOdzPjPKZ-",
+        "72fVOYoSpqmsp7r2F34CdKgIZLl2sDpYTSqZoNBgRBF6Pqle5PGDUjYyJWSDsBMXZVCbeOkuV",
+        "sCJ4aZbEFDAJpn_O_RcCmSgXRpEN82hxWrw",
+    );
+    for (alg, kid) in [("RSA-OAEP-384", "oaep-384"), ("RSA-OAEP-512", "oaep-512")] {
+        let body = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"{alg}","kid":"{kid}","n":"{MODULUS}","e":"AQAB"}}]}}"#
+        );
+        let set = JwkSet::parse(body.as_bytes()).unwrap_or_else(|why| panic!("{alg}: {why}"));
+        assert!(set.keys.is_empty(), "{alg}");
+        assert_eq!(set.skipped, 1, "{alg}");
+        assert_eq!(set.encryption_kids, [kid], "{alg}");
+    }
+}
+
+#[test]
 fn malformed_encryption_jwks_entries_remain_unusable() {
     assert_eq!(
         JwkSet::parse(br#"{"keys":["#).unwrap_err(),
