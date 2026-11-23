@@ -1743,6 +1743,35 @@ fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
     assert_eq!(restarted.verified.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn verifier_schema_and_parser_treat_null_outbound_members_as_absent() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let config = br#"{"verify":{"issuer":"as","jwks_url":"https://as.example/keys"},"style":null,"settings":null,"credential":null}"#;
+    assert!(migrate::settle(config).is_ok());
+    let schema: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).unwrap();
+    let verifier = schema
+        .get("oneOf")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shape| {
+            shape
+                .get("required")
+                .and_then(|r| r.get(0))
+                .and_then(|v| v.as_str())
+                == Some("verify")
+        })
+        .unwrap();
+    let properties = verifier.get("properties").unwrap();
+    for name in ["style", "settings", "credential"] {
+        assert_eq!(
+            properties.get(name).unwrap().get("type").unwrap().as_str(),
+            Some("null")
+        );
+    }
+}
+
 /// LEGACY-KEYFILE-MARKER r2 (W06 change, 2026-11-17): core runs no D_SCHEMA validator, so on the one marked open the
 /// plugin's own schema must admit core's `"$migrated": {"legacy": [<JSON pointer>…]}`, and only beside the
 /// jwt-bearer style.
