@@ -71,7 +71,7 @@ pub(crate) fn vet(cfg: &Jwt, credential: &[u8]) -> Result<(), Fail> {
 /// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
 ///
 /// # Errors
-/// REFUSED `R_CONFIG` for invalid service-account JSON, a missing `client_email`, an invalid `token_uri`,
+/// REFUSED `R_CONFIG` for invalid service-account JSON, a blank `client_email`, an invalid `token_uri`,
 /// or an invalid key encoding. The refusal gives the error class only.
 fn account<'a>(
     cfg: &Jwt,
@@ -80,7 +80,7 @@ fn account<'a>(
 ) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
     let sa: ServiceAccount<'a> = sonic_rs::from_slice_borrowed(credential, decoded)
         .map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
-    if sa.client_email.is_empty() {
+    if sa.client_email.trim().is_empty() {
         return Err(config_refusal(
             "credential: the service-account JSON names no client_email",
         ));
