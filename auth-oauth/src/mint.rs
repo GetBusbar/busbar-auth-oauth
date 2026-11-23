@@ -39,20 +39,21 @@ const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct Ask {
     pub scope: Option<String>,
-    pub grant: Option<SecureVec>,
+    pub grant: Option<Grant>,
     pub min_valid_s: u64,
 }
 
 impl Ask {
     /// The O_* records of one outbound request. Records this plugin does not read (the method, the URL, the
     /// headers) are skipped.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Ask, Fail> {
+    pub(crate) fn parse(binding: &Binding, bytes: &[u8]) -> Result<Ask, Fail> {
         let mut ask = Ask::default();
+        let mut grant = None;
         for rec in Records::new(bytes) {
             let rec = rec?;
             match rec.tag {
                 atag::O_SCOPE => ask.scope = Some(rec.text()?.to_owned()),
-                atag::O_CALLER_GRANT => ask.grant = Some(SecureVec::from(rec.body)),
+                atag::O_CALLER_GRANT => grant = Some(rec.body),
                 tag::FACT => {
                     let fact: FactRec = rec.pod()?;
                     if fact.key == kind::F_MIN_VALID_S {
@@ -61,6 +62,13 @@ impl Ask {
                 }
                 _ => {}
             }
+        }
+        // Decode only the last grant, after every record has been checked.
+        if let (Binding::Connection(_), Some(blob)) = (binding, grant) {
+            ask.grant = Some(
+                Grant::decode(blob)
+                    .ok_or_else(|| connect_required("the held connection could not be read"))?,
+            );
         }
         Ok(ask)
     }
@@ -251,12 +259,9 @@ fn connect_required(why: &'static str) -> Fail {
 }
 
 async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer, Fail> {
-    let Some(blob) = ask.grant else {
+    let Some(grant) = ask.grant else {
         return Err(connect_required("no connection is held for this upstream"));
     };
-    let grant = Grant::decode(&blob)
-        .ok_or_else(|| connect_required("the held connection could not be read"))?;
-    drop(blob);
     let now = io.now_s();
     let remaining = grant.expires_at.saturating_sub(now);
     if remaining > 0 && remaining >= ask.min_valid_s {

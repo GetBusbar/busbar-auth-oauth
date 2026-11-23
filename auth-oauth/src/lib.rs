@@ -277,7 +277,7 @@ impl Auth for OAuth {
 
     async fn outbound(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
         let binding = self.serving()?;
-        let ask = req.with(mint::Ask::parse)?;
+        let ask = req.with(|bytes| mint::Ask::parse(binding, bytes))?;
         let io = HostIo::new(h);
         // A failed mint carries its error number on the Fail (`Fail::with_error`); core logs and renders it.
         let answer = mint::outbound(&io, binding, ask).await?;
