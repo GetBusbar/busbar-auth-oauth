@@ -245,7 +245,7 @@ impl Jwk {
 pub(crate) struct JwkSet {
     pub keys: Vec<Jwk>,
     /// Identifiers of recognized public keys reserved for encryption.
-    pub(crate) encryption_kids: Vec<String>,
+    encryption_kids: Vec<String>,
     /// Entries skipped as not usable signing keys (RFC 7517 section 5: a consumer ignores keys it cannot use).
     pub skipped: usize,
 }
@@ -282,6 +282,12 @@ impl JwkSet {
             return Err("the key set holds no usable signing key");
         }
         Ok(set)
+    }
+
+    /// Whether the fetched set already identifies this signing or recognized encryption key.
+    pub(crate) fn contains_kid(&self, kid: &str) -> bool {
+        self.keys.iter().any(|key| key.kid.as_deref() == Some(kid))
+            || self.encryption_kids.iter().any(|id| id == kid)
     }
 
     /// The keys that fit `alg` and match `kid` when a key ID is given.
