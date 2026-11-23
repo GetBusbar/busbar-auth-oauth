@@ -1340,6 +1340,7 @@ fn http_endpoint_settings_require_an_authority_and_ignore_scheme_case() {
         assert_eq!(configured.endpoints(), vec![valid]);
     }
     for invalid in [
+        "https://idp.example/token#fragment",
         "https://?tenant=example",
         "https:///idp.example/token",
         "https:idp.example/token",
@@ -1745,7 +1746,12 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
         (
             JWT,
             r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-SECRET-MARK"}"#,
-            "token_uri must be an absolute HTTP or HTTPS endpoint",
+            "token_uri must be an http or https URL",
+        ),
+        (
+            JWT,
+            r#"{"client_email":"a","private_key":"AQID","token_uri":"https://idp.example/token#SECRET-MARK"}"#,
+            "token_uri must not contain a URL fragment",
         ),
         (JWT, "client-id:SECRET-MARK", "not a service-account key"),
     ] {
