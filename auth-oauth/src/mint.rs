@@ -249,7 +249,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: &Ask) -> Result<Answer
     let next = Grant {
         access: token.access,
         refresh: token.refresh.or(grant.refresh),
-        expires_at: now.saturating_add(expires_in),
+        expires_at: io.now_s().saturating_add(expires_in),
         scope: token.scope.or(grant.scope),
     };
     let update = next.encode()?;
