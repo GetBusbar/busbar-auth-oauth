@@ -353,6 +353,9 @@ impl Resource {
                 "the token names critical header parameters this verifier does not read",
             ));
         }
+        if !jws.encoded_payload() {
+            return Ok(bad("the token's b64 must be true when present"));
+        }
         let Some(alg) = jws.header_str("alg").and_then(Alg::from_name) else {
             return Ok(bad(
                 "the token's algorithm is not an asymmetric one this verifier reads",
@@ -392,7 +395,7 @@ impl Resource {
                 alg.sig(),
                 key.material.key(),
                 jws.signing_input.as_bytes(),
-                signature,
+                &signature,
             ))? {
                 valid = true;
                 break;
@@ -411,12 +414,8 @@ impl Resource {
                 why: String::from("the token has expired"),
             });
         }
-        if jws.payload.get("nbf").is_some() {
-            match jws.claim_u64("nbf") {
-                Some(nbf) if nbf <= now.saturating_add(CLOCK_SKEW_S) => {}
-                Some(_) => return Ok(bad("the token is not valid yet (nbf)")),
-                None => return Ok(bad("the token's nbf is not an integer")),
-            }
+        if let Err(why) = check_not_before(jws.payload.get("nbf"), now) {
+            return Ok(bad(why));
         }
         let Some(subject) = jws.claim_str("sub").filter(|s| !s.is_empty()) else {
             return Ok(bad("the token names no subject"));
@@ -490,17 +489,20 @@ impl Resource {
         if proof.header.get("crit").is_some() {
             return Ok(Err("the DPoP proof names critical header parameters"));
         }
+        if !proof.encoded_payload() {
+            return Ok(Err("the DPoP proof's b64 must be true when present"));
+        }
         let Some(alg) = proof.header_str("alg").and_then(Alg::from_name) else {
             return Ok(Err("the DPoP proof's algorithm is not an asymmetric one"));
         };
         let Some(jwk) = proof.header.get("jwk") else {
             return Ok(Err("the DPoP proof carries no jwk"));
         };
-        let (material, thumb_input) = match jwks::public_key(jwk) {
+        let (key, thumb_input) = match jwks::signing_key(jwk) {
             Ok(found) => found,
             Err(why) => return Ok(Err(why)),
         };
-        if !material.fits(alg) {
+        if !key.fits(alg) {
             return Ok(Err("the DPoP proof's key does not fit its algorithm"));
         }
         let Some(signature) = proof.signature_for(alg) else {
@@ -510,9 +512,9 @@ impl Resource {
         };
         if !checked(crypto.verify(
             alg.sig(),
-            material.key(),
+            key.material.key(),
             proof.signing_input.as_bytes(),
-            signature,
+            &signature,
         ))? {
             return Ok(Err("the DPoP proof's signature does not verify"));
         }
@@ -529,10 +531,9 @@ impl Resource {
         let Some(iat) = proof.claim_u64("iat") else {
             return Ok(Err("the DPoP proof states no integer iat"));
         };
-        let until = iat.saturating_add(MAX_PROOF_AGE_S);
-        if now > until || iat > now.saturating_add(CLOCK_SKEW_S) {
+        let Some(ttl_s) = proof_ttl(iat, now) else {
             return Ok(Err("the DPoP proof's iat is outside the window"));
-        }
+        };
         let Some(jti) = proof
             .claim_str("jti")
             .filter(|j| (1..=MAX_JTI_BYTES).contains(&j.len()))
@@ -551,10 +552,41 @@ impl Resource {
             ));
         }
         Ok(Ok(Replay {
-            ttl_s: until.saturating_sub(now).max(1),
+            ttl_s,
             key: format!("dpop/{thumbprint}/{jti}"),
         }))
     }
+}
+
+/// Whole-second not-before dates before the Unix epoch precede every host clock reading.
+fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
+    let Some(nbf) = nbf else {
+        return Ok(());
+    };
+    if let Some(date) = nbf.as_u64() {
+        if date > now.saturating_add(CLOCK_SKEW_S) {
+            return Err("the token is not valid yet (nbf)");
+        }
+        return Ok(());
+    }
+    if nbf.as_raw_number().is_some_and(|number| {
+        number
+            .as_str()
+            .strip_prefix('-')
+            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        return Ok(());
+    }
+    Err("the token's nbf is not an integer")
+}
+
+/// A proof is valid through its last permitted second. The replay store expires a claim at now + TTL.
+fn proof_ttl(iat: u64, now: u64) -> Option<u64> {
+    let until = iat.saturating_add(MAX_PROOF_AGE_S);
+    if now > until || iat > now.saturating_add(CLOCK_SKEW_S) {
+        return None;
+    }
+    Some(until.saturating_sub(now).saturating_add(1))
 }
 
 /// RFC 9068 section 4: `typ` is `at+jwt` or `application/at+jwt` (media types compare without case).
@@ -650,7 +682,42 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 mod tests {
     use busbar_plugin_abi::types::{Bytes, Pair, Str};
 
-    use super::{audience_of, Request};
+    use super::{audience_of, check_not_before, proof_ttl, Request, CLOCK_SKEW_S, MAX_PROOF_AGE_S};
+
+    #[test]
+    fn not_before_accepts_whole_pre_epoch_dates_and_observes_clock_skew() {
+        let now = 100;
+        assert!(check_not_before(None, now).is_ok());
+        for (date, valid) in [
+            ("-9223372036854775809", true),
+            ("-1", true),
+            ("0", true),
+            ("160", true),
+            ("161", false),
+            ("18446744073709551615", false),
+            ("-0.5", false),
+            (r#""-1""#, false),
+            ("null", false),
+        ] {
+            let nbf = sonic_rs::from_str(date).unwrap();
+            assert_eq!(check_not_before(Some(&nbf), now).is_ok(), valid, "{date}");
+        }
+    }
+
+    #[test]
+    fn replay_ttl_includes_the_last_second_of_proof_validity() {
+        let issued = 1_000;
+        let last = issued + MAX_PROOF_AGE_S;
+        assert_eq!(proof_ttl(issued, issued), Some(MAX_PROOF_AGE_S + 1));
+        assert_eq!(proof_ttl(issued, last), Some(1));
+        assert_eq!(proof_ttl(issued, last + 1), None);
+        assert_eq!(
+            proof_ttl(issued + CLOCK_SKEW_S, issued),
+            Some(MAX_PROOF_AGE_S + CLOCK_SKEW_S + 1)
+        );
+        assert_eq!(proof_ttl(issued + CLOCK_SKEW_S + 1, issued), None);
+        assert_eq!(proof_ttl(u64::MAX, u64::MAX), Some(1));
+    }
 
     #[test]
     fn audience_parser_requires_nonempty_array_members() {
