@@ -30,8 +30,8 @@ pub(crate) struct Token {
     pub expires_in: u64,
     pub refresh: Option<SecureVec>,
     pub scope: Option<String>,
-    /// The issuer supplied a scope member, even when it was empty or not a string.
-    pub scope_present: bool,
+    /// A supplied scope was not a unique, syntactically valid OAuth scope string.
+    pub invalid_scope_report: bool,
     /// RFC 8693's `issued_token_type`, when the reply states one.
     pub issued_token_type: Option<String>,
 }
@@ -186,16 +186,28 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
             .with_error(errors::MINT_FAILED));
         }
     }
+    let scope_present = fields.scope.is_some();
+    let scope = field_text(fields.scope)
+        .filter(|text| !text.is_empty())
+        .map(|text| credential_text(&text).to_owned());
+    let invalid_scope_report = fields.scope_repeated
+        || (scope_present
+            && scope.as_deref().is_none_or(|issued| {
+                !issued.split(' ').all(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+                })
+            }));
     Ok(Token {
         access,
         expires_in: fields
             .expires
             .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
         refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
-        scope_present: fields.scope.is_some(),
-        scope: field_text(fields.scope)
-            .filter(|t| !t.is_empty())
-            .map(|text| credential_text(&text).to_owned()),
+        scope,
+        invalid_scope_report,
         issued_token_type: field_text(fields.issued).map(|text| credential_text(&text).to_owned()),
     })
 }
@@ -258,6 +270,7 @@ struct ResponseFields<'a> {
     kind: Option<BorrowedRaw<'a>>,
     expires: Option<BorrowedRaw<'a>>,
     scope: Option<BorrowedRaw<'a>>,
+    scope_repeated: bool,
     issued: Option<BorrowedRaw<'a>>,
     error: Option<BorrowedRaw<'a>>,
 }
@@ -281,7 +294,10 @@ impl<'de> Deserialize<'de> for ResponseFields<'de> {
                         "refresh_token" => Some(&mut fields.refresh),
                         "token_type" => Some(&mut fields.kind),
                         "expires_in" => Some(&mut fields.expires),
-                        "scope" => Some(&mut fields.scope),
+                        "scope" => {
+                            fields.scope_repeated |= fields.scope.is_some();
+                            Some(&mut fields.scope)
+                        }
                         "issued_token_type" => Some(&mut fields.issued),
                         "error" => Some(&mut fields.error),
                         _ => None,
