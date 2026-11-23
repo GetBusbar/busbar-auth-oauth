@@ -224,6 +224,31 @@ fn malformed_encryption_jwks_entries_remain_unusable() {
     );
 }
 
+#[test]
+fn jose_objects_require_unique_names_even_for_unknown_members() {
+    let object = r#"{"extension":1,"extension":2}"#;
+    for (header, payload) in [(object, "{}"), ("{}", object)] {
+        let compact = format!(
+            "{}.{}.AA",
+            b64url(header.as_bytes()),
+            b64url(payload.as_bytes())
+        );
+        assert!(crate::jwks::Jws::parse(&compact).is_none());
+    }
+    assert!(JwkSet::parse(br#"{"keys":[],"keys":[]}"#).is_err());
+    let fields = format!(r#""kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB""#);
+    let bad = format!(r#"{{{fields},"kid":"first","kid":"second"}}"#);
+    let key = sonic_rs::from_str(&bad).unwrap();
+    assert!(crate::jwks::public_key(&key).is_err());
+    let only = format!(r#"{{"keys":[{bad}]}}"#);
+    assert!(JwkSet::parse(only.as_bytes()).is_err());
+    let mixed = format!(r#"{{"keys":[{bad},{{{fields},"kid":"ok"}}]}}"#);
+    let set = JwkSet::parse(mixed.as_bytes()).unwrap();
+    assert_eq!(set.keys.len(), 1);
+    assert_eq!(set.skipped, 1);
+    assert!(set.contains_kid("ok"));
+}
+
 /// A verifier opened from its config, holding `signer`'s key set.
 fn verifier(signer: &Signer) -> Resource {
     let Instance::Verify(cfg) =
