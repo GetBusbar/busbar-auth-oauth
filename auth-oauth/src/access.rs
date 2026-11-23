@@ -616,3 +616,24 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
         && no_default(host).eq_ignore_ascii_case(&no_default(authority))
         && htu_path == want_path
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+
+    #[test]
+    fn header_count_includes_fields_that_cannot_be_read_as_text() {
+        let req = Request {
+            method: "",
+            authority: "",
+            path: "",
+            headers: vec![
+                ("x-example", b"first"),
+                ("x-example", b"second\xff"),
+                ("x-other", b"unrelated"),
+            ],
+            now_s: 0,
+        };
+        assert_eq!(req.values("x-example").count(), 2);
+    }
+}
