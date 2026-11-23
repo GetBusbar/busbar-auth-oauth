@@ -215,7 +215,38 @@ fn expires_in_s(value: BorrowedRaw<'_>) -> Option<u64> {
     if let Ok(n) = text.parse::<u64>() {
         return Some(n);
     }
-    text.parse::<f64>().ok().and_then(float_secs)
+    decimal_secs(text)
+}
+
+fn decimal_secs(text: &str) -> Option<u64> {
+    // Retain the accepted syntax and finite range of the floating-point parser.
+    if text.starts_with('-') || !text.parse::<f64>().ok()?.is_finite() {
+        return None;
+    }
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exponent = exponent.parse::<isize>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            isize::MIN
+        } else {
+            isize::MAX
+        }
+    });
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let whole_digits = whole.len().saturating_add_signed(exponent);
+    // Twenty trailing zeroes saturate any nonzero u64 without an unbounded loop.
+    let padding = whole_digits
+        .saturating_sub(whole.len() + fraction.len())
+        .min(20);
+    let digits = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .chain(std::iter::repeat_n(b'0', padding));
+    Some(digits.take(whole_digits).fold(0_u64, |seconds, digit| {
+        seconds
+            .saturating_mul(10)
+            .saturating_add(u64::from(digit - b'0'))
+    }))
 }
 
 /// Original raw members selected by their first decoded key, including a null/wrong-shaped value.
@@ -293,10 +324,6 @@ fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     let mut decoded = SecureVec::zeroed(raw.len());
     let text: &str = sonic_rs::from_slice_borrowed(raw, &mut decoded).ok()?;
     Some(SecureVec::from(text.as_bytes()))
-}
-
-fn float_secs(f: f64) -> Option<u64> {
-    (f.is_finite() && f >= 0.0).then_some(f as u64)
 }
 
 /// A `Retry-After` `delay-seconds` value (RFC 9110 section 10.2.3).
