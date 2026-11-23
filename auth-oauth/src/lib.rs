@@ -82,7 +82,7 @@ pub const ERRORS: &[u16] = &[
 pub mod errors {
     /// A token endpoint answered a token that holds bytes invalid in a header value (was core's 4014).
     pub const TOKEN_NOT_A_HEADER_VALUE: u16 = 1;
-    /// A token endpoint answered 200 with an empty `access_token` (was core's 4015).
+    /// A token endpoint returned a 2xx response with an empty `access_token` (was core's 4015).
     pub const EMPTY_ACCESS_TOKEN: u16 = 2;
     /// A token mint failed: the endpoint was unreachable or answered an error (was core's 4016).
     pub const MINT_FAILED: u16 = 3;

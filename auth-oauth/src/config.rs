@@ -369,7 +369,7 @@ impl Instance {
 }
 
 /// The refusal of a bag in neither shape.
-const SHAPES: &str = "config: expected {style, credential, settings} or {verify}";
+pub(crate) const SHAPES: &str = "config: expected {style, credential, settings} or {verify}";
 
 fn required_in<'a>(member: &str, value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     match value.as_deref() {
