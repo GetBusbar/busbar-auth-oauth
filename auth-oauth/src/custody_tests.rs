@@ -377,11 +377,15 @@ mod q24 {
 
     #[test]
     fn native_token_late_failure_retains_only_the_sanitized_consumer_error() {
-        for suffix in [
-            br#"","unknown":"bad\q"}"#.as_slice(),
-            br#"","unknown":"\ud800"}"#,
-            br#""} trailing"#,
-            br#"","token_type":"mac"}"#,
+        const MALFORMED_JSON: &str = "the token endpoint answered a body that is not JSON";
+        for (suffix, expected_text) in [
+            (br#"","unknown":"bad\q"}"#.as_slice(), MALFORMED_JSON),
+            (br#"","unknown":"\ud800"}"#, MALFORMED_JSON),
+            (br#""} trailing"#, MALFORMED_JSON),
+            (
+                br#"","token_type":"mac"}"#,
+                "the token endpoint answered a token_type that is not bearer",
+            ),
         ] {
             let (_scan, mut proof) = wipe_proof();
             let (fail, text) = {
@@ -393,6 +397,7 @@ mod q24 {
                 (fail, text)
             };
             proof.assert_absent("OAuth native token late refusal with retained Fail/text");
+            assert_eq!(text, expected_text);
             std::hint::black_box((&fail, &text));
         }
     }
@@ -469,10 +474,16 @@ mod q24 {
     }
 
     #[test]
-    fn native_error_body_retains_no_unknown_credential_or_parse_excerpt() {
-        for suffix in [
-            br#"","error":"server_error"}"#.as_slice(),
-            br#"","late":"bad\q"}"#,
+    fn native_error_body_wipes_the_credential_and_reports_only_public_details() {
+        for (suffix, expected_text) in [
+            (
+                br#"","error":"server_error"}"#.as_slice(),
+                "the token endpoint returned an error (status 503, error server_error)",
+            ),
+            (
+                br#"","late":"bad\q"}"#,
+                "the token endpoint returned an error (status 503)",
+            ),
         ] {
             let (_scan, mut proof) = wipe_proof();
             let (fail, text) = {
@@ -506,6 +517,7 @@ mod q24 {
                 (fail, text)
             };
             proof.assert_absent("OAuth native error body with retained Fail/text");
+            assert_eq!(text, expected_text);
             std::hint::black_box((&fail, &text));
         }
     }
