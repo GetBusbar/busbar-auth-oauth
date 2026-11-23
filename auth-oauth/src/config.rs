@@ -300,11 +300,7 @@ impl AccessCfg {
         }
         let issuer = required_in("verify", &verify.issuer, "issuer")?.to_owned();
         let jwks_url = required_in("verify", &verify.jwks_url, "jwks_url")?;
-        if !is_http_url(jwks_url) {
-            return Err(config_refusal(
-                "verify.jwks_url: must be an http or https URL",
-            ));
-        }
+        http_endpoint(jwks_url).map_err(|why| config_refusal(format!("verify.jwks_url: {why}")))?;
         let jwks_ttl_secs = match verify.jwks_ttl_secs {
             None => DEFAULT_JWKS_TTL_SECS,
             Some(0) => return Err(config_refusal("verify.jwks_ttl_secs: must be at least 1")),
@@ -392,18 +388,27 @@ fn words() -> String {
 }
 
 /// Check the HTTP(S) scheme and authority without rewriting the endpoint the host will read.
-fn is_http_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
+fn http_endpoint(url: &str) -> Result<(), &'static str> {
+    const INVALID: &str = "must be an http or https URL";
+    let (scheme, rest) = url.split_once("://").ok_or(INVALID)?;
     // The URL parser can recover a host from extra slashes. Require the configured authority explicitly.
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && !authority.is_empty()
-        && !rest
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || rest
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
-        && Url::parse(url).is_ok_and(|parsed| parsed.host_str().is_some())
+    {
+        return Err(INVALID);
+    }
+    let parsed = Url::parse(url).map_err(|_| INVALID)?;
+    if parsed.host_str().is_none() {
+        return Err(INVALID);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not include URL user information");
+    }
+    Ok(())
 }
 
 /// RFC 6749 sections 3.1 and 3.2 prohibit fragments on authorization and token endpoints.
@@ -411,10 +416,7 @@ pub(crate) fn oauth_endpoint(url: &str) -> Result<(), &'static str> {
     if url.contains('#') {
         return Err("must not contain a URL fragment");
     }
-    if !is_http_url(url) {
-        return Err("must be an http or https URL");
-    }
-    Ok(())
+    http_endpoint(url)
 }
 
 fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
