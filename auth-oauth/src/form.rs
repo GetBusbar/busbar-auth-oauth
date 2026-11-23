@@ -131,13 +131,16 @@ fn decode(text: &str) -> Option<SecureVec> {
 pub(crate) fn with_query(base: &str, query: &str) -> Option<String> {
     let sep = if let Some((_, existing)) = base.split_once('?') {
         // Generated parameter names are unreserved ASCII. Only existing names need form decoding.
+        let generated_names: Vec<_> = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('=').map(|(name, _)| name.as_bytes()))
+            .collect();
         for pair in existing.split('&') {
             let (name, _) = pair.split_once('=').unwrap_or((pair, ""));
             let name = decode(name);
-            if query
-                .split('&')
-                .filter_map(|p| p.split_once('='))
-                .any(|(key, _)| name.as_deref() == Some(key.as_bytes()))
+            if name
+                .as_deref()
+                .is_some_and(|name| generated_names.contains(&name))
             {
                 return None;
             }
