@@ -5,7 +5,7 @@
 //! by handle and one FETCH. The production [`HostIo`] maps each onto the one host service or Need step it is (IF
 //! §5.1, §6.3); the unit tests drive the same mint and login code through a scripted double, so the token-endpoint
 //! behaviour is tested without an ABI host. `random` and `digest` serve the login's PKCE pair, which this plugin
-//! mints itself (E01 phase 2): core mints only the state key and the nonce. The plugin holds no DRBG and no hash of
+//! mints itself (E01 phase 2). Core supplies the state key and nonce. The plugin holds no DRBG and no hash of
 //! its own.
 
 use core::future::Future;
