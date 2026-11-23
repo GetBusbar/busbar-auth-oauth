@@ -11,7 +11,7 @@ First-party signed kind:auth plugin cdylib: the oauth auth, packaged as a droppa
 
 ## What it is for
 
-`busbar-auth-oauth` provides three outbound OAuth styles through the `oauth` auth module. It mints from the operator's credential and presents the resulting bearer; it does not forward a caller's credential.
+`busbar-auth-oauth` provides four outbound OAuth styles through the `oauth` auth module. Three mint a bearer from a credential configured for the binding. The `oauth-connection` style presents the caller's own OAuth grant.
 
 ## Config
 
@@ -20,10 +20,13 @@ First-party signed kind:auth plugin cdylib: the oauth auth, packaged as a droppa
 | `jwt-bearer` | Service-account JSON containing `client_email` and a PKCS#8 RSA `private_key` | `token_uri?`, `scope?`, `subject?`, `max_response_bytes?` |
 | `oauth-client-credentials` | `client_id:client_secret` | `token_url`, `scope?`, `max_response_bytes?` |
 | `oauth-token-exchange` | Busbar's subject token | `token_url`, `resource`, `subject_token_type?`, `max_response_bytes?` |
+| `oauth-connection` | None (public client) | `issuer`, `resource`, `client_id`, `redirect_uri`, `authorization_endpoint`, `token_endpoint`, `scopes?`, `max_response_bytes?` |
 
 `jwt-bearer` uses the Google service-account profile of RFC 7523: RS256 with `iss`, `aud`, `iat`, `exp` and a `scope` claim. The default scope is `https://www.googleapis.com/auth/cloud-platform`. It includes `sub` only when `subject` is configured. The host resolves key files through `api_key: {file: <path>}`; the plugin receives JSON and opens no file. A host-judged `token_uri` selects the dial target; the credential's own `token_uri` remains the assertion audience.
 
 Client credentials use RFC 6749 section 4.4. An omitted scope leaves the request unscoped. Token exchange uses RFC 8693, binds the result to `resource`, and caches each request's scope separately. `subject_token_type` defaults to `urn:ietf:params:oauth:token-type:access_token`.
+
+`oauth-connection` uses the authorization code flow with PKCE so each caller can consent to the upstream authorization server. Configure the callback URI that Busbar serves for `redirect_uri`, and provide HTTP or HTTPS URLs for both endpoints. Omit `credential` for this public client. Busbar presents the caller's access token and refreshes it when its remaining lifetime falls below the required minimum. The caller must connect again when the grant is missing or the authorization server rejects the refresh token as invalid.
 
 `max_response_bytes` defaults to 256 KiB and accepts 1024 through 1048576 bytes. Blank or mistyped settings are refused by name. Unknown keys are refused; the keys a 1.5.5 binding carried whatever its style (`token_url`, `token_uri`, `scope`, `subject`) are dropped with a warning when a style that does not read them opens.
 
@@ -49,13 +52,21 @@ Both token endpoint needs are in the `provider` egress class, the class of a dia
 ## Build
 
 ```bash
-cargo build --release -p busbar-auth-oauth-plugin
+cargo build --release --locked -p busbar-auth-oauth-plugin --features dropped-in
 ```
 
 ## Tests
 
+Build the plugin first, then run the command for your platform.
+
 ```bash
-cargo test --workspace --locked
+# Linux
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oauth_plugin.so" \
+  cargo test --release --workspace --locked
+
+# macOS
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oauth_plugin.dylib" \
+  cargo test --release --workspace --locked
 ```
 
 ## License
