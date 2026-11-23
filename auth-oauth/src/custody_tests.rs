@@ -144,6 +144,7 @@ fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
         ("[]", 0),
         ("{}", 0),
         ("\" 7.5 \"", 7),
+        ("\"0.99999999999999999\"", 0), // Rounds to 1.0 in f64.
     ] {
         let body = format!(
             r#"{{"access_token":"a\u0062","expires_in":{wire},"token_type":null,"token_type":"mac"}}"#
