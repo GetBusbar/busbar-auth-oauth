@@ -459,6 +459,12 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
 
 #[test]
 fn token_exchange_refuses_an_issued_token_that_is_not_an_access_token() {
+    let empty =
+        Script::new(1, "s").reply(200, &[], r#"{"access_token":"t","issued_token_type":""}"#);
+    assert_eq!(
+        fail_of(mint_with(&empty, EXCHANGE, &Ask::default())).code(),
+        failed::F_PROTOCOL
+    );
     let io = Script::new(1, "s").reply(
         200,
         &[],
@@ -509,7 +515,11 @@ fn jwt_bearer_signs_through_the_host_and_posts_the_assertion() {
 fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     let with_sub = r#"{"style":"jwt-bearer","credential":{"$secret":1},
         "settings":{"subject":"admin@corp.example","scope":"s1","token_uri":"https://idp.example/t"}}"#;
-    let io = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    let credential = SERVICE_ACCOUNT.replace(
+        r#""client_email":"#,
+        r#""token_uri":"urn:example:audience","client_email":"#,
+    );
+    let io = Script::new(1_000, &credential).reply(200, &[], OK_TOKEN);
     mint_with(&io, with_sub, &Ask::default()).unwrap();
     let input = String::from_utf8(io.signed.lock().unwrap()[0].1.clone()).unwrap();
     use base64::Engine as _;
@@ -519,12 +529,14 @@ fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     let claims = String::from_utf8(claims).unwrap();
     assert!(claims.contains(r#""scope":"s1""#) && claims.contains(r#""sub":"admin@corp.example""#));
     // The binding's token_uri is dialled; the service account's own stays the audience.
+    assert!(claims.contains(r#""aud":"urn:example:audience""#));
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
 }
 
 #[test]
 fn a_malformed_service_account_is_refused_without_echoing_the_key() {
     for credential in [
+        r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-token-endpoint"}"#,
         "not json",
         r#"{"client_email":"","private_key":"x"}"#,
         r#"{"client_email":"a","private_key":"-----BEGIN PRIVATE KEY-----\n@@@@\n-----END PRIVATE KEY-----"}"#,
@@ -1404,11 +1416,15 @@ fn the_form_encodes_everything_outside_the_unreserved_set() {
         Some("two words more")
     );
     assert_eq!(form::query_value("a=1", "z"), None);
-    assert_eq!(form::with_query("https://h/p", "q=1"), "https://h/p?q=1");
     assert_eq!(
-        form::with_query("https://h/p?x=1", "q=1"),
+        form::with_query("https://h/p", "q=1").unwrap(),
+        "https://h/p?q=1"
+    );
+    assert_eq!(
+        form::with_query("https://h/p?x=1", "q=1").unwrap(),
         "https://h/p?x=1&q=1"
     );
+    assert!(form::with_query("https://h/p?client%5Fid=x", "client_id=x").is_none());
 }
 
 #[test]
@@ -1671,6 +1687,11 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
             JWT,
             r#"{"client_email":"","private_key":"AAEC"}"#,
             "names no client_email",
+        ),
+        (
+            JWT,
+            r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-SECRET-MARK"}"#,
+            "token_uri must be an absolute HTTP or HTTPS endpoint",
         ),
         (JWT, "client-id:SECRET-MARK", "not a service-account key"),
     ] {
