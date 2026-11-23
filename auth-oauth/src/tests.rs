@@ -1303,7 +1303,7 @@ fn complete_exchanges_the_code_with_the_verifier_from_state_and_answers_the_gran
 }
 
 #[test]
-fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
+fn complete_checks_state_and_issuer_and_classifies_callback_errors() {
     let b = connection_cfg(CONNECTION);
     let io = Script::new(1, "");
     let run = |query: &str, state: &str| {
@@ -1350,19 +1350,39 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
         );
         assert_eq!(bad.code(), kind::SECURITY_CHECK, "verifier {verifier:?}");
     }
-    let unreadable = run("error=%FF&state=k", STATE);
-    assert_eq!(unreadable.code(), refused::R_DENIED);
-    assert!(unreadable.text().contains("unreadable"));
-    let declined = run("error=access_denied&state=k", STATE);
-    assert_eq!(declined.code(), refused::R_DENIED);
-    assert!(declined.text().contains("access_denied"));
-    for error in ["server_error", "temporarily_unavailable"] {
-        let outage = run(&format!("error={error}&state=k"), STATE);
+    for (error, named) in [
+        ("%FF", "unreadable"),
+        ("access_denied", "access_denied"),
+        ("provider_specific", "provider_specific"),
+    ] {
+        let refusal = run(&format!("error={error}&state=k"), STATE);
         assert_eq!(
-            (outage.status(), outage.code()),
-            (Status::FAILED, failed::F_UPSTREAM)
+            (refusal.status(), refusal.code()),
+            (Status::REFUSED, refused::R_DENIED)
         );
-        assert!(outage.text().contains(error));
+        assert!(refusal.text().contains(named));
+    }
+    for error in [
+        "invalid_request",
+        "unauthorized_client",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+    ] {
+        let failure = run(
+            &format!("error={error}&error_description=provider-detail&state=k"),
+            STATE,
+        );
+        assert_eq!(
+            (failure.status(), failure.code()),
+            (Status::FAILED, failed::F_UPSTREAM),
+            "{error}"
+        );
+        assert_eq!(
+            failure.text(),
+            format!("the authorization server could not complete the connection ({error})")
+        );
     }
     let no_code = run("state=k", STATE);
     assert_eq!(no_code.code(), refused::R_INVALID);
