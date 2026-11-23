@@ -11,9 +11,13 @@
 //! `F_MIN_VALID_S` (core's margin, a fact core states), and otherwise refreshes it (one FETCH) and answers the new
 //! grant as `GRANT_UPDATE`.
 
+use core::mem::size_of;
+
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::records::{tag, FactRec, Full, Records, Writer};
+use busbar_plugin_abi::records::{
+    record_size, tag, FactRec, Full, PairRec, Pod, Records, Reply, Writer,
+};
 use busbar_plugin_abi::secure::SecureVec;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
@@ -32,6 +36,15 @@ pub(crate) const JWT_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
 const EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 /// RFC 7523 section 2.1.
 const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+const AUTHORIZATION_NAME: &[u8] = b"authorization";
+const BEARER_PREFIX: &[u8] = b"Bearer ";
+const AUTHORIZATION_PAIR_PREFIX_LEN: usize =
+    size_of::<PairRec>() + AUTHORIZATION_NAME.len() + BEARER_PREFIX.len();
+
+fn pod_bytes<T: Pod>(value: &T) -> &[u8] {
+    value.as_bytes()
+}
 
 /// What one `outbound` call asks: the per-call down-scope (O_SCOPE, only for a STYLE_SCOPE style), the caller's
 /// stored grant (O_CALLER_GRANT, only for a STYLE_CALLER style) and core's margin (`F_MIN_VALID_S`).
@@ -91,12 +104,41 @@ impl Answer {
         }
     }
 
+    /// Size the terminal reply for all records before writing any of them.
+    pub(crate) fn reply(&self) -> Result<Reply, Full> {
+        let header_size = AUTHORIZATION_PAIR_PREFIX_LEN
+            .checked_add(self.token.len())
+            .and_then(record_size)
+            .ok_or(Full)?;
+        let grant_size = match &self.grant_update {
+            Some(grant) => record_size(grant.len()).ok_or(Full)?,
+            None => 0,
+        };
+        let cache_size = record_size(size_of::<FactRec>()).ok_or(Full)?;
+        let capacity = header_size
+            .checked_add(grant_size)
+            .and_then(|size| size.checked_add(cache_size))
+            .ok_or(Full)?;
+        let mut reply = Reply::with_capacity(capacity);
+        self.write(&mut reply)?;
+        Ok(reply)
+    }
+
     /// SET_HEADER, GRANT_UPDATE? and FACT(F_CACHE_S), in the frozen order.
     pub(crate) fn write(&self, w: &mut impl Writer) -> Result<(), Full> {
-        let mut value = SecureVec::new();
-        value.extend_from_slice(b"Bearer ");
-        value.extend_from_slice(&self.token);
-        w.put_pair(atag::SET_HEADER, "authorization", &value)?;
+        let pair = PairRec {
+            name_len: u32::try_from(AUTHORIZATION_NAME.len()).map_err(|_| Full)?,
+            _r: 0,
+        };
+        w.put_parts(
+            atag::SET_HEADER,
+            &[
+                pod_bytes(&pair),
+                AUTHORIZATION_NAME,
+                BEARER_PREFIX,
+                &self.token,
+            ],
+        )?;
         if let Some(grant) = &self.grant_update {
             w.put(atag::GRANT_UPDATE, grant)?;
         }
