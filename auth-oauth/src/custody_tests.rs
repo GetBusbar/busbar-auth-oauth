@@ -450,6 +450,7 @@ mod q24 {
             "https://idp.example/token",
             form,
             1_048_576,
+            token::GrantUse::Outbound,
         ));
         let Err(token::Rejected::Fail(fail)) = result else {
             panic!("503 must be a failed mint");
@@ -488,6 +489,7 @@ mod q24 {
                     "https://idp.example/token",
                     Form::new(),
                     1_048_576,
+                    token::GrantUse::Outbound,
                 ));
                 let fail = match result {
                     Err(token::Rejected::Fail(fail)) => fail,
