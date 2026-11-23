@@ -341,13 +341,17 @@ fn response_fields<'a>(
     }
 }
 
-/// Selected strings use an independent guarded arena; only final guarded bytes escape it.
+/// Unescaped strings copy directly from their validated JSON span. Escapes use a guarded arena.
 fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     let field = field?;
     if field.kind() != JsonType::String {
         return None;
     }
     let raw = field.as_json().as_bytes();
+    let content = raw.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    if !content.contains(&b'\\') {
+        return Some(SecureVec::from(content));
+    }
     let mut decoded = SecureVec::zeroed(raw.len());
     let text: &str = sonic_rs::from_slice_borrowed(raw, &mut decoded).ok()?;
     Some(SecureVec::from(text.as_bytes()))
