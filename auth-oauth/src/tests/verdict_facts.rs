@@ -150,6 +150,26 @@ fn rsa_oaep_jwks_preserves_encryption_key_identifiers() {
 }
 
 #[test]
+fn encryption_algorithm_alone_identifies_an_encryption_key() {
+    let body = format!(
+        r#"{{"keys":[{{"kty":"RSA","alg":"RSA-OAEP-256","kid":"enc","n":"{RSA_MODULUS}","e":"AQAB"}}]}}"#
+    );
+    let set = JwkSet::parse(body.as_bytes()).unwrap();
+    assert!(set.keys.is_empty());
+    assert!(set.contains_kid("enc"));
+}
+
+#[test]
+fn rsa_public_key_requires_an_odd_exponent_in_range() {
+    for exponent in ["AA", "AQ", "Ag", RSA_MODULUS] {
+        let body = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"enc","n":"{RSA_MODULUS}","e":"{exponent}"}}]}}"#
+        );
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn rsa_public_jwk_refuses_private_member_names() {
     let public = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"}}"#);
     let jwk = sonic_rs::from_str(&public).unwrap();

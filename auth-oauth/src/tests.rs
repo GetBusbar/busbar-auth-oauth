@@ -46,6 +46,20 @@ fn rsa_jwk_modulus_requires_at_least_2048_bits() {
     }
 }
 
+#[test]
+fn rsa_jwk_modulus_requires_odd_minimally_encoded_bytes() {
+    let mut even = [1_u8; 256];
+    even[0] = 0x80;
+    even[255] = 2;
+    let mut padded = vec![0, 0x80];
+    padded.extend([1_u8; 255]);
+    for bytes in [even.as_slice(), padded.as_slice()] {
+        let n = b64url(bytes);
+        let key = sonic_rs::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
+        assert!(crate::jwks::public_key(&key).is_err());
+    }
+}
+
 /// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
 /// reads plus the 1.5.5 shared keys, and refusing any other.
 #[test]
