@@ -6,6 +6,7 @@
 //! whole image). No `unsafe`, no raw ABI door.
 
 use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -92,6 +93,7 @@ struct Script {
     now: u64,
     after_post: Option<u64>,
     secret: SecureVec,
+    secret_reads: AtomicUsize,
     rng_down: bool,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
     posts: Mutex<Vec<(String, String)>>,
@@ -104,6 +106,7 @@ impl Script {
             now,
             after_post: None,
             secret: SecureVec::from(secret.as_bytes()),
+            secret_reads: AtomicUsize::new(0),
             rng_down: false,
             replies: Mutex::new(VecDeque::new()),
             posts: Mutex::new(Vec::new()),
@@ -180,6 +183,7 @@ impl Io for Script {
     }
 
     async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        self.secret_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self.secret.clone())
     }
 
@@ -1473,6 +1477,11 @@ fn a_marked_inline_key_is_not_converted_and_mints() {
         "dropping core's marker is not a change: no CONFIG is answered"
     );
     assert!(notes.is_empty());
+    assert_eq!(
+        io.secret_reads.load(Ordering::Relaxed),
+        1,
+        "opening uses one secret read for classification and validation"
+    );
     let answer = block_on(mint::outbound(
         &io,
         oauth.serving().unwrap(),
