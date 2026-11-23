@@ -210,19 +210,13 @@ async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answ
             .with_error(errors::MINT_FAILED));
         }
     }
-    if let Some(requested) = scope.filter(|_| token.scope_present) {
-        let requested: std::collections::BTreeSet<_> =
-            requested.split(' ').filter(|s| !s.is_empty()).collect();
-        let valid = token.scope.as_deref().is_some_and(|issued| {
-            issued.split(' ').all(|scope| {
-                !scope.is_empty()
-                    && scope
-                        .bytes()
-                        .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
-                    && requested.contains(scope)
-            })
+    if let Some(requested) = scope {
+        let within_request = token.scope.as_deref().is_none_or(|issued| {
+            let requested: std::collections::BTreeSet<_> =
+                requested.split(' ').filter(|s| !s.is_empty()).collect();
+            issued.split(' ').all(|name| requested.contains(name))
         });
-        if !valid {
+        if token.invalid_scope_report || !within_request {
             return Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token exchange returned an invalid scope or granted scope outside the requested down-scope",
