@@ -254,7 +254,7 @@ fn fail_of<T>(r: Result<T, Fail>) -> Fail {
 }
 
 fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
-    block_on(mint::outbound(script, &binding(config), ask))
+    block_on(mint::outbound(script, &binding(config), ask.clone()))
 }
 
 /// What an answer wrote: (tag, body) of every record.
@@ -799,7 +799,7 @@ impl Io for RsaHost {
 #[test]
 fn a_generated_rsa_service_account_mints_a_token_from_a_verified_assertion() {
     let host = RsaHost::generate(1_700_000_000);
-    let answer = block_on(mint::outbound(&host, &binding(JWT), &Ask::default())).unwrap();
+    let answer = block_on(mint::outbound(&host, &binding(JWT), Ask::default())).unwrap();
     assert_eq!(
         (credential_text(&answer.token), answer.cache_s),
         ("minted-by-rsa", 3_599)
@@ -826,7 +826,7 @@ fn an_assertion_signed_by_another_key_is_refused_by_the_mock_endpoint() {
     let fail = fail_of(block_on(mint::outbound(
         &host,
         &binding(JWT),
-        &Ask::default(),
+        Ask::default(),
     )));
     assert_eq!(
         (fail.status(), fail.code()),
@@ -1665,7 +1665,7 @@ fn a_marked_inline_key_is_not_converted_and_mints() {
     let answer = block_on(mint::outbound(
         &io,
         oauth.serving().unwrap(),
-        &Ask::default(),
+        Ask::default(),
     ))
     .unwrap();
     assert_eq!(credential_text(&answer.token), "tok");
@@ -1700,11 +1700,7 @@ fn an_unmarked_credential_is_never_converted_and_a_non_key_is_refused_at_open_an
             .starts_with("credential: service-account JSON is invalid: not a service-account key"));
         assert!(fail.text().contains("api_key: {file: <path>}"));
         assert!(!fail.text().contains("SECRET-MARK") && !fail.text().contains("/abs/key.json"));
-        let fail = fail_of(block_on(mint::outbound(
-            &io,
-            &binding(JWT),
-            &Ask::default(),
-        )));
+        let fail = fail_of(block_on(mint::outbound(&io, &binding(JWT), Ask::default())));
         assert_eq!(fail.code(), refused::R_CONFIG, "{resolved:?}");
         assert!(fail
             .text()
@@ -1827,7 +1823,7 @@ fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
     let answer = block_on(mint::outbound(
         &restarted,
         oauth.serving().unwrap(),
-        &Ask::default(),
+        Ask::default(),
     ))
     .unwrap();
     assert_eq!(credential_text(&answer.token), "minted-by-rsa");
