@@ -17,11 +17,10 @@
 //!   caller's grant (O_CALLER_GRANT, `STYLE_CALLER`), refreshing it when its remaining validity is below
 //!   F_MIN_VALID_S (GRANT_UPDATE), and answers R_CONNECT_REQUIRED when there is none or the refresh token is dead.
 //!
-//! **Stateless (IF §12.2, §17 P r23).** `outbound` is one mint per call: one FETCH of the token endpoint, then
-//! SET_HEADER `authorization: Bearer <token>` + F_CACHE_S = the issuer's `expires_in` (0 included), or FAILED with
-//! the endpoint's Retry-After fact, or REFUSED. Core owns the credential cache, its single-flight, refresh-ahead,
-//! failure window, rate floor and hold cap; this plugin keeps no token, no cell, no ticket, no scheduler, no
-//! backoff and no timing constant.
+//! **Outbound credentials (IF §12.2).** An outbound call makes at most one token-endpoint FETCH. A live caller
+//! grant that meets the requested minimum needs none. On success the plugin writes SET_HEADER and F_CACHE_S:
+//! the remaining lifetime for a held grant, or the new token’s lifetime after a mint. The host owns storage,
+//! caching and retry timing. The verifier holds its public key set between calls.
 //!
 //! **Migration (round 31).** `open` (and `check`) bring an older bag to the current shape first (`migrate`), keyed
 //! on the bag's own shape (a forwarded settings key the style does not read is dropped); `Open::settled` returns the
