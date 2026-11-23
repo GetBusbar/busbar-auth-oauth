@@ -57,16 +57,10 @@ cargo build --release --locked -p busbar-auth-oauth-plugin --features dropped-in
 
 ## Tests
 
-Build the plugin first, then run the command for your platform.
+The integration suites exercise the linked `PLUGIN`. Use Nextest to run each test in its own process.
 
 ```bash
-# Linux
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oauth_plugin.so" \
-  cargo test --release --workspace --locked
-
-# macOS
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oauth_plugin.dylib" \
-  cargo test --release --workspace --locked
+cargo nextest run --locked --workspace --all-features
 ```
 
 ## License
