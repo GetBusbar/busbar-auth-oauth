@@ -5,7 +5,7 @@
     "plugin": "oauth",
     "slug": "token-not-a-header-value",
     "title": "OAuth access token contains bytes invalid in a header value",
-    "summary": "A token endpoint answered a 200 whose access_token holds a byte that cannot appear in an HTTP header value, so no authorization header can carry it. The call is failed, never sent unauthenticated. Replaces core's BUSBAR-4014.",
+    "summary": "A token endpoint answered a 2xx response whose access_token holds a byte that cannot appear in an HTTP header value, so no authorization header can carry it. The call is failed, never sent unauthenticated. Replaces core's BUSBAR-4014.",
     "action": "Investigate the token endpoint: a token with a control character or a space in it is malformed. Calls to that upstream fail until a well-formed token is minted.",
     "since": "1.6.0",
     "retired": false
@@ -15,9 +15,9 @@
     "number": 2,
     "plugin": "oauth",
     "slug": "empty-access-token",
-    "title": "OAuth token endpoint answered a 200 with no access token",
-    "summary": "The token endpoint answered 200 but its access_token is missing or empty. The call is failed rather than sent with no credential. Replaces core's BUSBAR-4015.",
-    "action": "Check the client, scope and audience configuration: a 200 with no token usually means a misconfigured client. Calls to that upstream fail until the endpoint answers a token.",
+    "title": "OAuth token endpoint returned no access token in a 2xx response",
+    "summary": "The token endpoint returned a 2xx response whose access_token is missing or empty. The call is failed rather than sent with no credential. Replaces core's BUSBAR-4015.",
+    "action": "Check the client, scope and audience configuration: a successful HTTP response with no token usually means a misconfigured client. Calls to that upstream fail until the endpoint answers a token.",
     "since": "1.6.0",
     "retired": false
   },

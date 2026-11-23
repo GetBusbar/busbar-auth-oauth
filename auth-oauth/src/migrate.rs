@@ -32,7 +32,7 @@ use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
-use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style};
+use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style, SHAPES};
 use crate::io::Io;
 use crate::{jwt, mint};
 
@@ -68,11 +68,10 @@ impl Settled {
 /// `config` in any shape this plugin has taken, as the current one.
 ///
 /// # Errors
-/// `R_CONFIG`, naming the field and never echoing a value, for a bag in no known shape, one that fails the
+/// `R_CONFIG`, naming the shape or field without echoing a value, for a bag in no known shape, one that fails the
 /// style's own checks, or a `$migrated` marker this plugin cannot honour.
 pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
-    let mut bag: Bag = sonic_rs::from_slice(config)
-        .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
+    let mut bag: Bag = sonic_rs::from_slice(config).map_err(|_| config_refusal(SHAPES))?;
     let mut notes = Vec::new();
     let mut changed = false;
     // Core's marker is a fact about this open, never part of the canonical bag: it is dropped here. Dropping it is
