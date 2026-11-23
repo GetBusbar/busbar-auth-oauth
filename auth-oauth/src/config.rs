@@ -571,6 +571,28 @@ impl Binding {
                         "settings.authorization_endpoint: must not contain a URL fragment",
                     ));
                 }
+                if let Some((_, query)) = authorization_endpoint.split_once('?') {
+                    let sends_scope = settings
+                        .scopes
+                        .as_ref()
+                        .is_some_and(|scopes| !scopes.is_empty());
+                    if url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| {
+                        matches!(
+                            name.as_ref(),
+                            "response_type"
+                                | "client_id"
+                                | "redirect_uri"
+                                | "state"
+                                | "code_challenge"
+                                | "code_challenge_method"
+                                | "resource"
+                        ) || (name == "scope" && sends_scope)
+                    }) {
+                        return Err(config_refusal(
+                            "settings.authorization_endpoint: query repeats a login parameter",
+                        ));
+                    }
+                }
                 Binding::Connection(Connection {
                     issuer,
                     resource,
