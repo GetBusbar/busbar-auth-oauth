@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `oauth` plugin through the SDK's auth suite and `migrate` suite (IF section 14), on the safe test host: the
-//! generic cases (describe, open, close, the entry guard, zeroize) on the plugin's own `PLUGIN` and, in CI, its
-//! release cdylib through admit (`BUSBAR_PLUGIN_CDYLIB`). No `unsafe`, no raw door.
+//! The SDK's auth and migration suites (IF section 14) exercise the linked `PLUGIN` through the safe test host.
 //!
 //! The token-endpoint behaviour (the mint, the refresh, the login, the Retry-After facts) is held by the unit tests
 //! in `auth-oauth/src/tests.rs`, over a scripted host; the suite has no outbound or login case type.
