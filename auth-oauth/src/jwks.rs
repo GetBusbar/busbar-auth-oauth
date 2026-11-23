@@ -341,7 +341,13 @@ fn is_public_encryption_key(entry: &Value) -> bool {
                 return false;
             }
             (
-                &["RSA1_5", "RSA-OAEP", "RSA-OAEP-256"],
+                &[
+                    "RSA1_5",
+                    "RSA-OAEP",
+                    "RSA-OAEP-256",
+                    "RSA-OAEP-384",
+                    "RSA-OAEP-512",
+                ],
                 &["encrypt", "wrapKey"],
             )
         }
