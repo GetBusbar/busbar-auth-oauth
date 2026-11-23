@@ -551,12 +551,13 @@ fn at_jwt(typ: Option<&str>) -> bool {
     bare.eq_ignore_ascii_case("at+jwt")
 }
 
-/// The token's `aud` as the one audience to state: a string, or an array of exactly one string, as written; an
-/// array of several states none (core then admits it on no audience-bound route).
+/// The token's `aud` as the one audience to state: a string, or an array of exactly one string, as written.
+/// An array of multiple nonempty strings states none (core then admits it on no audience-bound route).
 ///
 /// # Errors
 /// RFC 9068 section 2.2 makes `aud` required: absent, empty or not strings is a refusal.
 fn audience_of(aud: Option<&Value>) -> Result<Option<String>, &'static str> {
+    let empty_audience = "the token names an empty audience";
     let Some(aud) = aud else {
         return Err("the token names no audience");
     };
@@ -567,14 +568,22 @@ fn audience_of(aud: Option<&Value>) -> Result<Option<String>, &'static str> {
         match list.as_slice() {
             [] => return Err("the token names no audience"),
             [only] => Some(only.as_str().ok_or(invalid_entry)?),
-            entries if entries.iter().all(|entry| entry.as_str().is_some()) => None,
-            _ => return Err(invalid_entry),
+            entries => {
+                let mut has_empty = false;
+                for entry in entries {
+                    has_empty |= entry.as_str().ok_or(invalid_entry)?.is_empty();
+                }
+                if has_empty {
+                    return Err(empty_audience);
+                }
+                None
+            }
         }
     } else {
         return Err("the token's aud is not a string or a list of strings");
     };
     match one {
-        Some("") => Err("the token names an empty audience"),
+        Some("") => Err(empty_audience),
         Some(text) if text.len() <= VF_AUDIENCE_MAX => Ok(Some(text.to_owned())),
         _ => Ok(None),
     }
@@ -623,7 +632,29 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 mod tests {
     use busbar_plugin_abi::types::{Bytes, Pair, Str};
 
-    use super::Request;
+    use super::{audience_of, Request};
+
+    #[test]
+    fn audience_parser_requires_nonempty_array_members() {
+        for (text, expected) in [
+            (
+                r#"["catalog",""]"#,
+                Err("the token names an empty audience"),
+            ),
+            (
+                r#"["","catalog"]"#,
+                Err("the token names an empty audience"),
+            ),
+            (
+                r#"["",7]"#,
+                Err("the token's aud holds a value that is not a string"),
+            ),
+            (r#"["catalog","warehouse"]"#, Ok(None)),
+        ] {
+            let aud: sonic_rs::Value = sonic_rs::from_str(text).unwrap();
+            assert_eq!(audience_of(Some(&aud)), expected, "{text}");
+        }
+    }
 
     #[test]
     fn header_count_includes_fields_that_cannot_be_read_as_text() {
