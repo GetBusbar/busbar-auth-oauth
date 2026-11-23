@@ -80,7 +80,7 @@ pub const ERRORS: &[u16] = &[
 
 /// The numbers in [`ERRORS`], by name.
 pub mod errors {
-    /// A token endpoint answered a token that holds bytes invalid in a header value (was core's 4014).
+    /// A token endpoint returned a token containing bytes outside visible ASCII (was core's 4014).
     pub const TOKEN_NOT_A_HEADER_VALUE: u16 = 1;
     /// A token endpoint returned a 2xx response with an empty `access_token` (was core's 4015).
     pub const EMPTY_ACCESS_TOKEN: u16 = 2;
@@ -287,8 +287,8 @@ impl Auth for OAuth {
         Ok(reply)
     }
 
-    /// A verifier's key set, fetched again (core schedules it on F_NEXT_REFRESH_S, and once after a KEYS_STALE
-    /// verify). What was held keeps serving when the fetch fails. An outbound binding holds nothing to refresh.
+    /// Refresh the verifier’s key set and report its next suggested refresh interval. The host can request this
+    /// after a KEYS_STALE verdict. A failed fetch leaves the held set available.
     async fn refresh(&self, h: &'static Host) -> Result<Reply, Fail> {
         let mut reply = Reply::new();
         if let Role::Verify(resource) = &self.role {
