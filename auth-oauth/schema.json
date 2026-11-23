@@ -60,7 +60,13 @@
     }
   },
   "oneOf": [
-    { "required": ["style"], "properties": { "style": { "type": "string" }, "verify": { "type": "null" } } },
+    {
+      "required": ["style"],
+      "properties": { "style": { "type": "string" }, "verify": { "type": "null" } },
+      "if": { "properties": { "style": { "const": "oauth-connection" } } },
+      "then": { "properties": { "credential": { "type": "null" } } },
+      "else": { "required": ["credential"], "properties": { "credential": { "type": "object" } } }
+    },
     {
       "required": ["verify"],
       "properties": {
