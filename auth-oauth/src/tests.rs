@@ -1182,6 +1182,82 @@ fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
 }
 
 #[test]
+/// The engine's validation contract (config_validation_application: deferred_oauth_credential_does_not_hide_invalid_endpoint_settings,
+/// endpoint_userinfo_is_refused_without_echoing_credentials): a token endpoint is judged before any credential is
+/// read; a missing one says "no `token_url`", a foreign scheme "must use http or https", plaintext toward a host
+/// that is not loopback "must use https", and userinfo is refused; each refusal names the host and never the
+/// userinfo. Plaintext http toward loopback stays admitted here (core's acceptance judges that dial).
+#[test]
+fn a_token_endpoint_is_refused_naming_its_host_and_never_its_userinfo() {
+    let bag = |url: &str| {
+        format!(
+            r#"{{"style":"oauth-client-credentials","credential":{{"$secret":1}},"settings":{{"token_url":"{url}"}}}}"#
+        )
+    };
+    let missing = fail_of(migrate::settle(
+        br#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{}}"#,
+    ));
+    assert!(
+        missing.text().contains("no `token_url`"),
+        "{}",
+        missing.text()
+    );
+    for (url, words, host) in [
+        (
+            "http://login.example.com/token",
+            "must use https",
+            "login.example.com",
+        ),
+        ("http://10.0.0.5:9/token", "must use https", "10.0.0.5"),
+        (
+            "foreign://login.example.com/token",
+            "must use http or https",
+            "login.example.com",
+        ),
+        (
+            "ftp://svcuser:hunter2@login.example.com/token",
+            "userinfo",
+            "login.example.com",
+        ),
+        (
+            "https://svcuser:hunter2@login.example.com/token",
+            "userinfo",
+            "login.example.com",
+        ),
+        (
+            "http://svcuser:hunter2@login.example.com/token",
+            "userinfo",
+            "login.example.com",
+        ),
+        (
+            "https://svcuser:hunter2@169.254.169.254/token",
+            "userinfo",
+            "169.254.169.254",
+        ),
+    ] {
+        let fail = fail_of(migrate::settle(bag(url).as_bytes()));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{url}");
+        let text = fail.text();
+        assert!(
+            text.contains("token_url") && text.contains(words),
+            "{url}: {text}"
+        );
+        assert!(text.contains(host), "{url}: {text}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("svcuser"),
+            "{url}: {text}"
+        );
+    }
+    for url in [
+        "https://login.example.com/token",
+        "http://127.0.0.1:8080/token",
+        "http://localhost/token",
+        "http://[::1]:9/token",
+    ] {
+        assert!(migrate::settle(bag(url).as_bytes()).is_ok(), "{url}");
+    }
+}
+
 fn a_connection_is_a_public_client_and_takes_no_credential() {
     let with_credential = CONNECTION.replace(
         r#""style":"oauth-connection""#,
