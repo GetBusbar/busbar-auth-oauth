@@ -344,11 +344,19 @@ pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
     http_date(text).map(|at| at.saturating_sub(now_s))
 }
 
-/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
+/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds, clamped to zero before 1970.
 fn http_date(text: &str) -> Option<u64> {
-    let mut parts = text.split_whitespace();
-    let _weekday = parts.next()?;
-    let day: u64 = parts.next()?.parse().ok()?;
+    if text.len() != 29 {
+        return None;
+    }
+    let mut parts = text.split(' ');
+    if !matches!(
+        parts.next()?,
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun,"
+    ) {
+        return None;
+    }
+    let day = fixed_digits(parts.next()?, 2)?;
     let month = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
@@ -364,20 +372,41 @@ fn http_date(text: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year = parts.next()?;
-    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year: u64 = year.parse().ok()?;
+    let year = fixed_digits(parts.next()?, 4)?;
     let mut clock = parts.next()?.split(':');
-    let hour: u64 = clock.next()?.parse().ok()?;
-    let minute: u64 = clock.next()?.parse().ok()?;
-    let second: u64 = clock.next()?.parse().ok()?;
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    let hour = fixed_digits(clock.next()?, 2)?;
+    let minute = fixed_digits(clock.next()?, 2)?;
+    let second = fixed_digits(clock.next()?, 2)?;
+    let leap_year =
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if clock.next().is_some()
+        || parts.next()? != "GMT"
+        || parts.next().is_some()
+        || !(1..=days_in_month).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
     {
         return None;
     }
-    Some(days_from_civil(year, month, day)? * 86_400 + hour * 3_600 + minute * 60 + second)
+    let Some(days) = days_from_civil(year, month, day) else {
+        return Some(0);
+    };
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn fixed_digits(text: &str, width: usize) -> Option<u64> {
+    if text.len() == width && text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// Days from 1970-01-01 to the civil date (proleptic Gregorian), None before 1970.
