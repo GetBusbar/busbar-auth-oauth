@@ -246,6 +246,8 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: &Ask) -> Result<Answer
             grant_update: None,
         });
     }
+    // The refreshed response replaces this access token. Release it before the endpoint call.
+    drop(grant.access);
     let Some(refresh) = grant.refresh.as_deref() else {
         return Err(connect_required(
             "the held connection needs a refresh but holds no refresh token",

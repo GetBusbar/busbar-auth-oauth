@@ -329,7 +329,8 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
     })
 }
 
-async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
+/// Check the sealed state and build the request before releasing the callback, state and decoded code.
+fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, Fail> {
     if !input.connect {
         return Err(only_connect());
     }
@@ -384,13 +385,17 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     let code = form::query_secret(query, "code")
         .filter(|c| !c.is_empty())
         .ok_or_else(|| missing("the authorization response carries no code"))?;
-    let body = Form::new()
+    Ok(Form::new()
         .pair("grant_type", "authorization_code")
         .pair("code", credential_text(&code))
         .pair("redirect_uri", redirect_uri)
         .pair("client_id", &conn.client_id)
         .pair("code_verifier", verifier)
-        .pair("resource", &conn.resource);
+        .pair("resource", &conn.resource))
+}
+
+async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
+    let body = authorization_code_form(conn, input)?;
     let token = token::exchange(io, &conn.token_endpoint, &body, conn.max_response)
         .await
         .map_err(Rejected::into_fail)?;
