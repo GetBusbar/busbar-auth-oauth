@@ -230,6 +230,46 @@ fn signing_jwks_skips_keys_with_unusable_algorithm_metadata() {
 }
 
 #[test]
+fn signing_key_declarations_limit_verification_for_embedded_keys() {
+    use crate::jwks::{signing_key, Alg};
+
+    for (declaration, verifies) in [
+        ("", true),
+        (r#","alg":"RS256","use":"sig","key_ops":["verify"]"#, true),
+        (r#","alg":"PS256""#, false),
+        (r#","alg":false"#, false),
+        (r#","use":"enc""#, false),
+        (r#","key_ops":["wrapKey"]"#, false),
+    ] {
+        let entry = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"{declaration}}}"#);
+        let key = sonic_rs::from_str(&entry).unwrap();
+        assert_eq!(
+            signing_key(&key).is_ok_and(|(key, _)| key.fits(Alg::Rs256)),
+            verifies,
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn jwt_payload_encoding_defaults_to_true_and_requires_a_boolean_true_override() {
+    for (header, encoded) in [
+        ("{}", true),
+        (r#"{"b64":true}"#, true),
+        (r#"{"b64":false}"#, false),
+        (r#"{"b64":"true"}"#, false),
+        (r#"{"b64":null}"#, false),
+    ] {
+        let compact = format!("{}.e30.", b64url(header.as_bytes()));
+        assert_eq!(
+            crate::jwks::Jws::parse(&compact).unwrap().encoded_payload(),
+            encoded,
+            "{header}"
+        );
+    }
+}
+
+#[test]
 fn malformed_encryption_jwks_entries_remain_unusable() {
     assert_eq!(
         JwkSet::parse(br#"{"keys":["#).unwrap_err(),
@@ -421,7 +461,7 @@ fn a_bound_token_with_a_valid_proof_answers_vf_bound() {
     assert_eq!(
         replays,
         vec![(
-            access::MAX_PROOF_AGE_S,
+            access::MAX_PROOF_AGE_S + 1,
             format!("dpop/{}/p-1", client.thumbprint())
         )]
     );

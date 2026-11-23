@@ -51,20 +51,6 @@ impl Alg {
         })
     }
 
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Alg::Rs256 => "RS256",
-            Alg::Rs384 => "RS384",
-            Alg::Rs512 => "RS512",
-            Alg::Ps256 => "PS256",
-            Alg::Ps384 => "PS384",
-            Alg::Ps512 => "PS512",
-            Alg::Es256 => "ES256",
-            Alg::Es384 => "ES384",
-            Alg::EdDsa => "EdDSA",
-        }
-    }
-
     /// The host's verify algorithm.
     pub(crate) const fn sig(self) -> Sig {
         match self {
@@ -258,14 +244,14 @@ pub(crate) struct Jwk {
     /// Matched against a JWS header's `kid`.
     pub kid: Option<String>,
     /// The one algorithm the key is for (RFC 7517 section 4.4), when it names one.
-    pub alg: Option<String>,
+    alg: Option<Alg>,
     pub material: Material,
 }
 
 impl Jwk {
     /// Whether this key may verify a JWS signed with `alg`: its own `alg` absent or equal, and its type fitting.
-    fn fits(&self, alg: Alg) -> bool {
-        self.alg.as_deref().is_none_or(|a| a == alg.name()) && self.material.fits(alg)
+    pub(crate) fn fits(&self, alg: Alg) -> bool {
+        self.alg.is_none_or(|declared| declared == alg) && self.material.fits(alg)
     }
 }
 
@@ -297,7 +283,7 @@ impl JwkSet {
         let mut set = JwkSet::default();
         let mut unreadable = false;
         for entry in entries.iter() {
-            if let Some(key) = signing_key(entry) {
+            if let Ok((key, _)) = signing_key(entry) {
                 set.keys.push(key);
                 continue;
             }
@@ -334,42 +320,50 @@ impl JwkSet {
     }
 }
 
-/// One key-set entry as a signing key, `None` when it is not one.
-fn signing_key(entry: &Value) -> Option<Jwk> {
-    let key_use = member(entry, "use").ok()?;
+/// Read an issuer or DPoP signing key and its thumbprint input. Explicit key metadata must permit verification.
+pub(crate) fn signing_key(entry: &Value) -> Result<(Jwk, String), &'static str> {
+    let key_use = member(entry, "use")?;
     if key_use.is_some_and(|u| u != "sig") {
-        return None;
+        return Err("the key's use does not permit signature verification");
     }
     if let Some(ops) = entry.get("key_ops") {
         let mut names = BTreeSet::new();
-        for value in ops.as_array()?.iter() {
-            let name = value.as_str()?;
+        for value in ops
+            .as_array()
+            .ok_or("the key's key_ops is not an array")?
+            .iter()
+        {
+            let name = value.as_str().ok_or("a key operation is not a string")?;
             if key_use.is_some()
                 && matches!(
                     name,
                     "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" | "deriveKey" | "deriveBits"
                 )
             {
-                return None;
+                return Err("a key operation conflicts with its signing use");
             }
             if !names.insert(name) {
-                return None;
+                return Err("the key repeats an operation");
             }
         }
         if !names.contains("verify") {
-            return None;
+            return Err("the key's operations do not permit verification");
         }
     }
-    let (material, _) = public_key(entry).ok()?;
-    let alg = member(entry, "alg").ok()?;
-    if alg.is_some_and(|name| Alg::from_name(name).is_none_or(|alg| !material.fits(alg))) {
-        return None;
-    }
-    Some(Jwk {
-        kid: member(entry, "kid").ok()?.map(str::to_owned),
-        alg: alg.map(str::to_owned),
+    let (material, thumb_input) = public_key(entry)?;
+    let alg = member(entry, "alg")?
+        .map(|name| {
+            Alg::from_name(name)
+                .filter(|&alg| material.fits(alg))
+                .ok_or("the key's algorithm does not fit its material")
+        })
+        .transpose()?;
+    let key = Jwk {
+        kid: member(entry, "kid")?.map(str::to_owned),
+        alg,
         material,
-    })
+    };
+    Ok((key, thumb_input))
 }
 
 /// An explicitly encryption-only JWK in one of the supported public RSA or EC profiles.
@@ -425,13 +419,21 @@ fn is_public_encryption_key(entry: &Value) -> bool {
         })
 }
 
-/// A compact JWS, decoded but not verified.
+/// Decode a compact JWS segment directly into guarded memory.
+fn decode(part: &str) -> Option<SecureVec> {
+    let mut buf = SecureVec::zeroed(base64::decoded_len_estimate(part.len()));
+    let len = URL_SAFE_NO_PAD.decode_slice(part, &mut buf).ok()?;
+    buf.truncate(len);
+    Some(buf)
+}
+
+/// A compact JWS with decoded claims and a borrowed signature segment.
 pub(crate) struct Jws<'t> {
     /// `<header>.<payload>` as presented: the bytes the signature covers.
     pub signing_input: &'t str,
     pub header: Value,
     pub payload: Value,
-    signature: Option<SecureVec>,
+    signature: &'t str,
 }
 
 impl<'t> Jws<'t> {
@@ -445,18 +447,11 @@ impl<'t> Jws<'t> {
         if parts.next().is_some() || header.is_empty() || payload.is_empty() {
             return None;
         }
-        let decode = |part: &str| {
-            let mut buf = SecureVec::zeroed(base64::decoded_len_estimate(part.len()));
-            let len = URL_SAFE_NO_PAD.decode_slice(part, &mut buf).ok()?;
-            buf.truncate(len);
-            Some(buf)
-        };
         let header_value: Value = sonic_rs::from_slice(&decode(header)?).ok()?;
         let payload_value: Value = sonic_rs::from_slice(&decode(payload)?).ok()?;
         if !header_value.is_object() || !payload_value.is_object() {
             return None;
         }
-        let signature = decode(signature);
         Some(Jws {
             signing_input: &text[..header.len() + 1 + payload.len()],
             header: header_value,
@@ -479,6 +474,13 @@ impl<'t> Jws<'t> {
         unique_object(&self.header) && unique_object(&self.payload)
     }
 
+    /// JWTs require base64url-encoded payloads (RFC 7797 section 7).
+    pub(crate) fn encoded_payload(&self) -> bool {
+        self.header
+            .get("b64")
+            .is_none_or(|v| v.as_bool() == Some(true))
+    }
+
     /// A string member of the header.
     pub(crate) fn header_str(&self, name: &str) -> Option<&str> {
         self.header.get(name).and_then(|v| v.as_str())
@@ -495,8 +497,8 @@ impl<'t> Jws<'t> {
     }
 
     /// A nonempty decoded signature of the length required by the selected algorithm.
-    pub(crate) fn signature_for(&self, alg: Alg) -> Option<&[u8]> {
-        self.signature.as_deref().filter(|signature| {
+    pub(crate) fn signature_for(&self, alg: Alg) -> Option<SecureVec> {
+        decode(self.signature).filter(|signature| {
             !signature.is_empty() && alg.signature_len().is_none_or(|len| signature.len() == len)
         })
     }
