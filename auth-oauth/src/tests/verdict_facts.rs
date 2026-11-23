@@ -721,8 +721,8 @@ fn the_verifier_config_is_its_own_shape() {
         AccessCfg {
             issuer: ISSUER.to_owned(),
             jwks_url: "https://as.example/jwks".to_owned(),
-            jwks_ttl_secs: crate::config::DEFAULT_JWKS_TTL_SECS,
-            max_response: crate::config::DEFAULT_MAX_RESPONSE,
+            jwks_ttl_secs: 3_600,
+            max_response: 256 * 1024,
         }
     );
     // The settled bag is unchanged: a verifier names no settings, so none is filled in.
