@@ -189,9 +189,14 @@ fn rsa_public_jwk_refuses_private_member_names() {
 #[test]
 fn malformed_signing_operations_do_not_make_keyless_selection_ambiguous() {
     let fields = format!(r#""kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB""#);
-    for operations in [r#"["verify","verify"]"#, r#"["verify",null]"#, "null"] {
+    for operations in [
+        r#"["verify","verify"]"#,
+        r#"["verify",null]"#,
+        r#"["verify","encrypt"]"#,
+        "null",
+    ] {
         let body = format!(
-            r#"{{"keys":[{{{fields},"key_ops":["verify"]}},{{{fields},"key_ops":{operations}}}]}}"#
+            r#"{{"keys":[{{{fields},"key_ops":["verify"]}},{{{fields},"use":"sig","key_ops":{operations}}}]}}"#
         );
         let set = JwkSet::parse(body.as_bytes()).unwrap();
         assert_eq!(set.keys.len(), 1);
