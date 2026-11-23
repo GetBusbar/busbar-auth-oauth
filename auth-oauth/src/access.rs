@@ -30,6 +30,7 @@ use busbar_plugin_abi::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key, Sig};
 use busbar_plugin_abi::records::{tag, Full, Writer};
+use busbar_plugin_abi::types::Pair;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::config::AccessCfg;
@@ -96,7 +97,7 @@ pub(crate) struct Request<'r> {
     /// The path, without the query.
     pub path: &'r str,
     /// Header names lowercase.
-    pub headers: Vec<(&'r str, &'r [u8])>,
+    pub headers: &'r [Pair<'r>],
     /// The one clock reading of this verify (core's).
     pub now_s: u64,
 }
@@ -107,23 +108,17 @@ impl<'r> Request<'r> {
             method: req.method.get(),
             authority: req.authority.get(),
             path: req.path.get(),
-            headers: req
-                .headers
-                .get()
-                .iter()
-                .map(|pair| (pair.name.get(), pair.value.get()))
-                .collect(),
+            headers: req.headers.get(),
             now_s: req.now_s,
         }
     }
 
-    /// Every value of header `name`, as header text (visible ASCII, space or tab); a value holding any other byte
-    /// is no text and is skipped.
-    fn values(&self, name: &'static str) -> impl Iterator<Item = &'r str> + '_ {
+    /// Every field value of header `name` before text decoding.
+    fn raw_values(&self, name: &'static str) -> impl Iterator<Item = &'r [u8]> + '_ {
         self.headers
             .iter()
-            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
-            .filter_map(|&(_, v)| header_text(v))
+            .filter(move |pair| pair.name.get().eq_ignore_ascii_case(name))
+            .map(|pair| pair.value.get())
     }
 }
 
@@ -156,7 +151,7 @@ enum Presented<'r> {
 
 fn presented<'r>(req: &Request<'r>) -> Presented<'r> {
     let mut found = None;
-    for value in req.values(AUTHORIZATION) {
+    for value in req.raw_values(AUTHORIZATION).filter_map(header_text) {
         let Some((scheme, token)) = value.split_once(' ') else {
             continue;
         };
@@ -442,8 +437,8 @@ impl Resource {
         token: &str,
         jkt: &str,
     ) -> Result<Result<Replay, &'static str>, Fail> {
-        let mut proofs = req.values(DPOP);
-        let Some(text) = proofs.next() else {
+        let mut proofs = req.raw_values(DPOP);
+        let Some(value) = proofs.next() else {
             return Ok(Err(
                 "a sender-constrained token was presented without a DPoP proof",
             ));
@@ -451,9 +446,12 @@ impl Resource {
         if proofs.next().is_some() {
             return Ok(Err("more than one DPoP proof presented"));
         }
-        if text.len() > MAX_PROOF_BYTES {
+        if value.len() > MAX_PROOF_BYTES {
             return Ok(Err("the DPoP proof is longer than a proof is read"));
         }
+        let Some(text) = header_text(value) else {
+            return Ok(Err("the DPoP proof is not valid header text"));
+        };
         let Some(proof) = Jws::parse(text) else {
             return Ok(Err("the DPoP proof is not a JWS"));
         };
@@ -619,21 +617,33 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+
     use super::Request;
 
     #[test]
     fn header_count_includes_fields_that_cannot_be_read_as_text() {
+        let headers = [
+            Pair {
+                name: Str::new("x-example"),
+                value: Bytes::new(b"first"),
+            },
+            Pair {
+                name: Str::new("x-example"),
+                value: Bytes::new(b"second\xff"),
+            },
+            Pair {
+                name: Str::new("x-other"),
+                value: Bytes::new(b"unrelated"),
+            },
+        ];
         let req = Request {
             method: "",
             authority: "",
             path: "",
-            headers: vec![
-                ("x-example", b"first"),
-                ("x-example", b"second\xff"),
-                ("x-other", b"unrelated"),
-            ],
+            headers: &headers,
             now_s: 0,
         };
-        assert_eq!(req.values("x-example").count(), 2);
+        assert_eq!(req.raw_values("x-example").count(), 2);
     }
 }
