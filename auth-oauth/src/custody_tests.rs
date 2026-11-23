@@ -228,9 +228,11 @@ mod q24 {
             br#"","expires_at":1,"access":"duplicate"}"#,
             br#"","expires_at":1} trailing"#,
         ] {
-            let (_scan, proof) = wipe_proof();
+            let (_scan, mut proof) = wipe_proof();
             {
-                let input = document(&proof, true, br#"{"access":""#, suffix);
+                // Decode an escape in the credential while leaving the canary visible on the wire.
+                let input = document(&proof, false, br#"{"access":"\u0050"#, suffix);
+                proof.assert_held("OAuth live malformed grant input");
                 assert!(Grant::decode(&input).is_none());
             }
             proof.assert_absent("OAuth escaped grant refusal after credential decode");
@@ -381,9 +383,10 @@ mod q24 {
             br#""} trailing"#,
             br#"","token_type":"mac"}"#,
         ] {
-            let (_scan, proof) = wipe_proof();
+            let (_scan, mut proof) = wipe_proof();
             let (fail, text) = {
-                let body = document(&proof, true, br#"{"access_token":""#, suffix);
+                let body = document(&proof, false, br#"{"access_token":"\u0050"#, suffix);
+                proof.assert_held("OAuth live token response body");
                 let fail = fail_of(token::parse(&body));
                 assert_eq!(fail.error(), errors::MINT_FAILED);
                 let text = fail.text().to_owned();
