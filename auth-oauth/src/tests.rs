@@ -598,6 +598,7 @@ fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
         r#""token_uri":"urn:example:audience","client_email":"#,
     );
     let io = Script::new(1_000, &credential).reply(200, &[], OK_TOKEN);
+    open_with(&io, with_sub).unwrap();
     mint_with(&io, with_sub, &Ask::default()).unwrap();
     let input = String::from_utf8(io.signed.lock().unwrap()[0].1.clone()).unwrap();
     use base64::Engine as _;
@@ -609,6 +610,65 @@ fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     // The binding's token_uri is dialled; the service account's own stays the audience.
     assert!(claims.contains(r#""aud":"urn:example:audience""#));
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
+}
+
+#[test]
+fn open_refuses_a_blank_service_account_audience_with_or_without_a_dial_override() {
+    let override_dial = JWT.replace(
+        r#""settings":{}"#,
+        r#""settings":{"token_uri":"https://idp.example/t"}"#,
+    );
+    for config in [JWT, &override_dial] {
+        for audience in ["", r" \t\n"] {
+            let credential = SERVICE_ACCOUNT.replace(
+                r#""client_email":"#,
+                &format!(r#""token_uri":"{audience}","client_email":"#),
+            );
+            let io = Script::new(1, &credential);
+            let fail = fail_of(open_with(&io, config));
+            assert_eq!(
+                (fail.status(), fail.code()),
+                (Status::REFUSED, refused::R_CONFIG)
+            );
+            assert_eq!(fail.text(), "credential: token_uri must not be blank");
+            assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn open_refuses_unpaired_or_incorrect_private_key_pem_boundaries() {
+    for key in [
+        r"-----BEGIN PRIVATE KEY-----\nQUJD",
+        r"QUJD\n-----END PRIVATE KEY-----",
+        r"-----BEGIN RSA PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----",
+        r"-----BEGIN PRIVATE KEY-----\nQUJD\n-----END RSA PRIVATE KEY-----",
+        r"-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJD\n-----END ENCRYPTED PRIVATE KEY-----",
+        r"-----BEGIN PRIVATE KEY-----\n-----BEGIN SECRET-MARK-----\nQUJD\n-----END PRIVATE KEY-----",
+    ] {
+        let credential = format!(r#"{{"client_email":"a","private_key":"{key}"}}"#);
+        let io = Script::new(1, &credential);
+        let fail = fail_of(open_with(&io, JWT));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(
+            fail.text(),
+            "credential: the service-account private_key must use matching PRIVATE KEY PEM boundaries"
+        );
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_legacy_bare_private_key_body_opens_and_passes_the_decoded_bytes_to_the_signer() {
+    let credential = r#"{"client_email":"a","private_key":" AAEC\r\n Aw==\n "}"#;
+    let io = Script::new(1, credential).reply(200, &[], OK_TOKEN);
+    open_with(&io, JWT).unwrap();
+    assert!(io.signed.lock().unwrap().is_empty());
+    mint_with(&io, JWT, &Ask::default()).unwrap();
+    assert_eq!(io.signed.lock().unwrap()[0].0, [0, 1, 2, 3]);
 }
 
 #[test]
@@ -1500,6 +1560,68 @@ fn a_connection_authorization_endpoint_accepts_a_query_and_refuses_a_fragment() 
         (Status::REFUSED, refused::R_CONFIG)
     );
     assert!(fail.text().contains("settings.authorization_endpoint"));
+}
+
+#[test]
+fn a_connection_allows_one_fixed_scope_when_it_configures_no_scopes() {
+    let endpoint = "https://as.example/authorize";
+    let field = r#","scopes":["a","b"]"#;
+    for no_scopes in ["", r#","scopes":null"#, r#","scopes":[]"#] {
+        let config = CONNECTION.replace(field, no_scopes);
+        let fixed_scope = "https://as.example/authorize?scope=read";
+        let configured = binding(&config.replace(endpoint, fixed_scope));
+        assert_eq!(
+            configured.connection().unwrap().authorization_endpoint,
+            fixed_scope
+        );
+
+        let duplicate = config.replace(
+            endpoint,
+            "https://as.example/authorize?scope=read&scop%65=write",
+        );
+        let fail = fail_of(migrate::settle(duplicate.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("query repeats a login parameter"));
+    }
+}
+
+#[test]
+fn a_connection_accepts_only_the_query_response_mode() {
+    let endpoint = "https://as.example/authorize";
+    let query_mode = "https://as.example/authorize?tenant=a&response%5Fmode=qu%65ry&tenant=b";
+    let configured = binding(&CONNECTION.replace(endpoint, query_mode));
+    assert_eq!(
+        configured.connection().unwrap().authorization_endpoint,
+        query_mode
+    );
+
+    for query in [
+        "response_mode=fragment",
+        "response%5Fmode=form%5Fpost",
+        "response_mode=",
+    ] {
+        let unsupported = CONNECTION.replace(endpoint, &format!("{endpoint}?{query}"));
+        let fail = fail_of(migrate::settle(unsupported.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("response_mode must be query"));
+    }
+
+    let duplicate = CONNECTION.replace(
+        endpoint,
+        "https://as.example/authorize?response_mode=query&response%5Fmode=query",
+    );
+    let fail = fail_of(migrate::settle(duplicate.as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("query repeats a login parameter"));
 }
 
 #[test]
