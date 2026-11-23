@@ -30,6 +30,8 @@ pub(crate) struct Token {
     pub expires_in: u64,
     pub refresh: Option<SecureVec>,
     pub scope: Option<String>,
+    /// The issuer supplied a scope member, even when it was empty or not a string.
+    pub scope_present: bool,
     /// RFC 8693's `issued_token_type`, when the reply states one.
     pub issued_token_type: Option<String>,
 }
@@ -190,6 +192,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
             .expires
             .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
         refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
+        scope_present: fields.scope.is_some(),
         scope: field_text(fields.scope)
             .filter(|t| !t.is_empty())
             .map(|text| credential_text(&text).to_owned()),
