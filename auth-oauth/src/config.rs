@@ -417,11 +417,13 @@ fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     }
 }
 
-fn nonblank(value: &Option<String>) -> Option<String> {
-    value
-        .as_deref()
-        .filter(|v| !v.trim().is_empty())
-        .map(str::to_owned)
+fn optional_nonblank(value: &Option<String>, key: &str) -> Result<Option<String>, Fail> {
+    match value {
+        Some(v) if v.trim().is_empty() => {
+            Err(config_refusal(format!("settings.{key}: must not be blank")))
+        }
+        _ => Ok(value.clone()),
+    }
 }
 
 /// The validated binding: the style, its credential handle and its settings.
@@ -514,7 +516,7 @@ impl Binding {
         }
         Ok(match style {
             Style::JwtBearer => {
-                let token_uri = match nonblank(&settings.token_uri) {
+                let token_uri = match optional_nonblank(&settings.token_uri, "token_uri")? {
                     Some(u) if is_http_url(&u) => Some(u),
                     Some(_) => {
                         return Err(config_refusal(
@@ -526,22 +528,25 @@ impl Binding {
                 Binding::Jwt(Jwt {
                     credential: credential()?,
                     token_uri,
-                    scope: nonblank(&settings.scope),
-                    subject: nonblank(&settings.subject),
+                    scope: optional_nonblank(&settings.scope, "scope")?,
+                    subject: optional_nonblank(&settings.subject, "subject")?,
                     max_response,
                 })
             }
             Style::ClientCredentials => Binding::Client(Client {
                 credential: credential()?,
                 token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
-                scope: nonblank(&settings.scope),
+                scope: optional_nonblank(&settings.scope, "scope")?,
                 max_response,
             }),
             Style::TokenExchange => Binding::Exchange(Exchange {
                 credential: credential()?,
                 token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
                 resource: required(&settings.resource, "resource")?.to_owned(),
-                subject_token_type: nonblank(&settings.subject_token_type),
+                subject_token_type: optional_nonblank(
+                    &settings.subject_token_type,
+                    "subject_token_type",
+                )?,
                 max_response,
             }),
             Style::Connection => {
