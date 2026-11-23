@@ -1410,6 +1410,12 @@ fn a_connection_authorization_endpoint_accepts_a_query_and_refuses_a_fragment() 
         with_query
     );
 
+    for name in ["client%5fid", "scope", "state"] {
+        let colliding = CONNECTION.replace(endpoint, &format!("{endpoint}?{name}=fixed"));
+        let fail = fail_of(migrate::settle(colliding.as_bytes()));
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        assert!(fail.text().contains("query repeats a login parameter"));
+    }
     let with_fragment = CONNECTION.replace(endpoint, "https://as.example/authorize#consent");
     let fail = fail_of(migrate::settle(with_fragment.as_bytes()));
     assert_eq!(
