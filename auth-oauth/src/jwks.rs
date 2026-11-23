@@ -438,7 +438,7 @@ impl<'t> Jws<'t> {
         };
         let header_value: Value = sonic_rs::from_slice(&decode(header)?).ok()?;
         let payload_value: Value = sonic_rs::from_slice(&decode(payload)?).ok()?;
-        if !unique_object(&header_value) || !unique_object(&payload_value) {
+        if !header_value.is_object() || !payload_value.is_object() {
             return None;
         }
         let signature = decode(signature)?;
@@ -448,6 +448,20 @@ impl<'t> Jws<'t> {
             payload: payload_value,
             signature,
         })
+    }
+
+    /// Every `iss` is inspected before routing a credential, including one in an ambiguous claim set.
+    pub(crate) fn names_issuer(&self, issuer: &str) -> bool {
+        self.payload.as_object().is_some_and(|claims| {
+            claims
+                .iter()
+                .any(|(name, value)| name == "iss" && value.as_str() == Some(issuer))
+        })
+    }
+
+    /// Member names must be unique in both JOSE objects before their values are interpreted.
+    pub(crate) fn has_unique_members(&self) -> bool {
+        unique_object(&self.header) && unique_object(&self.payload)
     }
 
     /// A string member of the header.

@@ -337,10 +337,13 @@ impl Resource {
                 "the credential is not a JWT: not this issuer's token",
             )));
         };
-        if jws.claim_str("iss") != Some(self.cfg.issuer.as_str()) {
+        if !jws.names_issuer(&self.cfg.issuer) {
             return Ok(Verdict::NotMine(Cow::Borrowed(
                 "the token does not name this issuer",
             )));
+        }
+        if !jws.has_unique_members() {
+            return Ok(bad("the token repeats a header or claim name"));
         }
         if !at_jwt(jws.header_str("typ")) {
             return Ok(bad("the token's typ is not at+jwt (RFC 9068 section 4)"));
@@ -473,6 +476,9 @@ impl Resource {
         let Some(proof) = Jws::parse(text) else {
             return Ok(Err("the DPoP proof is not a JWS"));
         };
+        if !proof.has_unique_members() {
+            return Ok(Err("the DPoP proof repeats a header or claim name"));
+        }
         if !proof
             .header_str("typ")
             .is_some_and(|t| t.eq_ignore_ascii_case("dpop+jwt"))
