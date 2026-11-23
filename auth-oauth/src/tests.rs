@@ -1218,6 +1218,24 @@ fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
 }
 
 #[test]
+fn a_connection_scope_list_refuses_blank_entries() {
+    let field = r#","scopes":["a","b"]"#;
+    for optional in ["", r#","scopes":null"#, r#","scopes":[]"#] {
+        let configured = binding(&CONNECTION.replace(field, optional));
+        assert!(configured.connection().unwrap().scopes.is_empty());
+    }
+    for blank in [r#","scopes":[""]"#, r#","scopes":["a"," "]"#] {
+        let configured = CONNECTION.replace(field, blank);
+        let fail = fail_of(migrate::settle(configured.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("settings.scopes"));
+    }
+}
+
+#[test]
 fn a_service_account_scope_can_be_omitted_but_cannot_be_blank() {
     let Binding::Jwt(without_scope) = binding(JWT) else {
         panic!("expected a jwt-bearer binding");
