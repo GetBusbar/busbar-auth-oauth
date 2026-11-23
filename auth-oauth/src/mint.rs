@@ -136,7 +136,7 @@ pub(crate) async fn vet<I: Io>(io: &I, binding: &Binding) -> Result<(), Fail> {
     match binding {
         Binding::Jwt(cfg) => {
             let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
-            jwt::vet(&secret)
+            jwt::vet(cfg, &secret)
         }
         Binding::Client(cfg) => {
             let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
