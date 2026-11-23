@@ -1607,10 +1607,15 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
             .and_then(|v| v.as_str()),
         Some("$migrated")
     );
+    let then = schema.get("then").expect("the marker has a then clause");
+    assert!(
+        then.get("required")
+            .and_then(|r| r.as_array())
+            .is_some_and(|r| r.iter().any(|v| v.as_str() == Some("style"))),
+        "the marker requires a style"
+    );
     assert_eq!(
-        schema
-            .get("then")
-            .and_then(|t| t.get("properties"))
+        then.get("properties")
             .and_then(|p| p.get("style"))
             .and_then(|s| s.get("const"))
             .and_then(|v| v.as_str()),
