@@ -160,6 +160,24 @@ fn token_response_keeps_the_original_native_document_numeric_and_depth_acceptanc
 }
 
 #[test]
+fn token_refresh_strings_preserve_utf8_and_decode_escapes() {
+    for (body, expected) in [
+        (
+            "{\"access_token\":\"t\",\"refresh_token\":\"r/e\u{301}🧪\"}",
+            "r/e\u{301}🧪",
+        ),
+        (
+            r#"{"access_token":"t","refresh_token":"r\/\u0065\u0301\ud83e\uddea"}"#,
+            "r/e\u{301}🧪",
+        ),
+        (r#"{"access_token":"t","refresh_token":"r\"\\x"}"#, "r\"\\x"),
+    ] {
+        let token = token::parse(body.as_bytes()).unwrap();
+        assert_eq!(token.refresh.as_deref(), Some(expected.as_bytes()));
+    }
+}
+
+#[test]
 fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
     for (wire, expected) in [
         ("1e3", 1_000),
