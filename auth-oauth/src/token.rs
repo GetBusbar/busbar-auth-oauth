@@ -147,8 +147,8 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// A successful reply's body as a [`Token`].
 ///
 /// # Errors
-/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one that is no header value
-/// (0001), a `token_type` that is not bearer.
+/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one containing bytes outside visible
+/// ASCII (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded).map_err(|_| {
@@ -171,7 +171,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     if !access.iter().all(|b| (0x21..=0x7e).contains(b)) {
         return Err(Fail::failed_because(
             failed::F_PROTOCOL,
-            "the access token holds bytes that are invalid in a header value",
+            "the access token contains bytes outside the visible ASCII range required for a bearer value",
         )
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
