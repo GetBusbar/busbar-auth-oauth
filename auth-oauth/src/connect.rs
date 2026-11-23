@@ -68,8 +68,11 @@ struct Wire<'a> {
     scope: Option<&'a str>,
 }
 
+/// The published host stores one 64 KiB record per caller grant, including its 16-byte IV and 32-byte MAC.
+const MAX_STORED_GRANT: usize = 64 * 1024 - 16 - 32;
+
 impl Grant {
-    /// The grant core stores.
+    /// The grant core stores. Reject a result that cannot fit its sealed record before reporting success.
     pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
         let wire = WireRef {
             access: credential_text(&self.access),
@@ -84,6 +87,12 @@ impl Grant {
                 "the grant could not be encoded",
             )
         })?;
+        if encoded.len() > MAX_STORED_GRANT {
+            return Err(Fail::failed_because(
+                failed::F_LIMIT,
+                "the OAuth connection grant exceeds the host's sealed record limit",
+            ));
+        }
         Ok(encoded)
     }
 
