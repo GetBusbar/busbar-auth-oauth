@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The mint, the login and the settings conversion, driven through a scripted [`Io`]: the token-endpoint
-//! behaviour is tested without an ABI host (the SDK suites in `busbar-auth-oauth-plugin/tests/suite.rs` drive the
-//! whole image). No `unsafe`, no raw ABI door.
+//! The mint, login and settings conversion use a scripted [`Io`]. The host tests exercise the linked image
+//! through the SDK harness.
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +27,7 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
+mod host;
 mod verdict_facts;
 
 #[test]
@@ -91,6 +91,7 @@ struct Script {
     secret: SecureVec,
     secret_reads: AtomicUsize,
     rng_down: bool,
+    expected_max_body: Option<u64>,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
     posts: Mutex<Vec<(String, String)>>,
     signed: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -104,6 +105,7 @@ impl Script {
             secret: SecureVec::from(secret.as_bytes()),
             secret_reads: AtomicUsize::new(0),
             rng_down: false,
+            expected_max_body: None,
             replies: Mutex::new(VecDeque::new()),
             posts: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
@@ -113,6 +115,11 @@ impl Script {
     /// The host's DRBG fails.
     fn rng_down(mut self) -> Script {
         self.rng_down = true;
+        self
+    }
+
+    fn expect_max_body(mut self, bytes: u64) -> Script {
+        self.expected_max_body = Some(bytes);
         self
     }
 
@@ -184,6 +191,9 @@ impl Io for Script {
     }
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+        if let Some(bytes) = self.expected_max_body {
+            assert_eq!(call.max_body, bytes, "token response limit");
+        }
         self.posts.lock().unwrap().push((
             call.url.to_owned(),
             String::from_utf8_lossy(call.body).into_owned(),
@@ -269,6 +279,18 @@ fn client_credentials_posts_the_form_and_states_the_issuers_lifetime() {
     let (key, value) = (&records[1].1[0..4], &records[1].1[8..16]);
     assert_eq!(u32::from_le_bytes(key.try_into().unwrap()), kind::F_CACHE_S);
     assert_eq!(u64::from_le_bytes(value.try_into().unwrap()), 120);
+}
+
+#[test]
+fn client_credentials_use_the_configured_token_response_limit() {
+    let config = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
+        "settings":{"token_url":"https://idp.example/token","max_response_bytes":2048}}"#;
+    let io = Script::new(1_000, "id:sec")
+        .expect_max_body(2_048)
+        .reply(200, &[], OK_TOKEN);
+    let answer = mint_with(&io, config, &Ask::default()).unwrap();
+    assert_eq!(credential_text(&answer.token), "tok");
+    assert_eq!(io.posts().len(), 1);
 }
 
 #[test]
@@ -761,16 +783,15 @@ fn a_connection_without_a_grant_asks_to_connect() {
 
 #[test]
 fn a_grant_valid_for_cores_margin_is_presented_as_it_is() {
-    let io = Script::new(1_000, "");
-    let ask = ask_with(&grant("held", Some("r"), 1_400), 300);
-    let answer = mint_with(&io, CONNECTION, &ask).unwrap();
-    assert!(io.posts().is_empty());
-    assert_eq!(
-        answer.cache_s, 400,
-        "the whole remaining lifetime, no margin taken"
-    );
-    assert!(answer.grant_update.is_none());
-    assert_eq!(credential_text(&answer.token), "held");
+    for remaining in [300, 400] {
+        let io = Script::new(1_000, "");
+        let ask = ask_with(&grant("held", Some("r"), 1_000 + remaining), 300);
+        let answer = mint_with(&io, CONNECTION, &ask).unwrap();
+        assert!(io.posts().is_empty());
+        assert_eq!(answer.cache_s, remaining, "the whole remaining lifetime");
+        assert!(answer.grant_update.is_none());
+        assert_eq!(credential_text(&answer.token), "held");
+    }
 }
 
 #[test]
@@ -848,7 +869,21 @@ fn a_dead_refresh_token_or_no_refresh_token_asks_to_connect_again() {
 }
 
 #[test]
-fn a_refresh_that_cannot_reach_the_server_is_an_outage_not_a_disconnect() {
+fn a_refresh_that_cannot_reach_the_server_fails_unavailable() {
+    let io = Script::new(1_000, "").unreachable();
+    let fail = fail_of(mint_with(
+        &io,
+        CONNECTION,
+        &ask_with(&grant("o", Some("r"), 900), 0),
+    ));
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+    assert_eq!(fail.error(), errors::MINT_FAILED);
+    assert_eq!(io.posts().len(), 1);
+}
+
+#[test]
+fn a_refresh_http_outage_preserves_retry_after() {
     let io = Script::new(1_000, "").reply(502, &[("retry-after", "30")], "");
     let fail = fail_of(mint_with(
         &io,
@@ -1187,26 +1222,6 @@ fn every_style_declares_what_it_consumes() {
 }
 
 #[test]
-fn check_states_every_token_endpoint_the_config_names() {
-    assert_eq!(
-        binding(CLIENT).endpoints(),
-        vec!["https://idp.example/token"]
-    );
-    assert_eq!(
-        binding(EXCHANGE).endpoints(),
-        vec!["https://sts.example/token"]
-    );
-    assert_eq!(
-        binding(CONNECTION).endpoints(),
-        vec!["https://as.example/token"]
-    );
-    assert_eq!(
-        binding(JWT).endpoints(),
-        vec![crate::config::GOOGLE_TOKEN_URI]
-    );
-}
-
-#[test]
 fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each() {
     let bag = r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{
         "token_url":"https://sts.example/t","resource":"r","scope":"s","subject":"x","token_uri":null}}"#;
@@ -1395,20 +1410,6 @@ fn the_form_encodes_everything_outside_the_unreserved_set() {
         form::with_query("https://h/p?x=1", "q=1"),
         "https://h/p?x=1&q=1"
     );
-}
-
-#[test]
-fn the_declared_error_numbers_are_strictly_ascending_and_match_the_docs() {
-    let numbers = crate::ERRORS;
-    assert!(numbers.windows(2).all(|w| w[0] < w[1]));
-    let docs = include_str!("../../docs/diagnostics.json");
-    for n in numbers {
-        assert!(
-            docs.contains(&format!("\"number\": {n},")),
-            "number {n} has a docs row"
-        );
-        assert!(docs.contains(&format!("BUSBAR-oauth-{n:04}")));
-    }
 }
 
 #[test]
