@@ -1225,6 +1225,9 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
         );
         assert_eq!(bad.code(), kind::SECURITY_CHECK, "verifier {verifier:?}");
     }
+    let unreadable = run("error=%FF&state=k", STATE);
+    assert_eq!(unreadable.code(), refused::R_DENIED);
+    assert!(unreadable.text().contains("unreadable"));
     let declined = run("error=access_denied&state=k", STATE);
     assert_eq!(declined.code(), refused::R_DENIED);
     assert!(declined.text().contains("access_denied"));
