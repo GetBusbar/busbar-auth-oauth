@@ -386,7 +386,15 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
             .map(credential_text)
             .filter(|code| plain_word(code))
             .unwrap_or("unreadable");
-        if matches!(named, "server_error" | "temporarily_unavailable") {
+        if matches!(
+            named,
+            "invalid_request"
+                | "unauthorized_client"
+                | "unsupported_response_type"
+                | "invalid_scope"
+                | "server_error"
+                | "temporarily_unavailable"
+        ) {
             return Err(Fail::failed_because(
                 failed::F_UPSTREAM,
                 format!("the authorization server could not complete the connection ({named})"),
