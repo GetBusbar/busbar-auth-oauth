@@ -406,15 +406,85 @@ fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     }
 }
 
-fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
-    let url = required(value, key)?;
-    if is_http_url(url) {
-        Ok(url)
+/// A URL key the binding dials (`token_url`, `token_endpoint`, `authorization_endpoint`, `token_uri`), judged
+/// before any credential is read: no userinfo (a credential belongs in `credential`, never in the URL), an
+/// `http(s)` scheme, and plaintext `http` toward a loopback host only (it carries a credential; core's plaintext
+/// rule admits clear text to loopback alone). Each refusal names the key and the host, never the userinfo.
+fn endpoint_refusal(url: &str, key: &str) -> Option<Fail> {
+    let refuse = |why: String| Some(config_refusal(format!("settings.{key}: {why}")));
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s, r),
+        None => return refuse("must use http or https".into()),
+    };
+    let authority = rest
+        .split(|c| matches!(c, '/' | '?' | '#'))
+        .next()
+        .unwrap_or_default();
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((_, h)) => (true, h),
+        None => (false, authority),
+    };
+    let host = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
     } else {
-        Err(config_refusal(format!(
-            "settings.{key}: must be an http or https URL"
-        )))
+        hostport.split(':').next().unwrap_or_default()
+    };
+    let named = if host.is_empty() {
+        String::new()
+    } else {
+        format!(" (host {host})")
+    };
+    if userinfo {
+        return refuse(format!(
+            "must not carry userinfo{named}: a credential belongs in `credential`, never in the URL"
+        ));
     }
+    let https = scheme.eq_ignore_ascii_case("https");
+    if !https && !scheme.eq_ignore_ascii_case("http") {
+        return refuse(format!("must use http or https{named}"));
+    }
+    if !is_http_url(&format!("{}://{rest}", scheme.to_ascii_lowercase())) || host.is_empty() {
+        return refuse("must be an http or https URL naming a host".into());
+    }
+    if !https && !is_loopback(host) {
+        return refuse(format!(
+            "must use https{named}: it receives a credential, so plaintext http is admitted toward a loopback \
+             host only (127.0.0.0/8, ::1, localhost)"
+        ));
+    }
+    None
+}
+
+/// Whether `host` (as written in a URL, brackets removed) is loopback: `localhost` or a loopback address literal
+/// (127.0.0.0/8, `::1`, an IPv4-mapped loopback).
+fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
+    let Some(url) = nonblank_str(value) else {
+        return Err(config_refusal(format!(
+            "settings.{key}: required: the binding has no `{key}` (the endpoint it dials)"
+        )));
+    };
+    match endpoint_refusal(url, key) {
+        Some(fail) => Err(fail),
+        None => Ok(url),
+    }
+}
+
+fn nonblank_str(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| !v.trim().is_empty())
 }
 
 fn nonblank(value: &Option<String>) -> Option<String> {
@@ -515,12 +585,10 @@ impl Binding {
         Ok(match style {
             Style::JwtBearer => {
                 let token_uri = match nonblank(&settings.token_uri) {
-                    Some(u) if is_http_url(&u) => Some(u),
-                    Some(_) => {
-                        return Err(config_refusal(
-                            "settings.token_uri: must be an http or https URL",
-                        ));
-                    }
+                    Some(u) => match endpoint_refusal(&u, "token_uri") {
+                        Some(fail) => return Err(fail),
+                        None => Some(u),
+                    },
                     None => None,
                 };
                 Binding::Jwt(Jwt {
