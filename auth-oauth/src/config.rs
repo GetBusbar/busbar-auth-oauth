@@ -392,7 +392,7 @@ fn words() -> String {
 }
 
 /// Check the HTTP(S) scheme and authority without rewriting the endpoint the host will read.
-pub(crate) fn is_http_url(url: &str) -> bool {
+fn is_http_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
@@ -406,6 +406,17 @@ pub(crate) fn is_http_url(url: &str) -> bool {
         && Url::parse(url).is_ok_and(|parsed| parsed.host_str().is_some())
 }
 
+/// RFC 6749 sections 3.1 and 3.2 prohibit fragments on authorization and token endpoints.
+pub(crate) fn oauth_endpoint(url: &str) -> Result<(), &'static str> {
+    if url.contains('#') {
+        return Err("must not contain a URL fragment");
+    }
+    if !is_http_url(url) {
+        return Err("must be an http or https URL");
+    }
+    Ok(())
+}
+
 fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     match value.as_deref() {
         Some(v) if !v.trim().is_empty() => Ok(v),
@@ -415,13 +426,8 @@ fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
 
 fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     let url = required(value, key)?;
-    if is_http_url(url) {
-        Ok(url)
-    } else {
-        Err(config_refusal(format!(
-            "settings.{key}: must be an http or https URL"
-        )))
-    }
+    oauth_endpoint(url).map_err(|why| config_refusal(format!("settings.{key}: {why}")))?;
+    Ok(url)
 }
 
 fn optional_nonblank(value: &Option<String>, key: &str) -> Result<Option<String>, Fail> {
@@ -523,15 +529,11 @@ impl Binding {
         }
         Ok(match style {
             Style::JwtBearer => {
-                let token_uri = match optional_nonblank(&settings.token_uri, "token_uri")? {
-                    Some(u) if is_http_url(&u) => Some(u),
-                    Some(_) => {
-                        return Err(config_refusal(
-                            "settings.token_uri: must be an http or https URL",
-                        ));
-                    }
-                    None => None,
-                };
+                let token_uri = optional_nonblank(&settings.token_uri, "token_uri")?;
+                if let Some(url) = &token_uri {
+                    oauth_endpoint(url)
+                        .map_err(|why| config_refusal(format!("settings.token_uri: {why}")))?;
+                }
                 Binding::Jwt(Jwt {
                     credential: credential()?,
                     token_uri,
@@ -565,11 +567,6 @@ impl Binding {
                 required(&settings.redirect_uri, "redirect_uri")?;
                 let authorization_endpoint =
                     url_of(&settings.authorization_endpoint, "authorization_endpoint")?;
-                if authorization_endpoint.contains('#') {
-                    return Err(config_refusal(
-                        "settings.authorization_endpoint: must not contain a URL fragment",
-                    ));
-                }
                 if let Some((_, query)) = authorization_endpoint.split_once('?') {
                     let sends_scope = settings
                         .scopes
