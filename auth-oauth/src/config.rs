@@ -568,25 +568,36 @@ impl Binding {
                 let authorization_endpoint =
                     url_of(&settings.authorization_endpoint, "authorization_endpoint")?;
                 if let Some((_, query)) = authorization_endpoint.split_once('?') {
-                    let sends_scope = settings
+                    let mut scope_seen = settings
                         .scopes
                         .as_ref()
                         .is_some_and(|scopes| !scopes.is_empty());
-                    if url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| {
-                        matches!(
-                            name.as_ref(),
+                    let mut response_mode_seen = false;
+                    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                        match name.as_ref() {
+                            "scope" if !scope_seen => scope_seen = true,
+                            "response_mode" if value != "query" => {
+                                return Err(config_refusal(
+                                    "settings.authorization_endpoint: response_mode must be query",
+                                ));
+                            }
+                            "response_mode" if !response_mode_seen => response_mode_seen = true,
                             "response_type"
-                                | "client_id"
-                                | "redirect_uri"
-                                | "state"
-                                | "code_challenge"
-                                | "code_challenge_method"
-                                | "resource"
-                        ) || (name == "scope" && sends_scope)
-                    }) {
-                        return Err(config_refusal(
-                            "settings.authorization_endpoint: query repeats a login parameter",
-                        ));
+                            | "client_id"
+                            | "redirect_uri"
+                            | "state"
+                            | "code_challenge"
+                            | "code_challenge_method"
+                            | "resource"
+                            | "scope"
+                            | "response_mode" => {
+                                return Err(config_refusal(
+                                    "settings.authorization_endpoint: \
+                                     query repeats a login parameter",
+                                ));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Binding::Connection(Connection {

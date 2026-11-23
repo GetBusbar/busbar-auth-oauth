@@ -71,8 +71,8 @@ pub(crate) fn vet(cfg: &Jwt, credential: &[u8]) -> Result<(), Fail> {
 /// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
 ///
 /// # Errors
-/// REFUSED `R_CONFIG` for a credential that is not a service-account JSON, that names no `client_email`, or whose
-/// key is not a PKCS#8 PEM, by class only (never echoing any of it).
+/// REFUSED `R_CONFIG` for invalid service-account JSON, a missing `client_email`, an invalid `token_uri`,
+/// or an invalid key encoding. The refusal gives the error class only.
 fn account<'a>(
     cfg: &Jwt,
     credential: &'a [u8],
@@ -85,13 +85,16 @@ fn account<'a>(
             "credential: the service-account JSON names no client_email",
         ));
     }
-    if cfg.token_uri.is_none() {
-        if let Some(url) = sa.token_uri {
-            oauth_endpoint(url)
+    if let Some(audience) = sa.token_uri {
+        if audience.trim().is_empty() {
+            return Err(config_refusal("credential: token_uri must not be blank"));
+        }
+        if cfg.token_uri.is_none() {
+            oauth_endpoint(audience)
                 .map_err(|why| config_refusal(format!("credential: token_uri {why}")))?;
         }
     }
-    let der = pem_to_pkcs8_der(sa.private_key)?;
+    let der = decode_pkcs8_key(sa.private_key)?;
     Ok((sa, der))
 }
 
@@ -104,8 +107,8 @@ const NOT_A_SERVICE_ACCOUNT: &str = "credential: service-account JSON is invalid
 /// The signed assertion for `now` under the service account in `credential`.
 ///
 /// # Errors
-/// REFUSED `R_CONFIG` for a credential that is not a service-account JSON or whose key is not a PKCS#8 PEM
-/// (never echoing any of it); whatever the host's `sign` refuses.
+/// [`account`]'s refusals, `R_CONFIG` if the assertion cannot be encoded or its expiry overflows,
+/// and any host signing failure.
 pub(crate) fn assertion<I: Io>(
     io: &I,
     cfg: &Jwt,
@@ -144,18 +147,31 @@ pub(crate) fn assertion<I: Io>(
     })
 }
 
-/// A PKCS#8 PEM's body as DER: the armor lines and whitespace stripped, the rest base64-decoded. The decode failure
-/// is reported by class, never by the decoder's own text (which names a byte of the key).
-fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, Fail> {
+/// Decode a PKCS#8 PEM or the bare base64 DER accepted by 1.5.5. The host validates the decoded key.
+fn decode_pkcs8_key(key: &str) -> Result<SecureVec, Fail> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    const BAD_ARMOR: &str =
+        "credential: the service-account private_key must use matching PRIVATE KEY PEM boundaries";
+    let mut lines = key.trim().lines();
+    if lines.clone().next().map(str::trim) == Some(BEGIN) {
+        let _ = lines.next();
+        if lines.next_back().map(str::trim) != Some(END) {
+            return Err(config_refusal(BAD_ARMOR));
+        }
+    }
     let mut body = SecureVec::new();
-    for line in pem.lines().filter(|l| !l.starts_with("-----")) {
+    for line in lines {
+        if line.trim_start().starts_with("-----") {
+            return Err(config_refusal(BAD_ARMOR));
+        }
         for (offset, c) in line.char_indices().filter(|(_, c)| !c.is_whitespace()) {
             body.extend_from_slice(&line.as_bytes()[offset..offset + c.len_utf8()]);
         }
     }
     if body.is_empty() {
         return Err(config_refusal(
-            "credential: the service-account private_key is not a PEM key",
+            "credential: the service-account private_key has no base64 key body",
         ));
     }
     let mut der = SecureVec::zeroed(body.len());
