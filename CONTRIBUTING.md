@@ -28,7 +28,12 @@ Make fleet configuration changes in those sources.
 
 CI runs formatting, strict Clippy, dependency checks, and this repository's Rust
 tests. The SDK auth and migration suites exercise the linked `PLUGIN` through
-the safe test host. `.busbar-ref` identifies the published core build used by CI.
+the safe test host. `.busbar-ref` identifies the intended published runtime.
+Shared CI selects the development artifact for `BUSBAR_CORE_DEV_SHA` when that
+variable is set. Otherwise, it uses the published development artifact for the
+pinned revision, falling back to the latest published development artifact when
+the pinned artifact is unavailable. The `busbar.core.sha` property in the JUnit
+report records the core revision selected for the run.
 
 When updating the runtime pin, take the matching fleet dependency rows, allowed Git
 sources, and lockfile together. The plugin and its host use the same wire contract.
