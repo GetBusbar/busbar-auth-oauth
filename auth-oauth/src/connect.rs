@@ -354,6 +354,17 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         return Err(security("the login state is not this connection's"));
     }
     let verifier = state.verifier;
+    // RFC 9207: a stated issuer must match the configured issuer, including on a provider refusal.
+    // Providers that omit it still work.
+    let issuer = form::query_issuer(query).map_err(security)?;
+    if issuer
+        .as_deref()
+        .is_some_and(|issuer| issuer != conn.issuer.as_bytes())
+    {
+        return Err(security(
+            "the authorization response names an issuer other than the configured one",
+        ));
+    }
     if let Some(declined) = form::query_value(query, "error") {
         let named = if plain_word(&declined) {
             declined
@@ -364,14 +375,6 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
             refused::R_DENIED,
             format!("the authorization server declined the connection ({named})"),
         ));
-    }
-    // RFC 9207: an `iss` the server states must be the configured issuer; one it does not state is accepted.
-    if let Some(iss) = form::query_value(query, "iss") {
-        if iss != conn.issuer {
-            return Err(security(
-                "the authorization response names an issuer other than the configured one",
-            ));
-        }
     }
     let code = form::query_secret(query, "code")
         .filter(|c| !c.is_empty())
