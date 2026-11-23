@@ -1949,6 +1949,11 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
         ),
         (
             JWT,
+            r#"{"client_email":" \t ","private_key":"AAEC"}"#,
+            "names no client_email",
+        ),
+        (
+            JWT,
             r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-SECRET-MARK"}"#,
             "token_uri must be an http or https URL",
         ),
