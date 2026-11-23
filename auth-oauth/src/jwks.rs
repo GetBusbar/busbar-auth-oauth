@@ -336,13 +336,23 @@ impl JwkSet {
 
 /// One key-set entry as a signing key, `None` when it is not one.
 fn signing_key(entry: &Value) -> Option<Jwk> {
-    if member(entry, "use").ok()?.is_some_and(|u| u != "sig") {
+    let key_use = member(entry, "use").ok()?;
+    if key_use.is_some_and(|u| u != "sig") {
         return None;
     }
     if let Some(ops) = entry.get("key_ops") {
         let mut names = BTreeSet::new();
         for value in ops.as_array()?.iter() {
-            if !names.insert(value.as_str()?) {
+            let name = value.as_str()?;
+            if key_use.is_some()
+                && matches!(
+                    name,
+                    "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" | "deriveKey" | "deriveBits"
+                )
+            {
+                return None;
+            }
+            if !names.insert(name) {
                 return None;
             }
         }
