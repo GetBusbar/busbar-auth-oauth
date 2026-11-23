@@ -391,6 +391,26 @@ fn an_outage_states_the_status_and_the_retry_after_as_facts() {
 }
 
 #[test]
+fn a_redirect_is_an_upstream_failure_after_one_call() {
+    for status in [307, 308] {
+        let io = Script::new(1_000, "id:sec").reply(
+            status,
+            &[("location", "/new-token"), ("retry-after", "7")],
+            "",
+        );
+        let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        let facts: Vec<_> = fail.facts().collect();
+        assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, u64::from(status))));
+        assert!(facts.contains(&(fact::FACT_RETRY_AFTER_S, 7)));
+        assert_eq!(io.posts().len(), 1);
+    }
+}
+
+#[test]
 fn retry_after_dates_require_a_four_digit_year() {
     assert_eq!(
         token::retry_after_at(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
