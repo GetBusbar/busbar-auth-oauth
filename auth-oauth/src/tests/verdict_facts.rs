@@ -633,6 +633,19 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
         );
         assert!(matches!(verdict, Verdict::NotMine(_)), "{verdict:?}");
     }
+    for (claimed, local) in [(ISSUER, true), ("foreign", false)] {
+        let head = b64url(br#"{"typ":"at+jwt","alg":"ES256"}"#);
+        let claims = b64url(format!(r#"{{"iss":"{claimed}"}}"#).as_bytes());
+        let verdict = judge(
+            &resource,
+            &[("authorization", format!("Bearer {head}.{claims}.!"))],
+        );
+        if local {
+            assert!(refused_bad(verdict).contains("signature"));
+        } else {
+            assert!(matches!(verdict, Verdict::NotMine(_)));
+        }
+    }
     assert!(matches!(judge(&resource, &[]), Verdict::NotMine(_)));
     // This issuer, a key id the held set does not name: core refreshes once and asks again.
     let rotated = stranger.jws(

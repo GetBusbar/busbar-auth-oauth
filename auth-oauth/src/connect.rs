@@ -369,12 +369,13 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
             "the authorization response names an issuer other than the configured one",
         ));
     }
-    if let Some(declined) = form::query_value(query, "error") {
-        let named = if plain_word(&declined) {
-            declined
-        } else {
-            String::from("unreadable")
-        };
+    if let Some(raw) = form::query_field(query, "error") {
+        let decoded = form::decode(raw);
+        let named = decoded
+            .as_deref()
+            .map(credential_text)
+            .filter(|code| plain_word(code))
+            .unwrap_or("unreadable");
         return Err(Fail::refused_because(
             refused::R_DENIED,
             format!("the authorization server declined the connection ({named})"),

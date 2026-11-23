@@ -358,9 +358,11 @@ impl Resource {
                 "the token's algorithm is not an asymmetric one this verifier reads",
             ));
         };
-        if jws.signature.is_empty() || !jws.signature_fits(alg) {
-            return Ok(bad("the token's signature has an invalid length"));
-        }
+        let Some(signature) = jws.signature_for(alg) else {
+            return Ok(bad(
+                "the token’s signature has an invalid encoding or length",
+            ));
+        };
         let kid = jws.header_str("kid");
         if kid.is_none_or(str::is_empty) && jws.header.get("kid").is_some() {
             return Ok(bad("the token's kid must be a nonempty string"));
@@ -390,7 +392,7 @@ impl Resource {
                 alg.sig(),
                 key.material.key(),
                 jws.signing_input.as_bytes(),
-                &jws.signature,
+                signature,
             ))? {
                 valid = true;
                 break;
@@ -498,14 +500,19 @@ impl Resource {
             Ok(found) => found,
             Err(why) => return Ok(Err(why)),
         };
-        if !material.fits(alg) || !proof.signature_fits(alg) {
+        if !material.fits(alg) {
             return Ok(Err("the DPoP proof's key does not fit its algorithm"));
         }
+        let Some(signature) = proof.signature_for(alg) else {
+            return Ok(Err(
+                "the DPoP proof signature has an invalid encoding or length",
+            ));
+        };
         if !checked(crypto.verify(
             alg.sig(),
             material.key(),
             proof.signing_input.as_bytes(),
-            &proof.signature,
+            signature,
         ))? {
             return Ok(Err("the DPoP proof's signature does not verify"));
         }
