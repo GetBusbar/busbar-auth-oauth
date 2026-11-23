@@ -331,6 +331,18 @@ fn an_outage_states_the_status_and_the_retry_after_as_facts() {
 }
 
 #[test]
+fn retry_after_dates_require_a_four_digit_year() {
+    assert_eq!(
+        token::retry_after_at(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
+        Some(946_684_800)
+    );
+    assert_eq!(
+        token::retry_after_at(b"Sat, 01 Jan 10000 00:00:00 GMT", 0),
+        None
+    );
+}
+
+#[test]
 fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
     let io = Script::new(1, "id:sec").unreachable();
     let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
