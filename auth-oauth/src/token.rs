@@ -329,15 +329,16 @@ fn response_fields<'a>(
     body: &'a [u8],
     decoded: &'a mut [u8],
 ) -> Result<ResponseFields<'a>, BorrowedError> {
-    let object = {
-        let raw: BorrowedRaw<'_> = sonic_rs::from_slice_borrowed_native(body, decoded)?;
-        raw.kind() == JsonType::Object
-    };
-    if !object {
-        return Ok(ResponseFields::default());
+    let first = body
+        .iter()
+        .copied()
+        .find(|&byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+    if first == Some(b'{') {
+        sonic_rs::from_slice_borrowed_native(body, decoded)
+    } else {
+        sonic_rs::from_slice_borrowed_native::<BorrowedRaw<'_>>(body, decoded)?;
+        Ok(ResponseFields::default())
     }
-    // The raw-root borrow is gone, so the same guarded arena may hold decoded field names.
-    sonic_rs::from_slice_borrowed(body, decoded)
 }
 
 /// Selected strings use an independent guarded arena; only final guarded bytes escape it.
