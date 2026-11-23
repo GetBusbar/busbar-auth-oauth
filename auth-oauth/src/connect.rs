@@ -15,7 +15,7 @@
 //! to core.
 //!
 //! Core mints the state key and the nonce and keeps STATE in a sealed server-side row, so the verifier never
-//! reaches the user agent. Core sends no PKCE of its own; this plugin mints the pair.
+//! reaches the user agent (E01 phase 2). Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired) are never read.
 //!
 //! **STATE layout.** One JSON object with exactly the named members `issuer`, `resource` and `verifier` (all
 //! strings; `verifier` is the 43-character base64url code_verifier). JSON members are self-delimiting and named, so
@@ -200,7 +200,8 @@ impl LoginIn {
                     complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
                 }
                 atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
-                // Any other item falls here: this plugin mints its own PKCE pair.
+                // Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, still sent until phase 2) fall here:
+                // this plugin mints its own PKCE pair and never reads them.
                 _ => {}
             }
         }

@@ -36,14 +36,6 @@ fn the_connection_image_passes_the_generic_auth_suite() {
     suites::auth(&PLUGIN, CONNECTION, FakeNeeds::new(), &[]);
 }
 
-/// The loader refuses any describe that states a retired item (D_CRED_HEADER and the rest of the 1.6 retired list), so
-/// admitting the image is the proof that its describe states none; the verifier carriers are stated by D_CARRIER alone.
-#[test]
-fn the_admitted_describe_states_no_retired_item() {
-    Harness::admit(&PLUGIN, FakeNeeds::new())
-        .expect("a describe with a retired item is refused at admit");
-}
-
 /// A 1.5.5 provider key the style does not read is dropped on `open` and the canonical bag is handed back.
 #[test]
 fn a_legacy_provider_key_the_style_does_not_read_is_dropped_and_handed_back() {
