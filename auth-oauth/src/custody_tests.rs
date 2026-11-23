@@ -81,6 +81,33 @@ fn token_decode_keeps_first_entry_even_after_null_and_checks_the_whole_body() {
 }
 
 #[test]
+fn token_projection_validates_object_and_nonobject_roots() {
+    let token = token::parse(b" \t\r\n{\"access_token\":\"first\"}\r\n ").unwrap();
+    assert_eq!(token.access.as_slice(), b"first");
+
+    for body in [
+        b" \t\r\n[{\"access_token\":\"nested\"}]\r\n ".as_slice(),
+        br#" "a\u0062" "#,
+        b" null ",
+        b"\tfalse\r",
+        b" 42\n",
+    ] {
+        assert_eq!(
+            fail_of(token::parse(body)).error(),
+            errors::EMPTY_ACCESS_TOKEN
+        );
+    }
+    for body in [
+        b" \t\r\n".as_slice(),
+        b" \x0c{\"access_token\":\"first\"}",
+        br#"[{"access_token":"nested","unknown":"bad\q"}]"#,
+        b"null trailing",
+    ] {
+        assert_eq!(fail_of(token::parse(body)).error(), errors::MINT_FAILED);
+    }
+}
+
+#[test]
 fn ignored_grant_subtrees_keep_the_existing_typed_decoder_depth_policy() {
     #[derive(serde::Deserialize)]
     struct Previous {
