@@ -143,12 +143,13 @@ fn the_configured_token_response_limit_reaches_fetch() {
     let mut needs = FakeNeeds::new();
     let fetch = needs.park_fetch("POST", CONNECTION_TOKEN_URL, |request| {
         assert_eq!(request.max_body, 4_096);
-        let mut headers = request.headers;
-        assert!(headers.any(|header| {
-            let header = header.expect("header record");
-            let (name, value) = header.pair().expect("header pair");
-            name == "content-type" && value == b"application/x-www-form-urlencoded"
-        }));
+        let headers: Vec<_> = request
+            .headers
+            .map(|header| header.expect("header record").pair().expect("header pair"))
+            .collect();
+        assert!(headers.contains(&("content-type", b"application/x-www-form-urlencoded")));
+        assert!(headers.contains(&("accept", b"application/json")));
+        assert!(headers.contains(&("accept-encoding", b"identity")));
     });
     let host = Harness::admit(&PLUGIN, needs).expect("image admission");
     let config = CONNECTION.replace(
@@ -169,15 +170,13 @@ fn the_verifier_requests_the_jwks_media_type_at_fetch() {
     let mut needs = FakeNeeds::new();
     needs.fetch("GET", JWKS_URL, 200, &[], br#"{"keys":[]}"#);
     let fetch = needs.park_fetch("GET", JWKS_URL, |request| {
-        let mut headers = request.headers;
-        let accept = headers
-            .next()
-            .expect("the Accept header")
-            .expect("header record");
-        let (name, value) = accept.pair().expect("header pair");
-        assert_eq!(name, "accept");
-        assert_eq!(value, b"application/jwk-set+json, application/json");
-        assert!(headers.next().is_none());
+        let headers: Vec<_> = request
+            .headers
+            .map(|header| header.expect("header record").pair().expect("header pair"))
+            .collect();
+        assert_eq!(headers.len(), 2);
+        assert!(headers.contains(&("accept", b"application/jwk-set+json, application/json")));
+        assert!(headers.contains(&("accept-encoding", b"identity")));
     });
     let host = Harness::admit(&PLUGIN, needs).expect("image admission");
     let port = host.open_auth("verify", VERIFY).expect("open verifier");

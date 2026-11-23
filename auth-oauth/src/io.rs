@@ -86,10 +86,11 @@ impl HostIo {
     }
 }
 
-/// The request headers of every token call.
+/// The request headers of every token call. FETCH passes encoded response bodies through unchanged.
 const FORM_HEADERS: &[(&str, &[u8])] = &[
     ("content-type", b"application/x-www-form-urlencoded"),
     ("accept", b"application/json"),
+    ("accept-encoding", b"identity"),
 ];
 
 impl Io for HostIo {
@@ -145,7 +146,10 @@ impl Io for HostIo {
 }
 
 /// The request headers of a key-set fetch.
-const JWKS_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/jwk-set+json, application/json")];
+const JWKS_HEADERS: &[(&str, &[u8])] = &[
+    ("accept", b"application/jwk-set+json, application/json"),
+    ("accept-encoding", b"identity"),
+];
 
 impl KeysIo for HostIo {
     async fn get(&self, url: &str, max_body: u64) -> Result<TokenReply, NeedErr> {
