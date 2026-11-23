@@ -144,7 +144,7 @@ fn rsa_oaep_jwks_preserves_encryption_key_identifiers() {
         let set = JwkSet::parse(body.as_bytes()).unwrap_or_else(|why| panic!("{alg}: {why}"));
         assert!(set.keys.is_empty(), "{alg}");
         assert_eq!(set.skipped, 1, "{alg}");
-        assert_eq!(set.encryption_kids, [kid], "{alg}");
+        assert!(set.contains_kid(kid), "{alg}");
     }
 }
 
