@@ -161,7 +161,7 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
 /// # Errors
 /// Text naming why the object is not a usable public key (never echoing it): private or symmetric material,
 /// an unknown key type or curve, a member that is missing or not base64url, a coordinate of the wrong length, an RSA
-/// modulus under 2048 bits.
+/// modulus under 2048 bits, or invalid RSA public integers.
 pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str> {
     if !jwk.is_object() {
         return Err("the key is not a JSON object");
@@ -180,12 +180,23 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
             }
             let (n_text, n) = bytes_of(jwk, "n")?;
             let (e_text, e) = bytes_of(jwk, "e")?;
-            let first = n.iter().position(|&byte| byte != 0).unwrap_or(n.len());
-            let significant = &n[first..];
-            if significant.len() < RSA_MIN_MODULUS_BYTES
-                || (significant.len() == RSA_MIN_MODULUS_BYTES && significant[0] & 0x80 == 0)
+            // RFC 7518 Base64urlUInt uses the minimum number of bytes for each public integer.
+            if n.first() == Some(&0) || e.first() == Some(&0) {
+                return Err("the RSA public integers are not minimally encoded");
+            }
+            if n.len() < RSA_MIN_MODULUS_BYTES
+                || (n.len() == RSA_MIN_MODULUS_BYTES && n[0] & 0x80 == 0)
             {
                 return Err("the RSA modulus is shorter than 2048 bits");
+            }
+            // RFC 8017 section 3.1: n is odd, and e is an odd integer between 3 and n - 1.
+            if n.last().is_none_or(|byte| byte & 1 == 0)
+                || e.last().is_none_or(|byte| byte & 1 == 0)
+                || e.as_slice() == [1]
+                || e.len() > n.len()
+                || (e.len() == n.len() && e >= n)
+            {
+                return Err("the RSA public integers are invalid");
             }
             let input = format!(r#"{{"e":"{e_text}","kty":"RSA","n":"{n_text}"}}"#);
             Ok((Material::Rsa { n, e }, input))
@@ -336,7 +347,8 @@ fn signing_key(entry: &Value) -> Option<Jwk> {
 fn is_public_encryption_key(entry: &Value) -> bool {
     let key_use = entry.get("use");
     let key_ops = entry.get("key_ops");
-    if (key_use.is_none() && key_ops.is_none())
+    let alg = entry.get("alg");
+    if (key_use.is_none() && key_ops.is_none() && alg.is_none())
         || key_use.is_some_and(|v| v.as_str() != Some("enc"))
         || entry.get("kid").is_some_and(|v| v.as_str().is_none())
     {
@@ -367,10 +379,7 @@ fn is_public_encryption_key(entry: &Value) -> bool {
         ),
         Material::Ed25519(_) => return false,
     };
-    if entry
-        .get("alg")
-        .is_some_and(|v| !v.as_str().is_some_and(|alg| algorithms.contains(&alg)))
-    {
+    if alg.is_some_and(|v| !v.as_str().is_some_and(|alg| algorithms.contains(&alg))) {
         return false;
     }
     let Some(key_ops) = key_ops else {
@@ -379,7 +388,7 @@ fn is_public_encryption_key(entry: &Value) -> bool {
     let Some(ops) = key_ops.as_array() else {
         return false;
     };
-    (key_use.is_some() || !ops.is_empty())
+    (key_use.is_some() || alg.is_some() || !ops.is_empty())
         && ops.iter().enumerate().all(|(i, op)| {
             op.as_str().is_some_and(|op| {
                 operations.contains(&op) && !ops.iter().take(i).any(|v| v.as_str() == Some(op))
