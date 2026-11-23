@@ -233,7 +233,20 @@ fn jose_objects_require_unique_names_even_for_unknown_members() {
             b64url(header.as_bytes()),
             b64url(payload.as_bytes())
         );
-        assert!(crate::jwks::Jws::parse(&compact).is_none());
+        assert!(!crate::jwks::Jws::parse(&compact)
+            .unwrap()
+            .has_unique_members());
+    }
+    let signer = Signer::new();
+    let resource = verifier(&signer);
+    for (issuer, owned) in [(ISSUER, true), ("foreign", false)] {
+        let token = signer.jws(object, &format!(r#"{{"iss":"{issuer}"}}"#));
+        let verdict = judge(&resource, &[("authorization", format!("Bearer {token}"))]);
+        if owned {
+            assert!(refused_bad(verdict).contains("repeats"));
+        } else {
+            assert!(matches!(verdict, Verdict::NotMine(_)));
+        }
     }
     assert!(JwkSet::parse(br#"{"keys":[],"keys":[]}"#).is_err());
     let fields = format!(r#""kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB""#);
