@@ -267,22 +267,19 @@ mod q24 {
     #[test]
     fn cancelling_pending_refresh_drops_decoded_grant_and_live_form() {
         let (_scan, proof) = wipe_proof();
-        let input = document(
-            &proof,
-            true,
-            br#"{"access":"public","refresh":""#,
-            br#"","expires_at":0}"#,
-        );
         let io = PendingPost::default();
         let binding = binding(CONNECTION);
-        let mut operation = Box::pin(mint::outbound(
-            &io,
-            &binding,
-            Ask {
-                grant: Some(input),
-                ..Ask::default()
-            },
-        ));
+        let ask = {
+            let input = document(
+                &proof,
+                true,
+                br#"{"access":"public","refresh":""#,
+                br#"","expires_at":0}"#,
+            );
+            let records = grant_records(&[&input], 0);
+            Ask::parse(&binding, records.as_bytes()).unwrap()
+        };
+        let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
         let mut context = Context::from_waker(Waker::noop());
         assert!(operation.as_mut().poll(&mut context).is_pending());
         assert!(io.0.load(Ordering::SeqCst));
@@ -293,23 +290,19 @@ mod q24 {
     #[test]
     fn pending_refresh_has_released_the_serialized_grant_and_obsolete_access_token() {
         let (_scan, proof) = wipe_proof();
-        // The unescaped access marker occurs in both old owners. The form carries the refresh token.
-        let input = document(
-            &proof,
-            false,
-            br#"{"access":""#,
-            br#"","refresh":"still-needed","expires_at":0}"#,
-        );
         let io = PendingPost::default();
         let binding = binding(CONNECTION);
-        let mut operation = Box::pin(mint::outbound(
-            &io,
-            &binding,
-            Ask {
-                grant: Some(input),
-                ..Ask::default()
-            },
-        ));
+        let ask = {
+            let input = document(
+                &proof,
+                false,
+                br#"{"access":""#,
+                br#"","refresh":"still-needed","expires_at":0}"#,
+            );
+            let records = grant_records(&[&input], 0);
+            Ask::parse(&binding, records.as_bytes()).unwrap()
+        };
+        let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
         let mut context = Context::from_waker(Waker::noop());
         assert!(operation.as_mut().poll(&mut context).is_pending());
         assert!(io.0.load(Ordering::SeqCst));
