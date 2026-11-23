@@ -393,7 +393,7 @@ fn words() -> String {
 }
 
 /// Check the HTTP(S) scheme and authority without rewriting the endpoint the host will read.
-fn is_http_url(url: &str) -> bool {
+pub(crate) fn is_http_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };

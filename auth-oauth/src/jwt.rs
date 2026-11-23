@@ -17,7 +17,7 @@ use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
-use crate::config::{config_refusal, Jwt, GOOGLE_TOKEN_URI};
+use crate::config::{config_refusal, is_http_url, Jwt, GOOGLE_TOKEN_URI};
 use crate::io::Io;
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
@@ -64,9 +64,9 @@ pub(crate) struct Assertion {
 ///
 /// # Errors
 /// [`account`]'s refusals.
-pub(crate) fn vet(credential: &[u8]) -> Result<(), Fail> {
+pub(crate) fn vet(cfg: &Jwt, credential: &[u8]) -> Result<(), Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
-    account(credential, &mut decoded).map(drop)
+    account(cfg, credential, &mut decoded).map(drop)
 }
 
 /// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
@@ -75,6 +75,7 @@ pub(crate) fn vet(credential: &[u8]) -> Result<(), Fail> {
 /// REFUSED `R_CONFIG` for a credential that is not a service-account JSON, that names no `client_email`, or whose
 /// key is not a PKCS#8 PEM, by class only (never echoing any of it).
 fn account<'a>(
+    cfg: &Jwt,
     credential: &'a [u8],
     decoded: &'a mut SecureVec,
 ) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
@@ -83,6 +84,11 @@ fn account<'a>(
     if sa.client_email.is_empty() {
         return Err(config_refusal(
             "credential: the service-account JSON names no client_email",
+        ));
+    }
+    if cfg.token_uri.is_none() && sa.token_uri.is_some_and(|uri| !is_http_url(uri)) {
+        return Err(config_refusal(
+            "credential: token_uri must be an absolute HTTP or HTTPS endpoint",
         ));
     }
     let der = pem_to_pkcs8_der(sa.private_key)?;
@@ -107,7 +113,7 @@ pub(crate) fn assertion<I: Io>(
     now: u64,
 ) -> Result<Assertion, Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
-    let (sa, der) = account(credential, &mut decoded)?;
+    let (sa, der) = account(cfg, credential, &mut decoded)?;
     let audience = sa.token_uri.unwrap_or(GOOGLE_TOKEN_URI);
     let exp = now.checked_add(ASSERTION_LIFETIME_S).ok_or_else(|| {
         config_refusal("the assertion's expiry overflows the clock; no assertion is signed")

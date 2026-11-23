@@ -238,7 +238,7 @@ pub(crate) async fn prepare_credential<I: Io>(
             let resolved = io.secret(cfg.credential).await.map_err(Fail::from)?;
             match classify(&resolved)? {
                 KeyText::Inline => {
-                    jwt::vet(&resolved)?;
+                    jwt::vet(cfg, &resolved)?;
                     Ok(false)
                 }
                 KeyText::KeyFile(path) => {

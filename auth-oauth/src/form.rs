@@ -127,12 +127,28 @@ fn decode(text: &str) -> Option<SecureVec> {
     Some(decoded)
 }
 
-/// `base` with `query` appended: `?` when `base` has no query yet, else `&`.
-pub(crate) fn with_query(base: &str, query: &str) -> String {
-    let sep = if base.contains('?') { '&' } else { '?' };
+/// Append the generated OAuth query to an endpoint, refusing existing names that the login also sends.
+pub(crate) fn with_query(base: &str, query: &str) -> Option<String> {
+    let sep = if let Some((_, existing)) = base.split_once('?') {
+        // Generated parameter names are unreserved ASCII. Only existing names need form decoding.
+        for pair in existing.split('&') {
+            let (name, _) = pair.split_once('=').unwrap_or((pair, ""));
+            let name = decode(name);
+            if query
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .any(|(key, _)| name.as_deref() == Some(key.as_bytes()))
+            {
+                return None;
+            }
+        }
+        '&'
+    } else {
+        '?'
+    };
     let mut url = String::with_capacity(base.len() + 1 + query.len());
     url.push_str(base);
     url.push(sep);
     url.push_str(query);
-    url
+    Some(url)
 }
