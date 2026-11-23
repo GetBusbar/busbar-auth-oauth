@@ -1211,14 +1211,19 @@ fn http_endpoint_settings_require_an_authority_and_ignore_scheme_case() {
         endpoint,
         "HTTPS://idp.example/token",
         "hTtP://[2001:db8::1]:8080/token?tenant=example",
+        "https://192.0.513:0/token",
     ] {
         let configured = binding(&CLIENT.replace(endpoint, valid));
         assert_eq!(configured.endpoints(), vec![valid]);
     }
     for invalid in [
         "https://?tenant=example",
+        "https:///idp.example/token",
+        "https:idp.example/token",
+        "https://idp.example/to ken",
         "https://:443/token",
         "https://idp.example:70000/token",
+        "https://192.0.2.256/token",
     ] {
         let config = CLIENT.replace(endpoint, invalid);
         let fail = fail_of(migrate::settle(config.as_bytes()));
