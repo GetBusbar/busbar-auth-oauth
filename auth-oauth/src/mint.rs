@@ -178,13 +178,13 @@ async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail>
 }
 
 async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answer, Fail> {
+    let scope = ask.scope.as_deref().filter(|s| !s.trim().is_empty());
     let form = {
         let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
         let subject = secret_text(&secret, "subject token")?;
         if subject.is_empty() {
             return Err(config_refusal("credential: the subject token is empty"));
         }
-        let scope = ask.scope.as_deref().filter(|s| !s.trim().is_empty());
         Form::new()
             .pair("grant_type", EXCHANGE_GRANT)
             .pair("subject_token", subject)
@@ -206,6 +206,21 @@ async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answ
             return Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token exchange answered an issued_token_type that is not an access token",
+            )
+            .with_error(errors::MINT_FAILED));
+        }
+    }
+    if let (Some(requested), Some(issued)) = (scope, token.scope.as_deref()) {
+        let requested: std::collections::BTreeSet<_> =
+            requested.split(' ').filter(|s| !s.is_empty()).collect();
+        if issued
+            .split(' ')
+            .filter(|s| !s.is_empty())
+            .any(|s| !requested.contains(s))
+        {
+            return Err(Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token exchange granted scope outside the requested down-scope",
             )
             .with_error(errors::MINT_FAILED));
         }
