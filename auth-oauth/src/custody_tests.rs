@@ -235,14 +235,9 @@ mod q24 {
         let mut input = SecureVec::new();
         input.extend_from_slice(prefix);
         if escaped {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            for byte in credential.iter() {
-                input.extend_from_slice(br"\u00");
-                input.extend_from_slice(&[
-                    HEX[usize::from(*byte >> 4)],
-                    HEX[usize::from(*byte & 15)],
-                ]);
-            }
+            // Escape the first filler byte so the decoder runs and the canary stays visible on the wire.
+            input.extend_from_slice(br"\u0050");
+            input.extend_from_slice(&credential[1..]);
         } else {
             input.extend_from_slice(&credential);
         }
@@ -253,9 +248,10 @@ mod q24 {
     #[test]
     fn grant_roundtrip_releases_plain_escaped_and_serialized_credential_copies() {
         for escaped in [false, true] {
-            let (_scan, proof) = wipe_proof();
+            let (_scan, mut proof) = wipe_proof();
             {
                 let input = document(&proof, escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                proof.assert_held("OAuth live grant input");
                 let held = Grant::decode(&input).unwrap();
                 assert_eq!(held.access.len(), PAYLOAD_LEN);
                 let encoded = held.encode().unwrap();
@@ -397,7 +393,7 @@ mod q24 {
     #[test]
     fn native_token_success_drops_raw_decoded_and_final_credential_copies() {
         for escaped in [false, true] {
-            let (_scan, proof) = wipe_proof();
+            let (_scan, mut proof) = wipe_proof();
             {
                 let body = document(
                     &proof,
@@ -405,6 +401,7 @@ mod q24 {
                     br#"{"access_token":""#,
                     br#"","token_type":"bEaReR"}"#,
                 );
+                proof.assert_held("OAuth live successful token response body");
                 let token = token::parse(&body).unwrap();
                 assert_eq!(token.access.len(), PAYLOAD_LEN);
                 std::hint::black_box(token.access.as_slice());
