@@ -193,9 +193,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         scope: field_text(fields.scope)
             .filter(|t| !t.is_empty())
             .map(|text| credential_text(&text).to_owned()),
-        issued_token_type: field_text(fields.issued)
-            .filter(|t| !t.is_empty())
-            .map(|text| credential_text(&text).to_owned()),
+        issued_token_type: field_text(fields.issued).map(|text| credential_text(&text).to_owned()),
     })
 }
 

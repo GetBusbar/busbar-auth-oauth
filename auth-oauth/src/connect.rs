@@ -320,7 +320,11 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
     }
     .encode()?;
     Ok(LoginAnswer::Redirect {
-        url: form::with_query(&conn.authorization_endpoint, &query),
+        url: form::with_query(&conn.authorization_endpoint, &query).ok_or_else(|| {
+            crate::config::config_refusal(
+                "settings.authorization_endpoint: query repeats a login parameter",
+            )
+        })?,
         state,
     })
 }
