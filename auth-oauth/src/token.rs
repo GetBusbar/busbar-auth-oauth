@@ -91,8 +91,8 @@ fn unreached(e: NeedErr) -> Fail {
     Fail::from(e).with_error(errors::MINT_FAILED)
 }
 
-/// What a non-2xx reply is: `invalid_grant` for a dead grant, an outage (FAILED, with the endpoint's Retry-After)
-/// for 408, 429 and 5xx, and otherwise the endpoint declining the request (REFUSED).
+/// `invalid_grant` denotes a dead grant. FETCH does not follow redirects, so 3xx replies are upstream failures
+/// alongside 408, 429 and 5xx, with the endpoint's Retry-After when available. Other replies are refusals.
 fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
     let code = oauth_error(&reply.body);
     if reply.status == 400 && code.as_deref() == Some("invalid_grant") {
@@ -103,7 +103,7 @@ fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
         Some(c) => format!("status {status}, error {c}"),
         None => format!("status {status}"),
     };
-    if reply.status == 408 || reply.status == 429 || reply.status >= 500 {
+    if matches!(reply.status, 300..=399 | 408 | 429 | 500..) {
         let mut fail = Fail::failed_because(
             failed::F_UPSTREAM,
             format!("the token endpoint is not serving ({named})"),

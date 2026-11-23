@@ -27,7 +27,7 @@
     "plugin": "oauth",
     "slug": "token-mint-failed",
     "title": "OAuth token mint failed",
-    "summary": "A token call failed: the token endpoint was unreachable, refused by egress policy, answered an error status, or answered a reply this plugin cannot use. One call is one mint. For HTTP 408, 429, and 5xx responses, the answer carries the endpoint's status and includes a retry delay when the Retry-After header can be parsed. Core decides about retries and the failure window. Replaces core's BUSBAR-4016.",
+    "summary": "A token call failed because the endpoint was unreachable, egress policy refused the call, or the endpoint returned an error, a redirect, or an unusable reply. One call is one mint. The host does not follow token-endpoint redirects. For HTTP 3xx, 408, 429, and 5xx responses, the answer carries the endpoint's status and includes a retry delay when the Retry-After header can be parsed. Core decides about retries and the failure window. Replaces core's BUSBAR-4016.",
     "action": "A transient outage clears by itself. A sustained failure is a credential, endpoint or network problem: check the credential, the token URL and the egress policy for the provider.",
     "since": "1.6.0",
     "retired": false
