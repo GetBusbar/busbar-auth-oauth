@@ -800,14 +800,16 @@ fn connection_cfg(config: &str) -> Binding {
     binding(config)
 }
 
-/// BEGIN.s code_challenge is S256 of the verifier it drew from the host and sealed in STATE (core sends no PKCE input);
-/// COMPLETE over that STATE sends exactly that verifier, so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
+/// BEGIN's code_challenge is S256 of the verifier it drew from the host and sealed in STATE, never core's (retired)
+/// L_CODE_CHALLENGE; COMPLETE over that STATE sends exactly that verifier, never core's (retired) L_CODE_VERIFIER,
+/// so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
 #[test]
 fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state() {
     let begin = login_records(&[
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_STATE_KEY, "state-key"),
+        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
         (atag::L_NONCE, "nonce"),
     ]);
     let b = connection_cfg(CONNECTION);
@@ -830,6 +832,7 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
     let verifier = b64url(&drawn);
     assert_eq!(verifier.len(), 43);
     let challenge = b64url(&sha256(verifier.as_bytes()));
+    assert_ne!(challenge, "challenge-from-core");
     assert_eq!(
         url,
         format!(
@@ -839,6 +842,7 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
              &resource=https%3A%2F%2Frs.example"
         )
     );
+    assert!(!url.contains("challenge-from-core"));
     let sealed = std::str::from_utf8(&state).unwrap().to_owned();
     assert_eq!(
         sealed,
@@ -848,7 +852,7 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
     );
     assert!(io.posts().is_empty(), "BEGIN calls no endpoint");
 
-    // COMPLETE over the STATE core sealed; core supplies no verifier, so the only one sent is the one in STATE.
+    // COMPLETE over the STATE core sealed, while core still sends a different (retired) L_CODE_VERIFIER.
     let input = complete_input("code=the-code&state=state-key", &sealed);
     block_on(connect::login(
         &io,
@@ -860,6 +864,7 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
     assert_eq!(posts.len(), 1);
     let sent = form::query_value(&posts[0].1, "code_verifier").unwrap();
     assert_eq!(sent, verifier);
+    assert_ne!(sent, "verifier-from-core");
     let (_, query) = url.split_once('?').unwrap();
     assert_eq!(
         form::query_value(query, "code_challenge").unwrap(),
@@ -874,6 +879,7 @@ fn a_drbg_failure_at_begin_is_failed_and_answers_no_redirect() {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_STATE_KEY, "state-key"),
+        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
     ]);
     let b = connection_cfg(CONNECTION);
     let io = Script::new(1, "").rng_down();
@@ -905,7 +911,11 @@ fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_min
         panic!("redirect");
     };
     assert!(url.contains("scope=only.this"));
-    let no_state_key = login_records(&[(atag::L_CONNECT, "docs"), (atag::L_REDIRECT_URI, "u")]);
+    let no_state_key = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_CODE_CHALLENGE, "c"),
+    ]);
     let fail = fail_of(block_on(connect::login(
         &io,
         b.connection().unwrap(),
@@ -934,6 +944,8 @@ fn complete_input(query: &str, state: &str) -> Reply {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_CALLBACK_QUERY, query),
+        // Core keeps sending its (retired) verifier until phase 2; the plugin must never read it.
+        (atag::L_CODE_VERIFIER, "verifier-from-core"),
         (atag::L_NONCE, "n"),
     ]);
     reply.put(atag::L_STATE, state.as_bytes()).unwrap();
@@ -1005,7 +1017,7 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
     assert_eq!(foreign_state.code(), kind::SECURITY_CHECK);
     let no_state = run("code=c", "not json");
     assert_eq!(no_state.code(), kind::SECURITY_CHECK);
-    // A STATE that holds no verifier (core supplies none, so nothing substitutes), or one this plugin did not
+    // A STATE that holds no verifier (core's L_CODE_VERIFIER is never a substitute), or one this plugin did not
     // mint, fails the state check before anything is sent.
     let no_verifier = run(
         "code=c",
