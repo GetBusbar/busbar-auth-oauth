@@ -113,6 +113,31 @@ fn key_set(signer: &Signer) -> JwkSet {
     JwkSet::parse(body.as_bytes()).unwrap()
 }
 
+#[test]
+fn encryption_only_jwks_parses_as_an_empty_signing_set() {
+    let body = br#"{"keys":[{
+        "kty":"EC","crv":"P-256","kid":"enc-1","use":"enc","alg":"ECDH-ES",
+        "x":"-ll9VU6oRaPb8bACjOEVKzOSXyJhCLbROdvsLIFHJcY",
+        "y":"N5zXav9y8ReaefM6sqckx9lK6Oy0W5sOGKbOBuj5W30"
+    }]}"#;
+    let set = JwkSet::parse(body).unwrap();
+    assert!(set.keys.is_empty());
+    assert_eq!(set.skipped, 1);
+}
+
+#[test]
+fn malformed_encryption_jwks_entries_remain_unusable() {
+    assert_eq!(
+        JwkSet::parse(br#"{"keys":["#).unwrap_err(),
+        "the key set is not a JSON document"
+    );
+    assert_eq!(
+        JwkSet::parse(br#"{"keys":[{"kty":"EC","crv":"P-256","use":"enc","alg":"ECDH-ES"}]}"#)
+            .unwrap_err(),
+        "the key set holds no usable signing key"
+    );
+}
+
 /// A verifier opened from its config, holding `signer`'s key set.
 fn verifier(signer: &Signer) -> Resource {
     let Instance::Verify(cfg) =
