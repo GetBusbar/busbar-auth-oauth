@@ -9,6 +9,8 @@
 //! Only asymmetric algorithms exist here (RFC 9068 section 4, RFC 9449 section 4.3 (5)): `none` and the HMAC family
 //! are not algorithms a key of this module fits.
 
+use std::collections::BTreeSet;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use busbar_plugin_abi::host::{Key, Sig};
@@ -134,6 +136,16 @@ fn is_b64url(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// JOSE objects and JWT claims require unique member names. Sonic preserves the original members, including
+/// duplicates, so validate before looking up values by name.
+fn unique_object(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let mut names = BTreeSet::new();
+    object.iter().all(|(name, _)| names.insert(name))
+}
+
 /// A string member of a JSON object: absent or `null` is `Ok(None)`, any other type is `Err`.
 fn member<'v>(v: &'v Value, name: &str) -> Result<Option<&'v str>, &'static str> {
     match v.get(name) {
@@ -163,8 +175,8 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
 /// an unknown key type or curve, a member that is missing or not base64url, a coordinate of the wrong length, an RSA
 /// modulus under 2048 bits, or invalid RSA public integers.
 pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str> {
-    if !jwk.is_object() {
-        return Err("the key is not a JSON object");
+    if !unique_object(jwk) {
+        return Err("the key must be a JSON object with unique member names");
     }
     if jwk.get("d").is_some() || jwk.get("k").is_some() {
         return Err("the key carries private or symmetric material");
@@ -277,6 +289,9 @@ impl JwkSet {
     pub(crate) fn parse(body: &[u8]) -> Result<JwkSet, &'static str> {
         let value: Value =
             sonic_rs::from_slice(body).map_err(|_| "the key set is not a JSON document")?;
+        if !unique_object(&value) {
+            return Err("the key set must be an object with unique member names");
+        }
         let Some(entries) = value.get("keys").and_then(|k| k.as_array()) else {
             return Err("the key set has no `keys` array");
         };
@@ -433,6 +448,20 @@ impl<'t> Jws<'t> {
             payload: payload_value,
             signature,
         })
+    }
+
+    /// Every `iss` is inspected before routing a credential, including one in an ambiguous claim set.
+    pub(crate) fn names_issuer(&self, issuer: &str) -> bool {
+        self.payload.as_object().is_some_and(|claims| {
+            claims
+                .iter()
+                .any(|(name, value)| name == "iss" && value.as_str() == Some(issuer))
+        })
+    }
+
+    /// Member names must be unique in both JOSE objects before their values are interpreted.
+    pub(crate) fn has_unique_members(&self) -> bool {
+        unique_object(&self.header) && unique_object(&self.payload)
     }
 
     /// A string member of the header.
