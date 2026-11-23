@@ -36,6 +36,7 @@ const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 /// What one `outbound` call asks: the per-call down-scope (O_SCOPE, only for a STYLE_SCOPE style), the caller's
 /// stored grant (O_CALLER_GRANT, only for a STYLE_CALLER style) and core's margin (`F_MIN_VALID_S`).
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Ask {
     pub scope: Option<String>,
     pub grant: Option<SecureVec>,
@@ -96,11 +97,11 @@ impl Answer {
 }
 
 /// One mint for `binding`.
-pub(crate) async fn outbound<I: Io>(io: &I, binding: &Binding, ask: &Ask) -> Result<Answer, Fail> {
+pub(crate) async fn outbound<I: Io>(io: &I, binding: &Binding, ask: Ask) -> Result<Answer, Fail> {
     match binding {
         Binding::Jwt(cfg) => jwt_bearer(io, cfg).await,
         Binding::Client(cfg) => client_credentials(io, cfg).await,
-        Binding::Exchange(cfg) => token_exchange(io, cfg, ask).await,
+        Binding::Exchange(cfg) => token_exchange(io, cfg, &ask).await,
         Binding::Connection(cfg) => connection(io, cfg, ask).await,
     }
 }
@@ -218,12 +219,13 @@ fn connect_required(why: &'static str) -> Fail {
     Fail::refused_because(refused::R_CONNECT_REQUIRED, why)
 }
 
-async fn connection<I: Io>(io: &I, cfg: &Connection, ask: &Ask) -> Result<Answer, Fail> {
-    let Some(blob) = &ask.grant else {
+async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer, Fail> {
+    let Some(blob) = ask.grant else {
         return Err(connect_required("no connection is held for this upstream"));
     };
-    let grant = Grant::decode(blob)
+    let grant = Grant::decode(&blob)
         .ok_or_else(|| connect_required("the held connection could not be read"))?;
+    drop(blob);
     let now = io.now_s();
     let remaining = grant.expires_at.saturating_sub(now);
     if remaining > 0 && remaining >= ask.min_valid_s {
