@@ -8,7 +8,7 @@
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
@@ -63,15 +63,11 @@ fn every_style_states_its_settings_schema() {
             .get("properties")
             .and_then(|p| p.as_object())
             .unwrap();
-        let mut named: Vec<&str> = properties.iter().map(|(k, _)| k).collect();
-        named.sort_unstable();
-        let mut want: Vec<&str> = style.reads().to_vec();
-        for key in crate::config::LEGACY_SHARED_KEYS {
-            if !want.contains(key) {
-                want.push(*key);
-            }
-        }
-        want.sort_unstable();
+        let named: BTreeSet<&str> = properties.iter().map(|(k, _)| k).collect();
+        assert_eq!(named.len(), properties.len(), "{}", style.word());
+        let mut want: BTreeSet<&str> = style.reads().iter().copied().collect();
+        assert_eq!(want.len(), style.reads().len(), "{}", style.word());
+        want.extend(crate::config::LEGACY_SHARED_KEYS.iter().copied());
         assert_eq!(named, want, "{}", style.word());
     }
 }
@@ -833,12 +829,21 @@ fn a_dead_refresh_token_or_no_refresh_token_asks_to_connect_again() {
     ));
     assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
     let none = Script::new(1_000, "");
-    let fail = fail_of(mint_with(
-        &none,
-        CONNECTION,
-        &ask_with(&grant("o", None, 900), 0),
-    ));
-    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    for (expires_at, min_valid_s) in [(900, 0), (1_200, 300)] {
+        let fail = fail_of(mint_with(
+            &none,
+            CONNECTION,
+            &ask_with(&grant("o", None, expires_at), min_valid_s),
+        ));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (
+                Status::REFUSED,
+                refused::R_CONNECT_REQUIRED,
+                "the held connection needs a refresh but holds no refresh token",
+            )
+        );
+    }
     assert!(none.posts().is_empty());
 }
 
