@@ -287,8 +287,8 @@ impl Auth for OAuth {
         Ok(reply)
     }
 
-    /// A verifier's key set, fetched again (core schedules it on F_NEXT_REFRESH_S, and once after a KEYS_STALE
-    /// verify). What was held keeps serving when the fetch fails. An outbound binding holds nothing to refresh.
+    /// Refresh the verifier’s key set and report its next suggested refresh interval. The host can request this
+    /// after a KEYS_STALE verdict. A failed fetch leaves the held set available.
     async fn refresh(&self, h: &'static Host) -> Result<Reply, Fail> {
         let mut reply = Reply::new();
         if let Role::Verify(resource) = &self.role {

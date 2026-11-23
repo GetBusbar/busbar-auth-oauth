@@ -266,9 +266,8 @@ pub(crate) struct VerifySettings {
     pub max_response_bytes: Option<u64>,
 }
 
-/// The default `jwks_ttl_secs`: how long a fetched key set serves before `refresh` fetches it again. One hour, the
-/// fleet's key-set lifetime (auth-oidc's `jwks_ttl_secs` default). A key the set does not name is KEYS_STALE and
-/// core refreshes then, whatever this says.
+/// The default interval a successful key-set refresh reports to the host. An unknown named key can trigger
+/// an earlier host refresh.
 pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3_600;
 
 /// The validated access-token verifier: the one authorization server whose tokens it judges and where its keys are.
@@ -278,7 +277,7 @@ pub(crate) struct AccessCfg {
     pub issuer: String,
     /// The authorization server's key set (RFC 8414 `jwks_uri`).
     pub jwks_url: String,
-    /// When `refresh` runs again on its own.
+    /// Suggested interval until the next key-set refresh.
     pub jwks_ttl_secs: u64,
     /// The cap on the key-set body.
     pub max_response: u64,
