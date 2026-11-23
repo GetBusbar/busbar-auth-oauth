@@ -29,6 +29,22 @@ use crate::{errors, migrate, token};
 mod custody;
 mod verdict_facts;
 
+#[test]
+fn rsa_jwk_modulus_requires_at_least_2048_bits() {
+    // A 256-byte modulus needs the top bit of its first byte set to reach 2048 bits.
+    for (first_byte, bits, accepted) in [(0x80, 2048, true), (0x40, 2047, false)] {
+        let mut modulus = [1_u8; 256];
+        modulus[0] = first_byte;
+        let n = b64url(&modulus);
+        let jwk = sonic_rs::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
+        assert_eq!(
+            crate::jwks::public_key(&jwk).is_ok(),
+            accepted,
+            "RSA modulus of {bits} bits"
+        );
+    }
+}
+
 /// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
 /// reads plus the 1.5.5 shared keys, and refusing any other.
 #[test]
