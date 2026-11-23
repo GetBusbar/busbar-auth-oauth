@@ -22,11 +22,11 @@
 //! `trim_start()`s to `{`, and otherwise as the name of a key file. The plugin cannot see a reference's form (core
 //! hands it `{"$secret": n}`), so it never guesses: core's config migration writes `"$migrated": {"legacy":
 //! ["/credential"]}` into the bag on the one migrating open, and only a slot that marker names is classified.
-//! [`key_file`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the explicit file
-//! reference `{"file": <name>}`; the canonical bag, never carrying the marker, goes back through `Open::settled`,
-//! core writes it back and restarts, and the restarted boot reads the key through the file secret. An unmarked
-//! credential is never classified and never rewritten: a value that is not a service-account key is the mint's
-//! refusal. The plugin reads no file.
+//! [`prepare_credential`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the
+//! explicit file reference `{"file": <name>}`. The canonical bag carries no marker and goes back through
+//! `Open::settled`. Core writes it back and restarts, and the restarted boot reads the key through the file secret.
+//! An unmarked credential is never classified and never rewritten: a value that is not a service-account key is
+//! the mint's refusal. The plugin reads no file.
 
 use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
@@ -34,6 +34,7 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style};
 use crate::io::Io;
+use crate::{jwt, mint};
 
 /// The report line of a converted 1.5.5 key-file credential. It never names the path.
 pub(crate) const KEY_FILE_NOTE: &str = "credential: a 1.5.5 key-file path became a file reference";
@@ -220,31 +221,35 @@ impl Settled {
     }
 }
 
-/// `open`'s 1.5.5 key-file step for `binding`, whose bag `settled` holds. Only when core's marker named the
-/// credential (a `jwt-bearer` binding, on its migrating open) is the credential resolved once (the SECRET Need)
-/// and classified: a key-file name converts the canonical bag and the answer is `true` (the instance must not mint
-/// until a restart loads the file reference). An inline key, and every unmarked credential, is left as it is
-/// (`false`); nothing resolved is kept.
+/// Judge the credential of `binding` during open. For a marked `jwt-bearer` credential, use one secret read to
+/// classify the original bytes and validate an inline key. A marked key-file name converts the canonical bag and
+/// returns `true` so the instance waits for a restart to load the file reference. All other bindings follow the
+/// ordinary open validation. Nothing resolved is kept.
 ///
 /// # Errors
-/// The SECRET Need's own failure; [`classify`]'s refusals.
-pub(crate) async fn key_file<I: Io>(
+/// The SECRET Need's own failure or a credential classification, conversion, or validation failure.
+pub(crate) async fn prepare_credential<I: Io>(
     io: &I,
     binding: &Binding,
     settled: &mut Settled,
 ) -> Result<bool, Fail> {
-    if !settled.legacy_credential {
-        return Ok(false);
-    }
-    let Binding::Jwt(jwt) = binding else {
-        return Ok(false);
-    };
-    let resolved = io.secret(jwt.credential).await.map_err(Fail::from)?;
-    match classify(&resolved)? {
-        KeyText::Inline => Ok(false),
-        KeyText::KeyFile(path) => {
-            settled.convert_key_file(path)?;
-            Ok(true)
+    match binding {
+        Binding::Jwt(cfg) if settled.legacy_credential => {
+            let resolved = io.secret(cfg.credential).await.map_err(Fail::from)?;
+            match classify(&resolved)? {
+                KeyText::Inline => {
+                    jwt::vet(&resolved)?;
+                    Ok(false)
+                }
+                KeyText::KeyFile(path) => {
+                    settled.convert_key_file(path)?;
+                    Ok(true)
+                }
+            }
+        }
+        _ => {
+            mint::vet(io, binding).await?;
+            Ok(false)
         }
     }
 }
