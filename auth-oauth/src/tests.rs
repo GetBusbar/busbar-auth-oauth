@@ -74,6 +74,7 @@ fn block_on<F: Future>(f: F) -> F::Output {
 /// failure), a real SHA-256, and the token endpoint's replies in order. Every POST is recorded as (url, form body).
 struct Script {
     now: u64,
+    after_post: Option<u64>,
     secret: SecureVec,
     rng_down: bool,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
@@ -85,6 +86,7 @@ impl Script {
     fn new(now: u64, secret: &str) -> Script {
         Script {
             now,
+            after_post: None,
             secret: SecureVec::from(secret.as_bytes()),
             rng_down: false,
             replies: Mutex::new(VecDeque::new()),
@@ -127,6 +129,11 @@ impl Script {
 
 impl Io for Script {
     fn now_s(&self) -> u64 {
+        if let Some(after) = self.after_post {
+            if !self.posts.lock().unwrap().is_empty() {
+                return after;
+            }
+        }
         self.now
     }
 
@@ -710,11 +717,12 @@ fn a_grant_valid_for_cores_margin_is_presented_as_it_is() {
 
 #[test]
 fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
-    let io = Script::new(1_000, "").reply(
+    let mut io = Script::new(1_000, "").reply(
         200,
         &[],
         r#"{"access_token":"fresh","expires_in":600,"refresh_token":"r2"}"#,
     );
+    io.after_post = Some(1_020);
     let ask = ask_with(&grant("old", Some("r1"), 1_200), 300);
     let answer = mint_with(&io, CONNECTION, &ask).unwrap();
     assert_eq!(
@@ -732,7 +740,7 @@ fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
     let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
     assert_eq!(credential_text(&stored.access), "fresh");
     assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r2"));
-    assert_eq!(stored.expires_at, 1_600);
+    assert_eq!(stored.expires_at, 1_620);
     let records = written(&answer);
     assert_eq!(
         records.iter().map(|r| r.0).collect::<Vec<_>>(),
