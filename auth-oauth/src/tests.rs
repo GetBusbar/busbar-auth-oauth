@@ -1182,6 +1182,22 @@ fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
 }
 
 #[test]
+fn a_service_account_scope_can_be_omitted_but_cannot_be_blank() {
+    let Binding::Jwt(without_scope) = binding(JWT) else {
+        panic!("expected a jwt-bearer binding");
+    };
+    assert_eq!(without_scope.scope, None);
+
+    let blank_scope = JWT.replace(r#""settings":{}"#, r#""settings":{"scope":" "}"#);
+    let fail = fail_of(migrate::settle(blank_scope.as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("settings.scope"));
+}
+
+#[test]
 fn a_connection_is_a_public_client_and_takes_no_credential() {
     let with_credential = CONNECTION.replace(
         r#""style":"oauth-connection""#,
