@@ -14,8 +14,7 @@ use base64::Engine as _;
 use busbar_plugin_abi::host::{Key, Sig};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-/// The least RSA modulus, in bytes: RFC 7518 sections 3.3 and 3.5, "a key of size 2048 bits or larger MUST be
-/// used".
+/// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).
 const RSA_MIN_MODULUS_BYTES: usize = 256;
 
 /// A JWS `alg` this module verifies.
@@ -174,8 +173,11 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
         "RSA" => {
             let (n_text, n) = bytes_of(jwk, "n")?;
             let (e_text, e) = bytes_of(jwk, "e")?;
-            let significant = n.iter().skip_while(|b| **b == 0).count();
-            if significant < RSA_MIN_MODULUS_BYTES {
+            let first = n.iter().position(|&byte| byte != 0).unwrap_or(n.len());
+            let significant = &n[first..];
+            if significant.len() < RSA_MIN_MODULUS_BYTES
+                || (significant.len() == RSA_MIN_MODULUS_BYTES && significant[0] & 0x80 == 0)
+            {
                 return Err("the RSA modulus is shorter than 2048 bits");
             }
             let input = format!(r#"{{"e":"{e_text}","kty":"RSA","n":"{n_text}"}}"#);
