@@ -68,6 +68,6 @@
     }
   ],
   "if": { "required": ["$migrated"] },
-  "then": { "properties": { "style": { "const": "jwt-bearer" } } },
+  "then": { "required": ["style"], "properties": { "style": { "const": "jwt-bearer" } } },
   "additionalProperties": false
 }
