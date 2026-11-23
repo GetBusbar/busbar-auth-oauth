@@ -15,9 +15,12 @@
 //! server issues (RFC 9068), sender-constrained ones (RFC 9449) included. It names no style, credential or
 //! settings. [`Instance`] is either.
 
+use std::net::Ipv6Addr;
+
 use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::need::SecretHandle;
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
 /// The default `max_response_bytes`: the cap on a token response body when the settings state none.
@@ -391,12 +394,61 @@ fn words() -> String {
         .join(", ")
 }
 
-/// Whether `url` is a usable `http(s)` URL: a scheme, then something.
+/// Check the HTTP(S) scheme and authority without rewriting the endpoint the host will read.
 fn is_http_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    matches!(rest, Some(r) if !r.is_empty() && !r.starts_with('/') && !r.chars().any(char::is_whitespace))
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('\\') {
+        return false;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    let port = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((literal, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if literal.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            None
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            Some(port)
+        }
+    } else {
+        let (host, port) = host_port
+            .rsplit_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port)));
+        let Ok(host) = percent_decode_str(host).decode_utf8() else {
+            return false;
+        };
+        if host.trim_end_matches('.').is_empty()
+            || host.chars().any(|ch| {
+                ch.is_whitespace() || ch.is_ascii_control() || "#%/:<>?@[\\]^|".contains(ch)
+            })
+        {
+            return false;
+        }
+        port
+    };
+    port.is_none_or(|port| {
+        port.is_empty()
+            || (port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0))
+    })
 }
 
 fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
