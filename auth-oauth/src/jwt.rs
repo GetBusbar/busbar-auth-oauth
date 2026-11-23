@@ -15,7 +15,6 @@ use base64::Engine as _;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 
 use crate::config::{config_refusal, is_http_url, Jwt, GOOGLE_TOKEN_URI};
 use crate::io::Io;
@@ -171,11 +170,13 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, Fail> {
     }
 }
 
-/// Stream an assertion segment into its guarded owner without an encoded String temporary.
+/// Encode the segment directly into guarded scratch, then append it to the guarded assertion.
 fn append_base64(out: &mut SecureVec, bytes: &[u8]) -> Result<(), Fail> {
-    let mut encoder = base64::write::EncoderWriter::new(out, &URL_SAFE_NO_PAD);
-    encoder
-        .write_all(bytes)
-        .and_then(|()| encoder.finish().map(|_| ()))
-        .map_err(|_| config_refusal("the assertion's claims could not be written"))
+    let failed = || config_refusal("the assertion segment could not be encoded");
+    let size = base64::encoded_len(bytes.len(), false).ok_or_else(failed)?;
+    let mut encoded = SecureVec::zeroed(size);
+    let written = URL_SAFE_NO_PAD
+        .encode_slice(bytes, &mut encoded)
+        .map_err(|_| failed())?;
+    out.extend(&encoded[..written]).map_err(|_| failed())
 }
