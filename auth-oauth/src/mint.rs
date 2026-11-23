@@ -179,7 +179,13 @@ async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail>
 }
 
 async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answer, Fail> {
-    let scope = ask.scope.as_deref().filter(|s| !s.trim().is_empty());
+    let scope = ask.scope.as_deref();
+    if scope.is_some_and(|s| s.trim().is_empty()) {
+        return Err(Fail::refused_because(
+            refused::R_INVALID,
+            "the requested token exchange scope is blank",
+        ));
+    }
     let form = {
         let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
         let subject = secret_text(&secret, "subject token")?;
