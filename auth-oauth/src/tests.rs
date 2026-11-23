@@ -842,11 +842,18 @@ fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
         (credential_text(&answer.token), answer.cache_s),
         ("fresh", 600)
     );
-    let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
+    let records = written(&answer);
+    let stored = Grant::decode(
+        &records
+            .iter()
+            .find(|(tag, _)| *tag == atag::GRANT_UPDATE)
+            .unwrap()
+            .1,
+    )
+    .unwrap();
     assert_eq!(credential_text(&stored.access), "fresh");
     assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r2"));
     assert_eq!(stored.expires_at, 1_620);
-    let records = written(&answer);
     assert_eq!(
         records.iter().map(|r| r.0).collect::<Vec<_>>(),
         vec![atag::SET_HEADER, atag::GRANT_UPDATE, tag::FACT]
@@ -859,9 +866,10 @@ fn a_refresh_keeps_the_old_refresh_token_when_none_is_rotated() {
     let answer = mint_with(
         &io,
         CONNECTION,
-        &ask_with(&grant("old", Some("r1"), 900), 0),
+        &ask_with(&grant("old", Some("r1"), 900), 300),
     )
     .unwrap();
+    assert_eq!(answer.cache_s, 60);
     let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
     assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r1"));
 }
@@ -1705,12 +1713,14 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
         );
         assert!(fail.text().contains(want), "{resolved}: {}", fail.text());
         assert!(!fail.text().contains("SECRET-MARK"), "{}", fail.text());
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
         assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
     for (config, resolved) in [(CLIENT, "id:sec:ret"), (JWT, SERVICE_ACCOUNT)] {
         let io = Script::new(1, resolved);
         let (oauth, notes) = open_with(&io, config).unwrap();
         assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
         assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
 }

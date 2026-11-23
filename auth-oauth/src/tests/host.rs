@@ -143,6 +143,12 @@ fn the_configured_token_response_limit_reaches_fetch() {
     let mut needs = FakeNeeds::new();
     let fetch = needs.park_fetch("POST", CONNECTION_TOKEN_URL, |request| {
         assert_eq!(request.max_body, 4_096);
+        let mut headers = request.headers;
+        assert!(headers.any(|header| {
+            let header = header.expect("header record");
+            let (name, value) = header.pair().expect("header pair");
+            name == "content-type" && value == b"application/x-www-form-urlencoded"
+        }));
     });
     let host = Harness::admit(&PLUGIN, needs).expect("image admission");
     let config = CONNECTION.replace(
@@ -177,6 +183,21 @@ fn the_verifier_requests_the_jwks_media_type_at_fetch() {
     let port = host.open_auth("verify", VERIFY).expect("open verifier");
     assert_eq!(host.seen().len(), 1, "open fetches the key set");
     host.cancel_at_fetch(&fetch, port.refresh(call_cx(DEADLINE)));
+}
+
+#[test]
+fn a_successful_refresh_reports_its_configured_interval() {
+    let mut needs = FakeNeeds::new();
+    for _ in 0..2 {
+        needs.fetch("GET", JWKS_URL, 200, &[], br#"{"keys":[]}"#);
+    }
+    let host = Harness::admit(&PLUGIN, needs).expect("image admission");
+    let config = br#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks","jwks_ttl_secs":123}}"#;
+    let port = host.open_auth("verify", config).expect("open verifier");
+    assert_eq!(
+        host.block_on(port.refresh(call_cx(DEADLINE))).unwrap(),
+        Some(123)
+    );
 }
 
 #[test]
