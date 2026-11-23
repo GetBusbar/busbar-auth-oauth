@@ -377,6 +377,12 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
             .map(credential_text)
             .filter(|code| plain_word(code))
             .unwrap_or("unreadable");
+        if matches!(named, "server_error" | "temporarily_unavailable") {
+            return Err(Fail::failed_because(
+                failed::F_UPSTREAM,
+                format!("the authorization server could not complete the connection ({named})"),
+            ));
+        }
         return Err(Fail::refused_because(
             refused::R_DENIED,
             format!("the authorization server declined the connection ({named})"),
@@ -398,7 +404,12 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     let body = authorization_code_form(conn, input)?;
     let token = token::exchange(io, &conn.token_endpoint, body, conn.max_response)
         .await
-        .map_err(Rejected::into_fail)?;
+        .map_err(|rejected| match rejected {
+            Rejected::InvalidGrant => {
+                security("the authorization code or its binding was rejected")
+            }
+            Rejected::Fail(fail) => fail,
+        })?;
     let grant = Grant {
         access: token.access,
         refresh: token.refresh,
