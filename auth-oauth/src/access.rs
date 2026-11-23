@@ -272,7 +272,12 @@ impl Resource {
 
     /// Hold `set` as the key set.
     pub(crate) fn hold_keys(&self, set: JwkSet) {
-        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(set));
+        let set = Arc::new(set);
+        let displaced = {
+            let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+            keys.replace(set)
+        };
+        drop(displaced);
     }
 
     fn keys(&self) -> Option<Arc<JwkSet>> {
