@@ -417,11 +417,12 @@ pub(crate) struct Jws<'t> {
     pub signing_input: &'t str,
     pub header: Value,
     pub payload: Value,
-    pub signature: SecureVec,
+    signature: Option<SecureVec>,
 }
 
 impl<'t> Jws<'t> {
-    /// `text` as a compact JWS: three base64url parts, a JSON-object header and payload. `None` for anything else.
+    /// Read a compact JWS with a JSON-object header and payload. Keep the readable claims for issuer routing
+    /// when the signature is malformed.
     /// The base64 decoder writes into guarded bytes. Sonic's owned JSON values retain separate ordinary heap
     /// copies of the decoded header and payload.
     pub(crate) fn parse(text: &'t str) -> Option<Jws<'t>> {
@@ -441,7 +442,7 @@ impl<'t> Jws<'t> {
         if !header_value.is_object() || !payload_value.is_object() {
             return None;
         }
-        let signature = decode(signature)?;
+        let signature = decode(signature);
         Some(Jws {
             signing_input: &text[..header.len() + 1 + payload.len()],
             header: header_value,
@@ -479,9 +480,10 @@ impl<'t> Jws<'t> {
         self.payload.get(name).and_then(|v| v.as_u64())
     }
 
-    /// Whether the signature has the length `alg` defines (where it defines one).
-    pub(crate) fn signature_fits(&self, alg: Alg) -> bool {
-        alg.signature_len()
-            .is_none_or(|len| self.signature.len() == len)
+    /// A nonempty decoded signature of the length required by the selected algorithm.
+    pub(crate) fn signature_for(&self, alg: Alg) -> Option<&[u8]> {
+        self.signature.as_deref().filter(|signature| {
+            !signature.is_empty() && alg.signature_len().is_none_or(|len| signature.len() == len)
+        })
     }
 }

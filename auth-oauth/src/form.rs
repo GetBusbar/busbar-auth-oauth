@@ -64,21 +64,24 @@ fn extend(out: &mut SecureVec, text: &str) {
     }
 }
 
-/// The first value of `name` in a URL query string (`a=1&b=2`, `+` = space, percent-decoded), or None. A value
-/// that is not UTF-8 after decoding is treated as absent.
+/// The encoded value of the first matching form field, even when the value is unreadable.
+pub(crate) fn query_field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (decode(key).as_deref() == Some(name.as_bytes())).then_some(value)
+    })
+}
+
+/// Text of the first matching form field.
+#[cfg(test)]
 pub(crate) fn query_value(query: &str, name: &str) -> Option<String> {
     query_secret(query, name).map(|value| crate::io::credential_text(&value).to_owned())
 }
 
 /// A callback value that may carry an authorization code, guarded from its first decoded byte.
 pub(crate) fn query_secret(query: &str, name: &str) -> Option<SecureVec> {
-    let query = query.strip_prefix('?').unwrap_or(query);
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(k).as_deref() == Some(name.as_bytes()))
-            .then(|| decode(v))
-            .flatten()
-    })
+    decode(query_field(query, name)?)
 }
 
 /// The optional non-empty `iss` of an authorization response.
@@ -112,7 +115,7 @@ pub(crate) fn query_issuer(query: &str) -> Result<Option<SecureVec>, &'static st
     Ok(value)
 }
 
-fn decode(text: &str) -> Option<SecureVec> {
+pub(crate) fn decode(text: &str) -> Option<SecureVec> {
     let mut spaced = SecureVec::new();
     for byte in text.bytes() {
         spaced
