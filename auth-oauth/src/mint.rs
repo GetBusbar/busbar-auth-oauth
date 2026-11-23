@@ -126,8 +126,8 @@ pub(crate) fn client_pair(secret: &SecureVec) -> Result<(&str, &str), Fail> {
     }
 }
 
-/// Judge the credential of `binding` as its mint reads it, sending nothing: the one SECRET read `open` makes so a
-/// credential no mint could use is refused at open (boot, apply, `--validate`), as 1.5.5 refused it. Styles whose
+/// Check the credential fields used by this binding at open (boot, apply, `--validate`), with one SECRET
+/// read and no network request. The host verifies key structure when a mint requires signing. Styles whose
 /// credential is presented as it is (token exchange) or that take none (connection) are not judged here.
 ///
 /// # Errors

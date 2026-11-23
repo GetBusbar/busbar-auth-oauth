@@ -7,11 +7,11 @@
 //! holds no data of its own, so there is no data marker to refuse as newer.
 //!
 //! The shapes handled:
-//! - an absent or `null` `settings` becomes `{}`;
+//! - an absent or `null` outbound `settings` becomes `{}`;
 //! - a 1.5.5 shared key (`token_url`, `token_uri`, `scope`, `subject`: a 1.5.5 binding carried them whatever its
 //!   style) that the binding's style does not read is dropped, with one report line per key
-//!   (an `oauth-client-credentials` binding reads `token_url` and `scope`; a `jwt-bearer` binding takes
-//!   `scope` and `subject`; every other style ignores them as it always did);
+//!   (`oauth-client-credentials` reads `token_url` and `scope`, `jwt-bearer` reads `token_uri`, `scope` and
+//!   `subject`, and `oauth-token-exchange` reads `token_url`);
 //! - a key that is `null` is the same as absent.
 //!
 //! A flat bag with no `style` (the 1.x instance settings, whose style arrived with each `open_outbound`) names no
