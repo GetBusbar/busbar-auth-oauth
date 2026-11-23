@@ -566,13 +566,14 @@ impl Binding {
                     )?
                     .to_owned(),
                     token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
-                    scopes: settings
-                        .scopes
-                        .clone()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .collect(),
+                    scopes: match settings.scopes {
+                        Some(scopes) if scopes.iter().any(|scope| scope.trim().is_empty()) => {
+                            return Err(config_refusal(
+                                "settings.scopes: entries must not be blank",
+                            ));
+                        }
+                        scopes => scopes.unwrap_or_default(),
+                    },
                     max_response,
                 })
             }
