@@ -171,7 +171,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     if !access.iter().all(|b| (0x21..=0x7e).contains(b)) {
         return Err(Fail::failed_because(
             failed::F_PROTOCOL,
-            "the access token holds bytes that are invalid in a header value",
+            "the access token contains bytes outside the visible ASCII range required for a bearer value",
         )
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
