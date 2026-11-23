@@ -368,7 +368,7 @@ impl Resource {
         };
         let mut candidates = keys.candidates(kid, alg);
         let Some(first) = candidates.next() else {
-            if kid.is_some_and(|id| !keys.keys.iter().any(|key| key.kid.as_deref() == Some(id))) {
+            if kid.is_some_and(|id| !keys.contains_kid(id)) {
                 return Ok(Verdict::KeysStale);
             }
             return Ok(bad("no key of the issuer's set matches the token"));
