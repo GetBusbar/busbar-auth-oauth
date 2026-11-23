@@ -37,6 +37,7 @@ use crate::io::{credential_text, Io};
 use crate::token::{self, plain_word, Rejected};
 
 /// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Grant {
     pub access: SecureVec,
     pub refresh: Option<SecureVec>,
