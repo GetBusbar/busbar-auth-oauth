@@ -27,7 +27,7 @@
 //! on the bag's own shape (a forwarded settings key the style does not read is dropped); `Open::settled` returns the
 //! converted CONFIG. The plugin holds no data, so it has no data marker to refuse as newer. On the one migrating open
 //! where core's `$migrated` marker names the credential, `open` also converts a 1.5.5 `jwt-bearer` key-file name to a
-//! `{file: <path>}` reference (`migrate::key_file`); that instance refuses every mint until the restart that follows
+//! `{file: <path>}` reference; that instance refuses every mint until the restart that follows
 //! the write-back loads the file. An unmarked credential is never classified or rewritten.
 //!
 //! **Transport security (TRANSPORT-SECURITY-POLICY §5).** `check` declares every token endpoint the config names
@@ -121,13 +121,8 @@ impl OAuth {
     ) -> Result<(OAuth, Vec<String>), Fail> {
         let (role, awaiting_restart) = match Instance::parse(settled.bag())? {
             Instance::Outbound(binding) => {
-                let awaiting_restart = migrate::key_file(io, &binding, &mut settled).await?;
-                // A converted key-file name is loaded only by the restart that follows the write-back; every other
-                // credential is judged now, so boot refuses a credential no mint could use (1.5.5's boot and
-                // --validate).
-                if !awaiting_restart {
-                    mint::vet(io, &binding).await?;
-                }
+                let awaiting_restart =
+                    migrate::prepare_credential(io, &binding, &mut settled).await?;
                 (Role::Outbound(binding), awaiting_restart)
             }
             Instance::Verify(cfg) => (Role::Verify(Resource::new(cfg)), false),
