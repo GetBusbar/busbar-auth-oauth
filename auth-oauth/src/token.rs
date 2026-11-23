@@ -65,11 +65,11 @@ impl From<Fail> for Rejected {
     }
 }
 
-/// One POST of `form` to `url`: the token, or why not.
+/// One POST to the token endpoint. The form is wiped before the reply is interpreted.
 pub(crate) async fn exchange<I: Io>(
     io: &I,
     url: &str,
-    form: &Form,
+    form: Form,
     max_body: u64,
 ) -> Result<Token, Rejected> {
     let call = TokenCall {
@@ -77,10 +77,9 @@ pub(crate) async fn exchange<I: Io>(
         body: form.bytes(),
         max_body,
     };
-    let reply = io
-        .post(&call)
-        .await
-        .map_err(|e| Rejected::Fail(unreached(e)))?;
+    let reply = io.post(&call).await;
+    drop(form);
+    let reply = reply.map_err(|e| Rejected::Fail(unreached(e)))?;
     if !(200..300).contains(&reply.status) {
         return Err(refusal_of(&reply, io.now_s()));
     }
