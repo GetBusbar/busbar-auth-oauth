@@ -363,6 +363,36 @@ fn retry_after_dates_require_a_four_digit_year() {
 }
 
 #[test]
+fn retry_after_dates_require_valid_calendar_and_syntax() {
+    for (text, now, delay) in [
+        ("Tue, 29 Feb 2000 00:00:00 GMT", 951_782_399, 1),
+        ("Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_799, 1),
+        ("Wed, 31 Dec 1969 23:59:59 GMT", 1, 0),
+    ] {
+        assert_eq!(
+            token::retry_after_at(text.as_bytes(), now),
+            Some(delay),
+            "{text}"
+        );
+    }
+    for text in [
+        "Thu, 29 Feb 1900 00:00:00 GMT",
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Sat, 31 Apr 2021 00:00:00 GMT",
+        "Sat, 01 Xxx 2000 00:00:00 GMT",
+        "Day, 01 Jan 2000 00:00:00 GMT",
+        "Sat 01 Jan 2000 00:00:00 GMT",
+        "Sat, 1 Jan 2000 00:00:00 GMT",
+        "Sat, 01 Jan 2000\t00:00:00 GMT",
+        "Sat, 01 Jan 2000 0:00:00 GMT",
+        "Sat, 01 Jan 2000 00:00:00:00 GMT",
+        "Sat, 01 Jan 2000 00:00:00 GMT extra",
+    ] {
+        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
+    }
+}
+
+#[test]
 fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
     let io = Script::new(1, "id:sec").unreachable();
     let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
