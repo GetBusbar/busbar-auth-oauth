@@ -1226,6 +1226,25 @@ const STATE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const STATE: &str = r#"{"issuer":"https://as.example","resource":"https://rs.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#;
 
 #[test]
+fn caller_grant_accounts_for_the_hosts_sealing_bytes() {
+    let mut grant = Grant {
+        access: SecureVec::from(b"a".as_slice()),
+        refresh: None,
+        expires_at: 100,
+        scope: None,
+    };
+    let overhead = grant.encode().unwrap().len() - grant.access.len();
+    grant.access = SecureVec::from("a".repeat(65_488 - overhead).into_bytes());
+    assert_eq!(grant.encode().unwrap().len(), 65_488);
+    grant.access.push(b'a').unwrap();
+    let fail = fail_of(grant.encode());
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_LIMIT)
+    );
+}
+
+#[test]
 fn complete_exchanges_the_code_with_the_verifier_from_state_and_answers_the_grant() {
     assert!(STATE.contains(STATE_VERIFIER));
     let io = Script::new(5_000, "").reply(
