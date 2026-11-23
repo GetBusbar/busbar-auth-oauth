@@ -123,6 +123,7 @@ fn encryption_only_jwks_parses_as_an_empty_signing_set() {
     let set = JwkSet::parse(body).unwrap();
     assert!(set.keys.is_empty());
     assert_eq!(set.skipped, 1);
+    assert_eq!(set.encryption_kids, ["enc-1"]);
 }
 
 #[test]
