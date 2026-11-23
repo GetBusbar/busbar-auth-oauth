@@ -156,7 +156,7 @@ async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
             .pair("assertion", credential_text(&signed));
         (endpoint, form)
     };
-    let token = token::exchange(io, &endpoint, &form, cfg.max_response)
+    let token = token::exchange(io, &endpoint, form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
     Ok(Answer::minted(token))
@@ -172,7 +172,7 @@ async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail>
             .pair("client_secret", client_secret)
             .pair_opt("scope", cfg.scope.as_deref())
     };
-    let token = token::exchange(io, &cfg.token_url, &form, cfg.max_response)
+    let token = token::exchange(io, &cfg.token_url, form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
     Ok(Answer::minted(token))
@@ -199,7 +199,7 @@ async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answ
             .pair("resource", &cfg.resource)
             .pair_opt("scope", scope)
     };
-    let token = token::exchange(io, &cfg.token_url, &form, cfg.max_response)
+    let token = token::exchange(io, &cfg.token_url, form, cfg.max_response)
         .await
         .map_err(Rejected::into_fail)?;
     if let Some(kind) = token.issued_token_type.as_deref() {
@@ -260,7 +260,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         .pair("refresh_token", credential_text(refresh))
         .pair("client_id", &cfg.client_id)
         .pair("resource", &cfg.resource);
-    let token = match token::exchange(io, &cfg.token_endpoint, &form, cfg.max_response).await {
+    let token = match token::exchange(io, &cfg.token_endpoint, form, cfg.max_response).await {
         Ok(token) => token,
         Err(Rejected::InvalidGrant) => {
             return Err(connect_required(

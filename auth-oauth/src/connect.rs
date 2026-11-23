@@ -396,7 +396,7 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
 
 async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
     let body = authorization_code_form(conn, input)?;
-    let token = token::exchange(io, &conn.token_endpoint, &body, conn.max_response)
+    let token = token::exchange(io, &conn.token_endpoint, body, conn.max_response)
         .await
         .map_err(Rejected::into_fail)?;
     let grant = Grant {
