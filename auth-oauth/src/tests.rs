@@ -1205,6 +1205,32 @@ fn an_absent_settings_object_becomes_empty() {
 }
 
 #[test]
+fn http_endpoint_settings_require_an_authority_and_ignore_scheme_case() {
+    let endpoint = "https://idp.example/token";
+    for valid in [
+        endpoint,
+        "HTTPS://idp.example/token",
+        "hTtP://[2001:db8::1]:8080/token?tenant=example",
+    ] {
+        let configured = binding(&CLIENT.replace(endpoint, valid));
+        assert_eq!(configured.endpoints(), vec![valid]);
+    }
+    for invalid in [
+        "https://?tenant=example",
+        "https://:443/token",
+        "https://idp.example:70000/token",
+    ] {
+        let config = CLIENT.replace(endpoint, invalid);
+        let fail = fail_of(migrate::settle(config.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("settings.token_url"));
+    }
+}
+
+#[test]
 fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
     for (bag, names) in [
         (r#"{"token_url":"https://x.example/t"}"#, "config"),
