@@ -483,18 +483,18 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
 }
 
 #[test]
-fn a_verifier_with_no_key_set_yet_fails_and_never_admits() {
+fn a_verifier_with_no_key_set_yet_requests_a_refresh_before_admitting() {
     let issuer = Signer::new();
     let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
         panic!("a verifier");
     };
     let resource = Resource::new(cfg);
     let token = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
-    let fail = fail_of(resource.judge(
-        &TestCrypto,
-        &request(&[("authorization", format!("Bearer {token}"))]),
-    ));
-    assert_eq!(fail.status(), Status::FAILED);
+    let headers = [("authorization", format!("Bearer {token}"))];
+    assert_eq!(judge(&resource, &headers), Verdict::KeysStale);
+
+    resource.hold_keys(key_set(&issuer));
+    assert!(matches!(judge(&resource, &headers), Verdict::Live(_)));
 }
 
 #[test]
