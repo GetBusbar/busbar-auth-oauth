@@ -134,7 +134,8 @@ pub(crate) fn assertion<I: Io>(
     append_base64(&mut signed, HEADER)?;
     signed.push(b'.').expect("assertion allocation");
     append_base64(&mut signed, &body)?;
-    let signature = io.sign_rs256(&der, &signed)?;
+    // Adopt the signer's original allocation so the raw grant signature is wiped after encoding.
+    let signature = SecureVec::from(io.sign_rs256(&der, &signed)?);
     signed.push(b'.').expect("assertion allocation");
     append_base64(&mut signed, &signature)?;
     Ok(Assertion {
