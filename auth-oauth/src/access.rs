@@ -555,18 +555,12 @@ fn audience_of(aud: Option<&Value>) -> Result<Option<String>, &'static str> {
     let one = if let Some(text) = aud.as_str() {
         Some(text)
     } else if let Some(list) = aud.as_array() {
-        let mut texts = Vec::new();
-        for entry in list.iter() {
-            texts.push(
-                entry
-                    .as_str()
-                    .ok_or("the token's aud holds a value that is not a string")?,
-            );
-        }
-        match texts.as_slice() {
+        let invalid_entry = "the token's aud holds a value that is not a string";
+        match list.as_slice() {
             [] => return Err("the token names no audience"),
-            [only] => Some(*only),
-            _ => None,
+            [only] => Some(only.as_str().ok_or(invalid_entry)?),
+            entries if entries.iter().all(|entry| entry.as_str().is_some()) => None,
+            _ => return Err(invalid_entry),
         }
     } else {
         return Err("the token's aud is not a string or a list of strings");
@@ -610,12 +604,9 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
         None => (rest, "/"),
     };
     let want_path = if path.is_empty() { "/" } else { path };
-    let no_default = |a: &str| {
-        a.strip_suffix(":443")
-            .map(str::to_owned)
-            .unwrap_or_else(|| a.to_owned())
-    };
+    let host_without_default_port = host.strip_suffix(":443").unwrap_or(host);
+    let authority_without_default_port = authority.strip_suffix(":443").unwrap_or(authority);
     !host.is_empty()
-        && no_default(host).eq_ignore_ascii_case(&no_default(authority))
+        && host_without_default_port.eq_ignore_ascii_case(authority_without_default_port)
         && htu_path == want_path
 }
