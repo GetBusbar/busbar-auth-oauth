@@ -270,7 +270,7 @@ mod q24 {
                 grant: Some(input),
                 ..Ask::default()
             };
-            mint::outbound(&io, &binding, &ask).await
+            mint::outbound(&io, &binding, ask).await
         });
         let mut context = Context::from_waker(Waker::noop());
         assert!(operation.as_mut().poll(&mut context).is_pending());

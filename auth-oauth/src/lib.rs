@@ -280,7 +280,7 @@ impl Auth for OAuth {
         let ask = req.with(mint::Ask::parse)?;
         let io = HostIo::new(h);
         // A failed mint carries its error number on the Fail (`Fail::with_error`); core logs and renders it.
-        let answer = mint::outbound(&io, binding, &ask).await?;
+        let answer = mint::outbound(&io, binding, ask).await?;
         let mut reply = Reply::new();
         answer.write(&mut reply)?;
         Ok(reply)
