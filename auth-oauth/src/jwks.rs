@@ -242,13 +242,15 @@ impl Jwk {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JwkSet {
     pub keys: Vec<Jwk>,
+    /// Identifiers of recognized public keys reserved for encryption.
+    pub(crate) encryption_kids: Vec<String>,
     /// Entries skipped as not usable signing keys (RFC 7517 section 5: a consumer ignores keys it cannot use).
     pub skipped: usize,
 }
 
 impl JwkSet {
-    /// A key-set document. Entries that are not usable signing keys (encryption keys, `key_ops` without
-    /// `verify`, unknown types, private material) are skipped; a set whose every entry is skipped is an error.
+    /// A key-set document. Entries that are not usable signing keys are skipped. A set with no signing keys is
+    /// accepted if the array is empty or every entry describes a supported public encryption key.
     ///
     /// # Errors
     /// Text naming why the body is not a key set (never echoing it).
@@ -259,13 +261,22 @@ impl JwkSet {
             return Err("the key set has no `keys` array");
         };
         let mut set = JwkSet::default();
+        let mut unreadable = false;
         for entry in entries.iter() {
-            match signing_key(entry) {
-                Some(key) => set.keys.push(key),
-                None => set.skipped += 1,
+            if let Some(key) = signing_key(entry) {
+                set.keys.push(key);
+                continue;
+            }
+            set.skipped += 1;
+            if is_public_encryption_key(entry) {
+                if let Some(kid) = entry.get("kid").and_then(|v| v.as_str()) {
+                    set.encryption_kids.push(kid.to_owned());
+                }
+            } else {
+                unreadable = true;
             }
         }
-        if set.keys.is_empty() && set.skipped > 0 {
+        if set.keys.is_empty() && unreadable {
             return Err("the key set holds no usable signing key");
         }
         Ok(set)
@@ -306,6 +317,63 @@ fn signing_key(entry: &Value) -> Option<Jwk> {
         alg: member(entry, "alg").ok()?.map(str::to_owned),
         material,
     })
+}
+
+/// An explicitly encryption-only JWK in one of the supported public RSA or EC profiles.
+fn is_public_encryption_key(entry: &Value) -> bool {
+    let key_use = entry.get("use");
+    let key_ops = entry.get("key_ops");
+    if (key_use.is_none() && key_ops.is_none())
+        || key_use.is_some_and(|v| v.as_str() != Some("enc"))
+        || entry.get("kid").is_some_and(|v| v.as_str().is_none())
+    {
+        return false;
+    }
+    let Ok((material, _)) = public_key(entry) else {
+        return false;
+    };
+    let (algorithms, operations): (&[&str], &[&str]) = match material {
+        Material::Rsa { .. } => {
+            if ["p", "q", "dp", "dq", "qi", "oth"]
+                .iter()
+                .any(|name| entry.get(*name).is_some())
+            {
+                return false;
+            }
+            (
+                &["RSA1_5", "RSA-OAEP", "RSA-OAEP-256"],
+                &["encrypt", "wrapKey"],
+            )
+        }
+        Material::P256(_) | Material::P384(_) => (
+            &[
+                "ECDH-ES",
+                "ECDH-ES+A128KW",
+                "ECDH-ES+A192KW",
+                "ECDH-ES+A256KW",
+            ],
+            &["deriveKey", "deriveBits"],
+        ),
+        Material::Ed25519(_) => return false,
+    };
+    if entry
+        .get("alg")
+        .is_some_and(|v| !v.as_str().is_some_and(|alg| algorithms.contains(&alg)))
+    {
+        return false;
+    }
+    let Some(key_ops) = key_ops else {
+        return true;
+    };
+    let Some(ops) = key_ops.as_array() else {
+        return false;
+    };
+    (key_use.is_some() || !ops.is_empty())
+        && ops.iter().enumerate().all(|(i, op)| {
+            op.as_str().is_some_and(|op| {
+                operations.contains(&op) && !ops.iter().take(i).any(|v| v.as_str() == Some(op))
+            })
+        })
 }
 
 /// A compact JWS, decoded but not verified.
