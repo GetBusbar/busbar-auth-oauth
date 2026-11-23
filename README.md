@@ -50,6 +50,8 @@ Token requests declare the `provider` egress class. The host checks the destinat
 
 ## Build
 
+The locked SDK matches the development host revision in `.busbar-ref`. At that revision the development loader admits images with matching wire fingerprints. Release-engine admission requires a promoted contract, and that revision has no promoted auth contract.
+
 ```bash
 cargo build --release --locked -p busbar-auth-oauth-plugin --features dropped-in
 ```
