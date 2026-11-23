@@ -271,21 +271,15 @@ impl JwkSet {
         Ok(set)
     }
 
-    /// The keys a JWS naming `kid` and signed with `alg` is tried against: every fitting key of that `kid`; for a
-    /// JWS naming none, the set's one fitting key when there is exactly one.
-    pub(crate) fn select<'a>(&'a self, kid: Option<&'a str>, alg: Alg) -> Vec<&'a Jwk> {
-        let fitting = self.keys.iter().filter(|k| k.fits(alg));
-        match kid {
-            Some(kid) => fitting.filter(|k| k.kid.as_deref() == Some(kid)).collect(),
-            None => {
-                let all: Vec<&Jwk> = fitting.collect();
-                if all.len() == 1 {
-                    all
-                } else {
-                    Vec::new()
-                }
-            }
-        }
+    /// The keys that fit `alg` and match `kid` when a key ID is given.
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        kid: Option<&'a str>,
+        alg: Alg,
+    ) -> impl Iterator<Item = &'a Jwk> + 'a {
+        self.keys
+            .iter()
+            .filter(move |key| kid.is_none_or(|id| key.kid.as_deref() == Some(id)) && key.fits(alg))
     }
 }
 
