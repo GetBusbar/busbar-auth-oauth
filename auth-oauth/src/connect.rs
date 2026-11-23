@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Connection;
 use crate::form::{self, Form};
 use crate::io::{credential_text, Io};
-use crate::token::{self, plain_word, Rejected};
+use crate::token::{self, plain_word, GrantUse, Rejected};
 
 /// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
 pub(crate) struct Grant {
@@ -419,14 +419,18 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
 
 async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
     let body = authorization_code_form(conn, input)?;
-    let token = token::exchange(io, &conn.token_endpoint, body, conn.max_response)
-        .await
-        .map_err(|rejected| match rejected {
-            Rejected::InvalidGrant => {
-                security("the authorization code or its binding was rejected")
-            }
-            Rejected::Fail(fail) => fail,
-        })?;
+    let token = token::exchange(
+        io,
+        &conn.token_endpoint,
+        body,
+        conn.max_response,
+        GrantUse::Complete,
+    )
+    .await
+    .map_err(|rejected| match rejected {
+        Rejected::InvalidGrant => security("the authorization code or its binding was rejected"),
+        Rejected::Fail(fail) => fail,
+    })?;
     let grant = Grant {
         access: token.access,
         refresh: token.refresh,

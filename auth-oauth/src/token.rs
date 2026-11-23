@@ -5,8 +5,8 @@
 //! error. Nothing here is held between calls: a mint is one request, and a failed one is reported with the
 //! endpoint's own Retry-After as a fact (core keeps the window, IF section 12.2).
 //!
-//! No secret reaches a Fail text, a log line or an error number's context: a refusal names the status and the
-//! endpoint's `error` code (a short token from RFC 6749 section 5.2, sanitized) and never the body.
+//! HTTP diagnostics use the status and a sanitized OAuth `error` code (RFC 6749 section 5.2).
+//! Provider response bodies and secret values stay out of Fail text, logs, and error context.
 
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::need::need::NeedErr;
@@ -36,9 +36,15 @@ pub(crate) struct Token {
     pub issued_token_type: Option<String>,
 }
 
+/// The caller's use of the token endpoint, which determines how its HTTP errors are reported.
+pub(crate) enum GrantUse {
+    Outbound,
+    Complete,
+}
+
 /// A token call that did not end in a token.
 pub(crate) enum Rejected {
-    /// The authorization server answered `invalid_grant` (RFC 6749 section 5.2): the grant is dead.
+    /// The authorization server answered HTTP 400 `invalid_grant` (RFC 6749 section 5.2).
     InvalidGrant,
     /// Any other outcome, as the Fail the call answers.
     Fail(Fail),
@@ -71,6 +77,7 @@ pub(crate) async fn exchange<I: Io>(
     url: &str,
     form: Form,
     max_body: u64,
+    grant_use: GrantUse,
 ) -> Result<Token, Rejected> {
     let call = TokenCall {
         url,
@@ -81,7 +88,7 @@ pub(crate) async fn exchange<I: Io>(
     drop(form);
     let reply = reply.map_err(|e| Rejected::Fail(unreached(e)))?;
     if !(200..300).contains(&reply.status) {
-        return Err(refusal_of(&reply, io.now_s()));
+        return Err(rejection_of(&reply, io.now_s(), grant_use));
     }
     parse(&reply.body).map_err(Rejected::Fail)
 }
@@ -91,9 +98,9 @@ fn unreached(e: NeedErr) -> Fail {
     Fail::from(e).with_error(errors::MINT_FAILED)
 }
 
-/// `invalid_grant` denotes a dead grant. FETCH does not follow redirects, so 3xx replies are upstream failures
-/// alongside 408, 429 and 5xx, with the endpoint's Retry-After when available. Other replies are refusals.
-fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
+/// HTTP 400 `invalid_grant` is resolved by the caller. Outbound also preserves explicit credential refusals.
+/// The remaining non-2xx responses are upstream failures, with the endpoint's Retry-After when available.
+fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected {
     let code = oauth_error(&reply.body);
     if reply.status == 400 && code.as_deref() == Some("invalid_grant") {
         return Rejected::InvalidGrant;
@@ -103,28 +110,31 @@ fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
         Some(c) => format!("status {status}, error {c}"),
         None => format!("status {status}"),
     };
-    if matches!(reply.status, 300..=399 | 408 | 429 | 500..) {
-        let mut fail = Fail::failed_because(
-            failed::F_UPSTREAM,
-            format!("the token endpoint is not serving ({named})"),
-        )
-        .with_fact(fact::FACT_BACKEND_STATUS, status)
-        .with_error(errors::MINT_FAILED);
-        if let Some(secs) = reply
-            .header("retry-after")
-            .and_then(|v| retry_after_at(v, now_s))
-        {
-            fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
-        }
-        return Rejected::Fail(fail);
+    if matches!(
+        (grant_use, reply.status, code.as_deref()),
+        (GrantUse::Outbound, 401 | 403, _) | (GrantUse::Outbound, 400, Some("invalid_client"))
+    ) {
+        return Rejected::Fail(
+            Fail::refused_because(
+                refused::R_DENIED,
+                format!("the token endpoint refused the request ({named})"),
+            )
+            .with_error(errors::MINT_FAILED),
+        );
     }
-    Rejected::Fail(
-        Fail::refused_because(
-            refused::R_DENIED,
-            format!("the token endpoint refused the request ({named})"),
-        )
-        .with_error(errors::MINT_FAILED),
+    let mut fail = Fail::failed_because(
+        failed::F_UPSTREAM,
+        format!("the token endpoint returned an error ({named})"),
     )
+    .with_fact(fact::FACT_BACKEND_STATUS, status)
+    .with_error(errors::MINT_FAILED);
+    if let Some(secs) = reply
+        .header("retry-after")
+        .and_then(|v| retry_after_at(v, now_s))
+    {
+        fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
+    }
+    Rejected::Fail(fail)
 }
 
 /// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.

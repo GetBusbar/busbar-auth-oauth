@@ -161,11 +161,8 @@ impl Script {
         self
     }
 
-    fn unreachable(self) -> Script {
-        self.replies
-            .lock()
-            .unwrap()
-            .push_back(Err(NeedErr::Unavailable));
+    fn post_error(self, error: NeedErr) -> Script {
+        self.replies.lock().unwrap().push_back(Err(error));
         self
     }
 
@@ -411,6 +408,32 @@ fn a_redirect_is_an_upstream_failure_after_one_call() {
 }
 
 #[test]
+fn other_endpoint_errors_are_upstream_failures() {
+    for (status, error) in [
+        (404, "invalid_grant"),
+        (413, "request_too_large"),
+        (400, "unsupported_grant_type"),
+    ] {
+        let body = format!(r#"{{"error":"{error}","error_description":"provider-detail"}}"#);
+        let io = Script::new(1_000, "id:sec").reply(status, &[("Retry-After", "17")], &body);
+        let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.error()),
+            (Status::FAILED, failed::F_UPSTREAM, errors::MINT_FAILED)
+        );
+        assert_eq!(
+            fail.text(),
+            format!("the token endpoint returned an error (status {status}, error {error})")
+        );
+        assert!(fail
+            .facts()
+            .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))));
+        assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 17)));
+        assert_eq!(io.posts().len(), 1);
+    }
+}
+
+#[test]
 fn retry_after_dates_require_a_four_digit_year() {
     assert_eq!(
         token::retry_after_at(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
@@ -454,7 +477,7 @@ fn retry_after_dates_require_valid_calendar_and_syntax() {
 
 #[test]
 fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
-    let io = Script::new(1, "id:sec").unreachable();
+    let io = Script::new(1, "id:sec").post_error(NeedErr::Unavailable);
     let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
     assert_eq!(fail.status(), Status::FAILED);
     assert_eq!(fail.code(), failed::F_UNAVAILABLE);
@@ -462,17 +485,56 @@ fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
 }
 
 #[test]
-fn an_endpoint_that_declines_is_refused_and_its_body_is_never_echoed() {
-    let io = Script::new(1, "id:sec").reply(
-        401,
-        &[],
-        r#"{"error":"invalid_client","error_description":"SECRET-DETAIL"}"#,
-    );
+fn endpoint_credential_refusals_during_mint_are_provider_failures_during_complete() {
+    let binding = connection_cfg(CONNECTION);
+    let callback = complete_input("code=c&state=k", STATE);
+    for (status, error) in [
+        (400, "invalid_client"),
+        (401, "invalid_client"),
+        (401, "access_denied"),
+        (403, "access_denied"),
+    ] {
+        let body = format!(r#"{{"error":"{error}","error_description":"SECRET-DETAIL"}}"#);
+        let mint = Script::new(1, "id:sec").reply(status, &[], &body);
+        let fail = fail_of(mint_with(&mint, CLIENT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_DENIED)
+        );
+        assert_eq!(
+            fail.text(),
+            format!("the token endpoint refused the request (status {status}, error {error})")
+        );
+
+        let complete = Script::new(1, "").reply(status, &[], &body);
+        let fail = fail_of(block_on(connect::login(
+            &complete,
+            binding.connection().unwrap(),
+            login_in(kind::LOGIN_COMPLETE, &callback),
+        )));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        assert_eq!(
+            fail.text(),
+            format!("the token endpoint returned an error (status {status}, error {error})")
+        );
+        assert!(fail
+            .facts()
+            .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))));
+        assert_eq!(complete.posts().len(), 1);
+    }
+}
+
+#[test]
+fn a_shared_mint_with_an_invalid_grant_is_denied() {
+    let io = Script::new(1, "id:sec").reply(400, &[], r#"{"error":"invalid_grant"}"#);
     let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
-    assert_eq!(fail.status(), Status::REFUSED);
-    assert_eq!(fail.code(), refused::R_DENIED);
-    assert!(fail.text().contains("401") && fail.text().contains("invalid_client"));
-    assert!(!fail.text().contains("SECRET-DETAIL"));
+    assert_eq!(
+        (fail.status(), fail.code(), fail.error()),
+        (Status::REFUSED, refused::R_DENIED, errors::MINT_FAILED)
+    );
 }
 
 #[test]
@@ -1038,7 +1100,10 @@ fn a_dead_refresh_token_or_no_refresh_token_asks_to_connect_again() {
         CONNECTION,
         &ask_with(&grant("o", Some("r"), 900), 0),
     ));
-    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONNECT_REQUIRED)
+    );
     let none = Script::new(1_000, "");
     for (expires_at, min_valid_s) in [(900, 0), (1_200, 300)] {
         let fail = fail_of(mint_with(
@@ -1060,7 +1125,7 @@ fn a_dead_refresh_token_or_no_refresh_token_asks_to_connect_again() {
 
 #[test]
 fn a_refresh_that_cannot_reach_the_server_fails_unavailable() {
-    let io = Script::new(1_000, "").unreachable();
+    let io = Script::new(1_000, "").post_error(NeedErr::Unavailable);
     let fail = fail_of(mint_with(
         &io,
         CONNECTION,
@@ -1477,6 +1542,27 @@ fn complete_reports_an_authorization_server_outage_with_its_retry_after() {
     )));
     assert_eq!(fail.status(), Status::FAILED);
     assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 12)));
+}
+
+#[test]
+fn complete_preserves_the_host_policy_refusal() {
+    let io = Script::new(1, "").post_error(NeedErr::Denied);
+    let b = connection_cfg(CONNECTION);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(
+            kind::LOGIN_COMPLETE,
+            &complete_input("code=c&state=k", STATE),
+        ),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code(), fail.error()),
+        (Status::REFUSED, refused::R_DENIED, errors::MINT_FAILED)
+    );
+    assert_eq!(fail.text(), "core refused the step");
+    assert!(fail.facts().next().is_none());
+    assert_eq!(io.posts().len(), 1);
 }
 
 #[test]
