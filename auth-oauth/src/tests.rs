@@ -590,7 +590,7 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
     with_scope
         .put_text(atag::O_SCOPE, "items.read items.write")
         .unwrap();
-    let ask = Ask::parse(with_scope.as_bytes()).unwrap();
+    let ask = Ask::parse(&binding(EXCHANGE), with_scope.as_bytes()).unwrap();
     mint_with(&io, EXCHANGE, &ask).unwrap();
     mint_with(&io, EXCHANGE, &Ask::default()).unwrap();
     let posts = io.posts();
@@ -609,7 +609,7 @@ fn token_exchange_refuses_a_stated_blank_scope_before_io() {
     for scope in ["", " ", " \t\n "] {
         let mut request = Reply::new();
         request.put_text(atag::O_SCOPE, scope).unwrap();
-        let ask = Ask::parse(request.as_bytes()).unwrap();
+        let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
         let io = Script::new(1, "subject-token").reply(200, &[], OK_TOKEN);
 
         let fail = fail_of(mint_with(&io, EXCHANGE, &ask));
@@ -628,7 +628,7 @@ fn token_exchange_refuses_a_stated_blank_scope_before_io() {
 fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
     let mut request = Reply::new();
     request.put_text(atag::O_SCOPE, "read write").unwrap();
-    let ask = Ask::parse(request.as_bytes()).unwrap();
+    let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
     for (issued, accepted) in [
         ("write read", true),
         ("read", true),
@@ -650,7 +650,7 @@ fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
 fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
     let mut request = Reply::new();
     request.put_text(atag::O_SCOPE, "read").unwrap();
-    let ask = Ask::parse(request.as_bytes()).unwrap();
+    let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
     let omitted = Script::new(1, "s").reply(200, &[], r#"{"access_token":"t"}"#);
     assert!(mint_with(&omitted, EXCHANGE, &ask).is_ok());
     let duplicate = Script::new(1, "s").reply(
@@ -1043,21 +1043,93 @@ fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     .unwrap()
 }
 
-fn ask_with(grant: &[u8], min_valid_s: u64) -> Ask {
+fn grant_records(grants: &[&[u8]], min_valid_s: u64) -> Reply {
     let mut reply = Reply::new();
-    reply.put(atag::O_CALLER_GRANT, grant).unwrap();
+    for &grant in grants {
+        reply.put(atag::O_CALLER_GRANT, grant).unwrap();
+    }
     reply.put_fact(kind::F_MIN_VALID_S, min_valid_s).unwrap();
-    Ask::parse(reply.as_bytes()).unwrap()
+    reply
+}
+
+fn ask_with(grant: &[u8], min_valid_s: u64) -> Ask {
+    let records = grant_records(&[grant], min_valid_s);
+    Ask::parse(&binding(CONNECTION), records.as_bytes()).unwrap()
 }
 
 #[test]
 fn a_connection_without_a_grant_asks_to_connect() {
     let io = Script::new(1_000, "");
     let fail = fail_of(mint_with(&io, CONNECTION, &Ask::default()));
-    assert_eq!(fail.status(), Status::REFUSED);
+    assert_eq!(
+        (fail.status(), fail.code(), fail.text()),
+        (
+            Status::REFUSED,
+            refused::R_CONNECT_REQUIRED,
+            "no connection is held for this upstream"
+        )
+    );
+}
+
+#[test]
+fn a_connection_with_an_unreadable_grant_asks_to_connect_again() {
+    let records = grant_records(&[b"junk"], 0);
+    let garbled = fail_of(Ask::parse(&binding(CONNECTION), records.as_bytes()));
+    assert_eq!(
+        (garbled.status(), garbled.code(), garbled.text()),
+        (
+            Status::REFUSED,
+            refused::R_CONNECT_REQUIRED,
+            "the held connection could not be read"
+        )
+    );
+}
+
+#[test]
+fn only_the_last_caller_grant_is_decoded_for_a_connection() {
+    let connection = binding(CONNECTION);
+    let held = grant("held", None, 1_300);
+    let records = grant_records(&[b"junk", &held], 300);
+    let ask = Ask::parse(&connection, records.as_bytes()).unwrap();
+    let io = Script::new(1_000, "");
+    let answer = block_on(mint::outbound(&io, &connection, ask)).unwrap();
+    assert_eq!(
+        (credential_text(&answer.token), answer.cache_s),
+        ("held", 300)
+    );
+    assert!(io.posts().is_empty());
+
+    let records = grant_records(&[&held, b"junk"], 300);
+    let fail = fail_of(Ask::parse(&connection, records.as_bytes()));
     assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
-    let garbled = fail_of(mint_with(&io, CONNECTION, &ask_with(b"junk", 0)));
-    assert_eq!(garbled.code(), refused::R_CONNECT_REQUIRED);
+    assert_eq!(fail.text(), "the held connection could not be read");
+}
+
+#[test]
+fn other_bindings_ignore_an_unreadable_caller_grant() {
+    let records = grant_records(&[b"junk"], 0);
+    for config in [CLIENT, JWT, EXCHANGE] {
+        let ask = Ask::parse(&binding(config), records.as_bytes()).unwrap();
+        assert!(ask.grant.is_none());
+    }
+}
+
+#[test]
+fn malformed_trailing_records_take_precedence_over_an_unreadable_grant() {
+    let connection = binding(CONNECTION);
+    for (tag, body) in [(atag::O_SCOPE, b"\xff".as_slice()), (tag::FACT, b"bad")] {
+        let mut records = grant_records(&[b"junk"], 0);
+        records.put(tag, body).unwrap();
+        let bytes = records.as_bytes();
+        // Full records with invalid bodies and the same records with missing padding.
+        for request in [bytes, &bytes[..bytes.len() - 1]] {
+            let fail = fail_of(Ask::parse(&connection, request));
+            assert_eq!(
+                (fail.status(), fail.code()),
+                (Status::REFUSED, refused::R_INVALID)
+            );
+        }
+    }
 }
 
 #[test]
