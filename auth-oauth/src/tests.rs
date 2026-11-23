@@ -1317,12 +1317,50 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
     let declined = run("error=access_denied&state=k", STATE);
     assert_eq!(declined.code(), refused::R_DENIED);
     assert!(declined.text().contains("access_denied"));
+    for error in ["server_error", "temporarily_unavailable"] {
+        let outage = run(&format!("error={error}&state=k"), STATE);
+        assert_eq!(
+            (outage.status(), outage.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        assert!(outage.text().contains(error));
+    }
     let no_code = run("state=k", STATE);
     assert_eq!(no_code.code(), refused::R_INVALID);
     assert!(
         io.posts().is_empty(),
         "nothing was sent before the checks held"
     );
+}
+
+#[test]
+fn complete_rejects_an_unusable_authorization_code_as_a_security_check() {
+    let io = Script::new(1, "").reply(400, &[], r#"{"error":"invalid_grant"}"#);
+    let binding = connection_cfg(CONNECTION);
+    let callback = complete_input("code=code&state=k", STATE);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        binding.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &callback),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, kind::SECURITY_CHECK)
+    );
+}
+
+#[test]
+fn oauth_endpoint_rejects_url_user_information_without_echoing_it() {
+    for url in [
+        "https://user@issuer.example/t",
+        "https://:password@issuer.example/t",
+    ] {
+        assert_eq!(
+            crate::config::oauth_endpoint(url),
+            Err("must not include URL user information")
+        );
+    }
+    assert!(crate::config::oauth_endpoint("https://issuer.example/t?contact=a@b").is_ok());
 }
 
 #[test]
