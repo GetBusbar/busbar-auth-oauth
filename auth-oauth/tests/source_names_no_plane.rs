@@ -157,3 +157,29 @@ fn the_dependency_sources_name_no_other_plugin_repository() {
         "allow-git names other plugin repositories: {plugins:?}"
     );
 }
+
+#[test]
+fn the_locked_sdk_matches_the_declared_runtime() {
+    let runtime = include_str!("../../.busbar-ref")
+        .split_whitespace()
+        .next()
+        .expect("the runtime pin includes its revision");
+    let abi = include_str!("../../Cargo.lock")
+        .split("[[package]]")
+        .find(|entry| {
+            entry
+                .lines()
+                .any(|line| line == r#"name = "busbar-plugin-abi""#)
+        })
+        .expect("the lockfile includes the plugin ABI");
+    let source = abi
+        .lines()
+        .find_map(|line| line.strip_prefix(r#"source = ""#))
+        .and_then(|value| value.strip_suffix('"'))
+        .expect("the locked plugin ABI records its source");
+    assert_eq!(
+        source.rsplit_once('#').map(|(_, commit)| commit),
+        Some(runtime),
+        "the dropped-in image and its declared host need a matching wire contract"
+    );
+}
