@@ -235,7 +235,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: &Ask) -> Result<Answer
     }
     let Some(refresh) = grant.refresh.as_deref() else {
         return Err(connect_required(
-            "the held connection has expired and holds no refresh token",
+            "the held connection needs a refresh but holds no refresh token",
         ));
     };
     let form = Form::new()
