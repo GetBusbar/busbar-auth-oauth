@@ -1216,6 +1216,25 @@ fn a_connection_is_a_public_client_and_takes_no_credential() {
 }
 
 #[test]
+fn a_connection_authorization_endpoint_accepts_a_query_and_refuses_a_fragment() {
+    let endpoint = "https://as.example/authorize";
+    let with_query = "https://as.example/authorize?tenant=example";
+    let configured = binding(&CONNECTION.replace(endpoint, with_query));
+    assert_eq!(
+        configured.connection().unwrap().authorization_endpoint,
+        with_query
+    );
+
+    let with_fragment = CONNECTION.replace(endpoint, "https://as.example/authorize#consent");
+    let fail = fail_of(migrate::settle(with_fragment.as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("settings.authorization_endpoint"));
+}
+
+#[test]
 fn the_form_encodes_everything_outside_the_unreserved_set() {
     let form = Form::new()
         .pair("a b", "x&y=z")
