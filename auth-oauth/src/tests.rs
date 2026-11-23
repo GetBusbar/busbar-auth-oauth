@@ -480,6 +480,45 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
 }
 
 #[test]
+fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
+    let mut request = Reply::new();
+    request.put_text(atag::O_SCOPE, "read write").unwrap();
+    let ask = Ask::parse(request.as_bytes()).unwrap();
+    for (issued, accepted) in [
+        ("write read", true),
+        ("read", true),
+        ("read admin", false),
+        ("Read", false),
+    ] {
+        let reply = format!(r#"{{"access_token":"t","scope":"{issued}"}}"#);
+        let io = Script::new(1, "s").reply(200, &[], &reply);
+        let result = mint_with(&io, EXCHANGE, &ask);
+        if accepted {
+            assert!(result.is_ok(), "{issued}");
+        } else {
+            assert_eq!(fail_of(result).code(), failed::F_PROTOCOL);
+        }
+    }
+}
+
+#[test]
+fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
+    let mut request = Reply::new();
+    request.put_text(atag::O_SCOPE, "read").unwrap();
+    let ask = Ask::parse(request.as_bytes()).unwrap();
+    let omitted = Script::new(1, "s").reply(200, &[], r#"{"access_token":"t"}"#);
+    assert!(mint_with(&omitted, EXCHANGE, &ask).is_ok());
+    for scope in ["null", "7", r#""""#, r#""  ""#, r#""read  read""#] {
+        let reply = format!(r#"{{"access_token":"t","scope":{scope}}}"#);
+        let io = Script::new(1, "s").reply(200, &[], &reply);
+        assert_eq!(
+            fail_of(mint_with(&io, EXCHANGE, &ask)).code(),
+            failed::F_PROTOCOL
+        );
+    }
+}
+
+#[test]
 fn token_exchange_refuses_an_issued_token_that_is_not_an_access_token() {
     let empty =
         Script::new(1, "s").reply(200, &[], r#"{"access_token":"t","issued_token_type":""}"#);
