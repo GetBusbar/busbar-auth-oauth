@@ -17,7 +17,7 @@ use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
-use crate::config::{config_refusal, is_http_url, Jwt, GOOGLE_TOKEN_URI};
+use crate::config::{config_refusal, oauth_endpoint, Jwt, GOOGLE_TOKEN_URI};
 use crate::io::Io;
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
@@ -86,10 +86,11 @@ fn account<'a>(
             "credential: the service-account JSON names no client_email",
         ));
     }
-    if cfg.token_uri.is_none() && sa.token_uri.is_some_and(|uri| !is_http_url(uri)) {
-        return Err(config_refusal(
-            "credential: token_uri must be an absolute HTTP or HTTPS endpoint",
-        ));
+    if cfg.token_uri.is_none() {
+        if let Some(url) = sa.token_uri {
+            oauth_endpoint(url)
+                .map_err(|why| config_refusal(format!("credential: token_uri {why}")))?;
+        }
     }
     let der = pem_to_pkcs8_der(sa.private_key)?;
     Ok((sa, der))
