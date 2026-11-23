@@ -358,8 +358,12 @@ impl Resource {
         if jws.signature.is_empty() || !jws.signature_fits(alg) {
             return Ok(bad("the token's signature has an invalid length"));
         }
+        let kid = jws.header_str("kid");
+        if kid.is_none_or(str::is_empty) && jws.header.get("kid").is_some() {
+            return Ok(bad("the token's kid must be a nonempty string"));
+        }
         let Some(keys) = self.keys() else {
-            if jws.header_str("kid").is_some_and(|kid| !kid.is_empty()) {
+            if kid.is_some() {
                 return Ok(Verdict::KeysStale);
             }
             return Err(Fail::failed_because(
@@ -367,12 +371,18 @@ impl Resource {
                 "the issuer's key set has not been fetched yet; the token cannot be judged",
             ));
         };
-        let candidates = keys.select(jws.header_str("kid"), alg);
-        if candidates.is_empty() {
-            return Ok(Verdict::KeysStale);
+        let mut candidates = keys.candidates(kid, alg);
+        let Some(first) = candidates.next() else {
+            if kid.is_some_and(|id| !keys.keys.iter().any(|key| key.kid.as_deref() == Some(id))) {
+                return Ok(Verdict::KeysStale);
+            }
+            return Ok(bad("no key of the issuer's set matches the token"));
+        };
+        if kid.is_none() && candidates.next().is_some() {
+            return Ok(bad("the token names no key and more than one key fits"));
         }
         let mut valid = false;
-        for key in candidates {
+        for key in std::iter::once(first).chain(candidates) {
             if checked(crypto.verify(
                 alg.sig(),
                 key.material.key(),
