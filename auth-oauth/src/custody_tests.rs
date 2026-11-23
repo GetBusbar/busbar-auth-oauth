@@ -470,9 +470,11 @@ mod q24 {
             br#"","error":"server_error"}"#.as_slice(),
             br#"","late":"bad\q"}"#,
         ] {
-            let (_scan, proof) = wipe_proof();
+            let (_scan, mut proof) = wipe_proof();
             let (fail, text) = {
-                let body = document(&proof, true, br#"{"private":""#, suffix);
+                // Keep the canary literal so the scanner can find it in both wire and decoded bytes.
+                let body = document(&proof, false, br#"{"private":"\u0050"#, suffix);
+                proof.assert_held("OAuth live error response body");
                 let io = ImmediateReply {
                     reply: Mutex::new(Some(TokenReply {
                         status: 503,
