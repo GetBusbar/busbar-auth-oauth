@@ -147,8 +147,8 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// A successful reply's body as a [`Token`].
 ///
 /// # Errors
-/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one that is no header value
-/// (0001), a `token_type` that is not bearer.
+/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one containing bytes outside visible
+/// ASCII (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded).map_err(|_| {
