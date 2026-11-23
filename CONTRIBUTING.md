@@ -13,9 +13,9 @@ Thanks for your interest in improving `busbar-auth-oauth`.
 ## Layout
 
 This Cargo workspace has two crates. `auth-oauth/` implements the plugin, and
-`auth-oauth-plugin/` packages it as a droppable `kind: auth` plugin. Cargo gets the
-Busbar SDK from the `green` branch of GetBusbar/busbar and records the resolved
-revision in `Cargo.lock`.
+`auth-oauth-plugin/` packages it as a droppable `kind: auth` plugin. The workspace
+declares its Busbar SDK dependencies against the `green` branch of GetBusbar/busbar.
+Cargo records the resolved revision in `Cargo.lock`.
 
 `busbar-release plugin heal` renders fleet configuration using the fleet template
 (`example-private/busbar-release/template/`), Busbar's plugin registry, and Busbar's
@@ -28,6 +28,11 @@ Make fleet configuration changes in those sources.
 CI runs formatting, strict Clippy, dependency checks, and this repository's Rust
 tests. The SDK auth and migration suites exercise the linked `PLUGIN` through
 the safe test host. `.busbar-ref` identifies the published core build used by CI.
+
+Branch builds resolve the engine's `green` head and update the SDK entries in
+`Cargo.lock` and the revision in `.busbar-ref` in the build checkout only. The
+job fails if it cannot resolve `green`. Tagged builds use the recorded
+`.busbar-ref` revision and require the locked SDK revision to match.
 
 Keep product assertions in this repository. Retain cases that check the plugin's
 response to refused inputs and failed operations. Declare any required service
