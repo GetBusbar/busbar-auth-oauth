@@ -240,6 +240,9 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar",
+    # row (cargo refuses a patch of its own URL), or a git dependency that names core on the forge.
+    "https://github.com/GetBusbar/busbar.git",
+    # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     "https://github.com/MattJackson/http",
     # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
