@@ -291,14 +291,45 @@ fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
 
 /// What an answer wrote: (tag, body) of every record.
 fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
-    let mut reply = Reply::new();
-    answer.write(&mut reply).unwrap();
+    let reply = answer.reply().unwrap();
     Records::new(reply.as_bytes())
         .map(|r| {
             let r = r.unwrap();
             (r.tag, r.body.to_vec())
         })
         .collect()
+}
+
+#[test]
+fn outbound_bearer_reply_matches_the_sdk_pair_encoding() {
+    use busbar_plugin_abi::records::Fixed;
+
+    for grant_update in [None, Some(grant("minted", Some("refresh"), 120))] {
+        let answer = Answer {
+            token: SecureVec::from(b"minted".as_slice()),
+            cache_s: 120,
+            grant_update,
+        };
+        let mut canonical = Reply::new();
+        canonical
+            .put_pair(atag::SET_HEADER, "authorization", b"Bearer minted")
+            .unwrap();
+        let header_size = canonical.len();
+        if let Some(grant) = &answer.grant_update {
+            canonical.put(atag::GRANT_UPDATE, grant).unwrap();
+        }
+        canonical.put_fact(kind::F_CACHE_S, 120).unwrap();
+
+        let mut storage = vec![0; canonical.len()];
+        let mut generic = Fixed::new(&mut storage);
+        answer.write(&mut generic).unwrap();
+        assert_eq!(generic.as_bytes(), canonical.as_bytes());
+        assert_eq!(answer.reply().unwrap().as_bytes(), canonical.as_bytes());
+
+        let mut short = Fixed::new(&mut storage[..header_size - 1]);
+        assert!(answer.write(&mut short).is_err());
+        assert!(short.is_empty());
+    }
 }
 
 const CLIENT: &str = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
