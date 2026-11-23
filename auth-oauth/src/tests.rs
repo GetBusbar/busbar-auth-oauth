@@ -1090,6 +1090,30 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
 }
 
 #[test]
+fn complete_checks_the_issuer_before_attributing_declined_consent() {
+    let io = Script::new(1, "");
+    let b = connection_cfg(CONNECTION);
+    let input = complete_input(
+        "error=access_denied&state=k&iss=https%3A%2F%2Flogin.other-provider.example",
+        STATE,
+    );
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &input),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code(), fail.text()),
+        (
+            Status::REFUSED,
+            kind::SECURITY_CHECK,
+            "the authorization response names an issuer other than the configured one",
+        )
+    );
+    assert!(io.posts().is_empty());
+}
+
+#[test]
 fn complete_reports_an_authorization_server_outage_with_its_retry_after() {
     let io = Script::new(1, "").reply(503, &[("retry-after", "12")], "");
     let b = connection_cfg(CONNECTION);
