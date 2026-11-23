@@ -12,6 +12,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use busbar_plugin_abi::host::{Key, Sig};
+use busbar_plugin_abi::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 /// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).
@@ -390,18 +391,25 @@ pub(crate) struct Jws<'t> {
     pub signing_input: &'t str,
     pub header: Value,
     pub payload: Value,
-    pub signature: Vec<u8>,
+    pub signature: SecureVec,
 }
 
 impl<'t> Jws<'t> {
     /// `text` as a compact JWS: three base64url parts, a JSON-object header and payload. `None` for anything else.
+    /// The base64 decoder writes into guarded bytes. Sonic's owned JSON values retain separate ordinary heap
+    /// copies of the decoded header and payload.
     pub(crate) fn parse(text: &'t str) -> Option<Jws<'t>> {
         let mut parts = text.split('.');
         let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some() || header.is_empty() || payload.is_empty() {
             return None;
         }
-        let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).ok();
+        let decode = |part: &str| {
+            let mut buf = SecureVec::zeroed(base64::decoded_len_estimate(part.len()));
+            let len = URL_SAFE_NO_PAD.decode_slice(part, &mut buf).ok()?;
+            buf.truncate(len);
+            Some(buf)
+        };
         let header_value: Value = sonic_rs::from_slice(&decode(header)?).ok()?;
         let payload_value: Value = sonic_rs::from_slice(&decode(payload)?).ok()?;
         if !header_value.is_object() || !payload_value.is_object() {
