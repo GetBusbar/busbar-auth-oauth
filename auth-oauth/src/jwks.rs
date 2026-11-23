@@ -20,6 +20,9 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 /// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).
 const RSA_MIN_MODULUS_BYTES: usize = 256;
 
+/// The 8192-bit verifier limit of `busbar-crypto-backend/src/sig.rs` (`rsa::params`) at host 03078d64.
+const RSA_MAX_SIGNING_MODULUS_BYTES: usize = 1024;
+
 /// A JWS `alg` this module verifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alg {
@@ -351,6 +354,9 @@ pub(crate) fn signing_key(entry: &Value) -> Result<(Jwk, String), &'static str> 
         }
     }
     let (material, thumb_input) = public_key(entry)?;
+    if matches!(&material, Material::Rsa { n, .. } if n.len() > RSA_MAX_SIGNING_MODULUS_BYTES) {
+        return Err("the RSA modulus is longer than 8192 bits");
+    }
     let alg = member(entry, "alg")?
         .map(|name| {
             Alg::from_name(name)

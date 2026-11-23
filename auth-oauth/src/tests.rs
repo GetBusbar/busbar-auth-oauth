@@ -60,6 +60,41 @@ fn rsa_jwk_modulus_requires_odd_minimally_encoded_bytes() {
     }
 }
 
+#[test]
+fn rsa_signing_jwk_modulus_is_limited_to_the_host_verifier_width() {
+    use crate::jwks::{public_key, signing_key, Alg, JwkSet};
+
+    // An 8192-bit public modulus and another with just one additional bit.
+    let mut modulus = vec![1_u8; 1024];
+    modulus[0] = 0x80;
+    let supported_n = b64url(&modulus);
+    modulus[0] = 1;
+    modulus.push(1);
+    let oversized_n = b64url(&modulus);
+    let supported =
+        format!(r#"{{"kty":"RSA","use":"sig","kid":"supported","n":"{supported_n}","e":"AQAB"}}"#);
+    let oversized =
+        format!(r#"{{"kty":"RSA","use":"sig","kid":"oversized","n":"{oversized_n}","e":"AQAB"}}"#);
+    assert!(signing_key(&sonic_rs::from_str(&supported).unwrap()).is_ok());
+    let oversized_key = sonic_rs::from_str(&oversized).unwrap();
+    assert!(public_key(&oversized_key).is_ok());
+    assert!(signing_key(&oversized_key).is_err());
+
+    let mixed = format!(r#"{{"keys":[{oversized},{supported}]}}"#);
+    let set = JwkSet::parse(mixed.as_bytes()).unwrap();
+    let mut candidates = set.candidates(None, Alg::Rs256);
+    assert_eq!(candidates.next().unwrap().kid.as_deref(), Some("supported"));
+    assert!(candidates.next().is_none());
+    assert_eq!(set.skipped, 1);
+
+    let encryption = format!(
+        r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"RSA-OAEP","kid":"encryption","n":"{oversized_n}","e":"AQAB"}}]}}"#
+    );
+    let set = JwkSet::parse(encryption.as_bytes()).unwrap();
+    assert!(set.keys.is_empty());
+    assert!(set.contains_kid("encryption"));
+}
+
 /// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
 /// reads plus the 1.5.5 shared keys, and refusing any other.
 #[test]
