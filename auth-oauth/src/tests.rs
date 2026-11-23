@@ -1452,6 +1452,7 @@ fn complete_checks_state_and_issuer_and_classifies_callback_errors() {
         "unauthorized_client",
         "unsupported_response_type",
         "invalid_scope",
+        "invalid_target",
         "server_error",
         "temporarily_unavailable",
     ] {
