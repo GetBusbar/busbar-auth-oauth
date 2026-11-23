@@ -519,7 +519,7 @@ fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
     let duplicate = Script::new(1, "s").reply(
         200,
         &[],
-        r#"{"access_token":"t","scope":"read","scope":"write"}"#,
+        r#"{"access_token":"t","scope":"read","scope":"read"}"#,
     );
     assert_eq!(
         fail_of(mint_with(&duplicate, EXCHANGE, &ask)).code(),

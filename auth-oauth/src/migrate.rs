@@ -25,8 +25,7 @@
 //! [`prepare_credential`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the
 //! explicit file reference `{"file": <name>}`. The canonical bag carries no marker and goes back through
 //! `Open::settled`. Core writes it back and restarts, and the restarted boot reads the key through the file secret.
-//! An unmarked credential is never classified and never rewritten: a value that is not a service-account key is
-//! the mint's refusal. The plugin reads no file.
+//! Open validates an unmarked service-account credential in its original form. The plugin reads no file.
 
 use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
@@ -179,7 +178,7 @@ pub(crate) fn classify(resolved: &[u8]) -> Result<KeyText<'_>, Fail> {
     match core::str::from_utf8(text) {
         Ok(text) if text.trim_start().starts_with('{') => Ok(KeyText::Inline),
         Ok(text) => Ok(KeyText::KeyFile(text)),
-        // An inline JSON that is not UTF-8 is the mint's refusal, as before.
+        // Preserve the inline classification so open reports a malformed service account.
         Err(_) if text.trim_ascii_start().starts_with(b"{") => Ok(KeyText::Inline),
         Err(_) => Err(config_refusal(
             "credential: not UTF-8 text, so neither a service-account key nor a key-file path",
