@@ -146,11 +146,10 @@ fn unique_object(value: &Value) -> bool {
     object.iter().all(|(name, _)| names.insert(name))
 }
 
-/// A string member of a JSON object: absent or `null` is `Ok(None)`, any other type is `Err`.
+/// An optional string member. A present value must be a string.
 fn member<'v>(v: &'v Value, name: &str) -> Result<Option<&'v str>, &'static str> {
     match v.get(name) {
         None => Ok(None),
-        Some(m) if m.is_null() => Ok(None),
         Some(m) => m.as_str().map(Some).ok_or("a key member is not a string"),
     }
 }
@@ -337,12 +336,27 @@ impl JwkSet {
 
 /// One key-set entry as a signing key, `None` when it is not one.
 fn signing_key(entry: &Value) -> Option<Jwk> {
-    if member(entry, "use").ok()?.is_some_and(|u| u != "sig") {
+    let key_use = member(entry, "use").ok()?;
+    if key_use.is_some_and(|u| u != "sig") {
         return None;
     }
-    if let Some(ops) = entry.get("key_ops").filter(|v| !v.is_null()) {
-        let ops = ops.as_array()?;
-        if !ops.iter().any(|op| op.as_str() == Some("verify")) {
+    if let Some(ops) = entry.get("key_ops") {
+        let mut names = BTreeSet::new();
+        for value in ops.as_array()?.iter() {
+            let name = value.as_str()?;
+            if key_use.is_some()
+                && matches!(
+                    name,
+                    "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" | "deriveKey" | "deriveBits"
+                )
+            {
+                return None;
+            }
+            if !names.insert(name) {
+                return None;
+            }
+        }
+        if !names.contains("verify") {
             return None;
         }
     }
