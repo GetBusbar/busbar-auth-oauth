@@ -143,7 +143,7 @@ fn unique_object(value: &Value) -> bool {
         return false;
     };
     let mut names = BTreeSet::new();
-    object.keys().all(|name| names.insert(name))
+    object.iter().all(|(name, _)| names.insert(name))
 }
 
 /// A string member of a JSON object: absent or `null` is `Ok(None)`, any other type is `Err`.
