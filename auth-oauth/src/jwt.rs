@@ -59,8 +59,8 @@ pub(crate) struct Assertion {
     pub signed: SecureVec,
 }
 
-/// Judge a `jwt-bearer` credential as a mint reads it, signing nothing: `open` refuses a credential no mint could
-/// sign with, as 1.5.5 refused it at `--validate` and at boot.
+/// Check service-account fields and decode the key bytes at open. The host checks their RSA key structure
+/// when signing a mint.
 ///
 /// # Errors
 /// [`account`]'s refusals.
