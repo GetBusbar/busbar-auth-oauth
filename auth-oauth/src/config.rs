@@ -551,15 +551,18 @@ impl Binding {
                 // Required of the operator, never read here: each login carries the redirect URI core serves
                 // (L_REDIRECT_URI).
                 required(&settings.redirect_uri, "redirect_uri")?;
+                let authorization_endpoint =
+                    url_of(&settings.authorization_endpoint, "authorization_endpoint")?;
+                if authorization_endpoint.contains('#') {
+                    return Err(config_refusal(
+                        "settings.authorization_endpoint: must not contain a URL fragment",
+                    ));
+                }
                 Binding::Connection(Connection {
                     issuer,
                     resource,
                     client_id,
-                    authorization_endpoint: url_of(
-                        &settings.authorization_endpoint,
-                        "authorization_endpoint",
-                    )?
-                    .to_owned(),
+                    authorization_endpoint: authorization_endpoint.to_owned(),
                     token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
                     scopes: settings
                         .scopes
