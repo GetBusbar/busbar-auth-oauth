@@ -52,8 +52,8 @@ impl Form {
     }
 
     /// The pairs as text (a query string; every byte is ASCII by construction).
-    pub(crate) fn into_query(self) -> String {
-        String::from_utf8_lossy(&self.out).into_owned()
+    pub(crate) fn as_query(&self) -> &str {
+        crate::io::credential_text(&self.out)
     }
 }
 
@@ -75,21 +75,32 @@ pub(crate) fn query_secret(query: &str, name: &str) -> Option<SecureVec> {
     let query = query.strip_prefix('?').unwrap_or(query);
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(k).as_deref() == Some(name.as_bytes()))
-            .then(|| decode(v))
-            .flatten()
+        let matches = if k.contains(['%', '+']) {
+            decode(k).as_deref() == Some(name.as_bytes())
+        } else {
+            k == name
+        };
+        matches.then(|| decode(v)).flatten()
     })
 }
 
 fn decode(text: &str) -> Option<SecureVec> {
-    let mut spaced = SecureVec::new();
-    for byte in text.bytes() {
-        spaced
-            .push(if byte == b'+' { b' ' } else { byte })
-            .expect("query allocation");
-    }
+    let mut spaced;
+    let bytes = if text.contains('+') {
+        spaced = SecureVec::from(text.as_bytes());
+        for byte in spaced.iter_mut() {
+            if *byte == b'+' {
+                *byte = b' ';
+            }
+        }
+        spaced.as_slice()
+    } else if text.contains('%') {
+        text.as_bytes()
+    } else {
+        return Some(SecureVec::from(text.as_bytes()));
+    };
     let mut decoded = SecureVec::new();
-    for byte in percent_encoding::percent_decode(&spaced) {
+    for byte in percent_encoding::percent_decode(bytes) {
         decoded.push(byte).expect("query allocation");
     }
     std::str::from_utf8(&decoded).ok()?;

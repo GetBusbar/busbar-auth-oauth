@@ -119,22 +119,22 @@ impl OAuth {
         io: &I,
         mut settled: migrate::Settled,
     ) -> Result<(OAuth, Vec<String>), Fail> {
-        let (role, awaiting_restart) = match Instance::parse(settled.bag())? {
+        let awaiting_restart = migrate::key_file(io, &mut settled).await?;
+        let role = match settled.instance {
             Instance::Outbound(binding) => {
-                let awaiting_restart = migrate::key_file(io, &binding, &mut settled).await?;
                 // A converted key-file name is loaded only by the restart that follows the write-back; every other
                 // credential is judged now, so boot refuses a credential no mint could use (1.5.5's boot and
                 // --validate).
                 if !awaiting_restart {
                     mint::vet(io, &binding).await?;
                 }
-                (Role::Outbound(binding), awaiting_restart)
+                Role::Outbound(binding)
             }
-            Instance::Verify(cfg) => (Role::Verify(Resource::new(cfg)), false),
+            Instance::Verify(cfg) => Role::Verify(Resource::new(cfg)),
         };
         let oauth = OAuth {
             role,
-            settled: settled.changed.then_some(settled.canonical),
+            settled: settled.canonical,
             awaiting_restart,
         };
         Ok((oauth, settled.notes))
@@ -198,10 +198,8 @@ impl Open for OAuth {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settled = migrate::settle(config)?;
-        let instance = Instance::parse(settled.bag())?;
-        for (url, class) in instance.endpoints() {
-            ends.fetch(url, class);
-        }
+        let (url, class) = settled.instance.endpoint();
+        ends.fetch(url, class);
         Ok(())
     }
 
@@ -253,7 +251,7 @@ impl Auth for OAuth {
                 Ok(())
             }
             Verdict::NotMine(why) => {
-                h.log(level::DEBUG, &why);
+                h.log(level::DEBUG, why);
                 Err(Fail::refused(kind::NOT_MINE))
             }
             Verdict::Refused { code, why } => {

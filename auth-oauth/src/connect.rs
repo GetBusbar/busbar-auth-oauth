@@ -179,6 +179,7 @@ impl LoginIn {
             state: None,
             redirect_uri: None,
         };
+        let mut redirect_uri = None;
         let text = |rec: &busbar_plugin_abi::records::Rec<'_>| -> Result<String, Fail> {
             Ok(rec.text()?.to_owned())
         };
@@ -189,11 +190,7 @@ impl LoginIn {
                     begin.connect = true;
                     complete.connect = true;
                 }
-                atag::L_REDIRECT_URI => {
-                    let uri = text(&rec)?;
-                    complete.redirect_uri = Some(uri.clone());
-                    begin.redirect_uri = Some(uri);
-                }
+                atag::L_REDIRECT_URI => redirect_uri = Some(text(&rec)?),
                 atag::L_STATE_KEY => begin.state_key = Some(text(&rec)?),
                 atag::L_SCOPE => begin.scope = Some(text(&rec)?),
                 atag::L_CALLBACK_QUERY => {
@@ -206,8 +203,14 @@ impl LoginIn {
             }
         }
         match step {
-            kind::LOGIN_BEGIN => Ok(LoginIn::Begin(begin)),
-            kind::LOGIN_COMPLETE => Ok(LoginIn::Complete(complete)),
+            kind::LOGIN_BEGIN => {
+                begin.redirect_uri = redirect_uri;
+                Ok(LoginIn::Begin(begin))
+            }
+            kind::LOGIN_COMPLETE => {
+                complete.redirect_uri = redirect_uri;
+                Ok(LoginIn::Complete(complete))
+            }
             _ => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
@@ -298,21 +301,20 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
         .ok_or_else(|| missing("the login carries no L_STATE_KEY"))?;
     let verifier = new_verifier(io)?;
     let challenge = challenge_of(io, &verifier)?;
-    let scope = match input.scope.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) => Some(s.to_owned()),
-        None if conn.scopes.is_empty() => None,
-        None => Some(conn.scopes.join(" ")),
-    };
+    let scope = input
+        .scope
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(conn.scope.as_deref());
     let query = Form::new()
         .pair("response_type", "code")
         .pair("client_id", &conn.client_id)
         .pair("redirect_uri", redirect_uri)
-        .pair_opt("scope", scope.as_deref())
+        .pair_opt("scope", scope)
         .pair("state", state_key)
         .pair("code_challenge", &challenge)
         .pair("code_challenge_method", "S256")
-        .pair("resource", &conn.resource)
-        .into_query();
+        .pair("resource", &conn.resource);
     let state = State {
         issuer: &conn.issuer,
         resource: &conn.resource,
@@ -320,7 +322,7 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
     }
     .encode()?;
     Ok(LoginAnswer::Redirect {
-        url: form::with_query(&conn.authorization_endpoint, &query),
+        url: form::with_query(&conn.authorization_endpoint, query.as_query()),
         state,
     })
 }
