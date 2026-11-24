@@ -56,8 +56,8 @@ impl Style {
         match self {
             Style::JwtBearer => "jwt-bearer",
             Style::ClientCredentials => "oauth-client-credentials",
-            Style::TokenExchange => "oauth-token-exchange",
-            Style::Connection => "oauth-connection",
+            Style::TokenExchange => "token-exchange",
+            Style::Connection => "caller-connection",
         }
     }
 
@@ -508,9 +508,9 @@ pub(crate) enum Binding {
     Jwt(Jwt),
     /// `oauth-client-credentials`.
     Client(Client),
-    /// `oauth-token-exchange`.
+    /// `token-exchange`.
     Exchange(Exchange),
-    /// `oauth-connection`.
+    /// `caller-connection`.
     Connection(Connection),
 }
 
@@ -532,7 +532,7 @@ pub(crate) struct Client {
     pub max_response: u64,
 }
 
-/// `oauth-token-exchange` settings.
+/// `token-exchange` settings.
 pub(crate) struct Exchange {
     pub credential: SecretHandle,
     pub token_url: String,
@@ -541,7 +541,7 @@ pub(crate) struct Exchange {
     pub max_response: u64,
 }
 
-/// `oauth-connection` settings: one upstream authorization server a caller consents to.
+/// `caller-connection` settings: one upstream authorization server a caller consents to.
 pub(crate) struct Connection {
     pub issuer: String,
     pub resource: String,
@@ -587,7 +587,7 @@ impl Binding {
         };
         if style == Style::Connection && bag.credential.is_some() {
             return Err(config_refusal(
-                "credential: the oauth-connection style is a public client and takes none",
+                "credential: the caller-connection style is a public client and takes none",
             ));
         }
         Ok(match style {
@@ -682,7 +682,7 @@ impl Binding {
         })
     }
 
-    /// The connection settings, when this is an `oauth-connection` instance.
+    /// The connection settings, when this is an `caller-connection` instance.
     pub(crate) fn connection(&self) -> Option<&Connection> {
         match self {
             Binding::Connection(c) => Some(c),

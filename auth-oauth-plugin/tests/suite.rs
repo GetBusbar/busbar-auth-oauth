@@ -16,7 +16,7 @@ use busbar_plugin_test::FakeNeeds;
 const CLIENT: &[u8] = br#"{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}"#;
 
 /// A per-caller connection: a public client, no credential.
-const CONNECTION: &[u8] = br#"{"style":"oauth-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}"#;
+const CONNECTION: &[u8] = br#"{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}"#;
 
 fn client_needs() -> FakeNeeds {
     let mut needs = FakeNeeds::new();
@@ -32,6 +32,14 @@ fn the_client_credentials_image_passes_the_generic_auth_suite() {
 #[test]
 fn the_connection_image_passes_the_generic_auth_suite() {
     suites::auth(&PLUGIN, CONNECTION, FakeNeeds::new(), &[]);
+}
+
+/// The loader refuses any describe that states a retired item (D_CRED_HEADER and the rest of the 1.6 retired list), so
+/// admitting the image is the proof that its describe states none; the verifier carriers are stated by D_CARRIER alone.
+#[test]
+fn the_admitted_describe_states_no_retired_item() {
+    Harness::admit(&PLUGIN, FakeNeeds::new())
+        .expect("a describe with a retired item is refused at admit");
 }
 
 /// A 1.5.5 provider key the style does not read is dropped on `open` and the canonical bag is handed back.
@@ -94,7 +102,7 @@ fn a_bag_in_no_known_shape_is_refused() {
     for bag in [
         &br#"{"token_url":"https://idp.example/token"}"#[..],
         br#"{"style":"basic","settings":{}}"#,
-        br#"{"style":"oauth-connection","credential":{"env":"X"},"settings":{}}"#,
+        br#"{"style":"caller-connection","credential":{"env":"X"},"settings":{}}"#,
         br#"{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/t","resource":"r"}}"#,
         b"null",
     ] {

@@ -19,10 +19,11 @@
       "additionalProperties": false
     },
     "style": {
-      "enum": ["jwt-bearer", "oauth-client-credentials", "oauth-token-exchange", "oauth-connection", null]
+      "type": "string",
+      "enum": ["jwt-bearer", "oauth-client-credentials", "token-exchange", "caller-connection"]
     },
     "credential": {
-      "type": ["object", "null"],
+      "type": "object",
       "required": ["$secret"],
       "properties": { "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 } },
       "additionalProperties": false
@@ -48,7 +49,7 @@
     },
     "verify": {
       "description": "An access-token verifier: the issuer identifier a token's iss must equal exactly, and the authorization server's key set.",
-      "type": ["object", "null"],
+      "type": "object",
       "required": ["issuer", "jwks_url"],
       "properties": {
         "issuer": { "type": "string", "minLength": 1 },
@@ -60,24 +61,13 @@
     }
   },
   "oneOf": [
-    {
-      "required": ["style"],
-      "properties": { "style": { "type": "string" }, "verify": { "type": "null" } },
-      "if": { "properties": { "style": { "const": "oauth-connection" } } },
-      "then": { "properties": { "credential": { "type": "null" } } },
-      "else": { "required": ["credential"], "properties": { "credential": { "type": "object" } } }
-    },
+    { "required": ["style"], "not": { "required": ["verify"] } },
     {
       "required": ["verify"],
-      "properties": {
-        "verify": { "type": "object" },
-        "style": { "type": "null" },
-        "credential": { "type": "null" },
-        "settings": { "type": "null" }
-      }
+      "not": { "anyOf": [{ "required": ["style"] }, { "required": ["credential"] }, { "required": ["settings"] }] }
     }
   ],
   "if": { "required": ["$migrated"] },
-  "then": { "required": ["style"], "properties": { "style": { "const": "jwt-bearer" } } },
+  "then": { "properties": { "style": { "const": "jwt-bearer" } } },
   "additionalProperties": false
 }

@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The OAuth outbound auth styles (jwt-bearer, oauth-client-credentials, oauth-token-exchange) and per-caller OAuth connections (oauth-connection), one MIN-3 auth-kind plugin."
+description = "The OAuth outbound auth styles (jwt-bearer, oauth-client-credentials, token-exchange) and per-caller OAuth connections (caller-connection), one MIN-3 auth-kind plugin."
 
 [lints]
 workspace = true
