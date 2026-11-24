@@ -52,7 +52,7 @@ struct Claims<'a> {
     sub: Option<&'a str>,
 }
 
-/// What a mint needs of the service account: the assertion's audience, the endpoint to dial and the signed form
+/// What a mint needs of the service account: the endpoint to dial and the signed form
 /// value.
 pub(crate) struct Assertion {
     /// The token endpoint to POST to: the binding's `token_uri`, else the service account's own.
