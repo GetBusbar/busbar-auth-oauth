@@ -778,6 +778,10 @@ fn the_verifier_config_is_its_own_shape() {
         r#"{"verify":{"issuer":"i","jwks_url":"ftp://as.example/k"}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","jwks_ttl_secs":0}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","audience":"x"}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k"},"credential":{"$secret":1}}"#,
+        r#"{"verify":{"issuer":"  ","jwks_url":"https://as.example/k"}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","max_response_bytes":1023}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","max_response_bytes":1048577}}"#,
     ] {
         let fail = fail_of(migrate::settle(bad.as_bytes()));
         assert_eq!(

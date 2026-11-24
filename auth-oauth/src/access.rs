@@ -741,6 +741,14 @@ mod tests {
                 Err("the token's aud holds a value that is not a string"),
             ),
             (r#"["catalog","warehouse"]"#, Ok(None)),
+            (r#""""#, Err("the token names an empty audience")),
+            (r#"[""]"#, Err("the token names an empty audience")),
+            (
+                "7",
+                Err("the token's aud is not a string or a list of strings"),
+            ),
+            (r#""catalog""#, Ok(Some(String::from("catalog")))),
+            (r#"["catalog"]"#, Ok(Some(String::from("catalog")))),
         ] {
             let aud: sonic_rs::Value = sonic_rs::from_str(text).unwrap();
             assert_eq!(audience_of(Some(&aud)), expected, "{text}");

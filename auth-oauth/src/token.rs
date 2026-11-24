@@ -186,8 +186,11 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         )
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
-    if let Some(kind) = field_text(fields.kind) {
-        if !credential_text(&kind).eq_ignore_ascii_case("bearer") {
+    // A stated token_type (RFC 6749 section 5.1, a string) must be bearer; a null one reads as absent.
+    if let Some(raw) = fields.kind.filter(|raw| raw.kind() != JsonType::Null) {
+        let bearer = field_text(Some(raw))
+            .is_some_and(|kind| credential_text(&kind).eq_ignore_ascii_case("bearer"));
+        if !bearer {
             return Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token endpoint answered a token_type that is not bearer",
@@ -366,20 +369,29 @@ fn retry_after_s(value: &[u8]) -> Option<u64> {
     None
 }
 
-/// A `Retry-After` header as seconds from `now_s`: seconds as stated, or the IMF-fixdate's distance from now.
+/// A `Retry-After` header as seconds from `now_s`: seconds as stated, or the HTTP-date's distance from now.
 pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
     if let Some(secs) = retry_after_s(value) {
         return Some(secs);
     }
     let text = std::str::from_utf8(value).ok()?.trim();
-    http_date(text).map(|at| at.saturating_sub(now_s))
+    http_date(text, now_s).map(|at| at.saturating_sub(now_s))
 }
 
-/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds, clamped to zero before 1970.
-fn http_date(text: &str) -> Option<u64> {
-    if text.len() != 29 {
-        return None;
+/// An HTTP-date as epoch seconds, clamped to zero before 1970. RFC 9110 section 5.6.7: a recipient accepts all
+/// three formats, the IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) and the obsolete RFC 850
+/// (`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime (`Sun Nov  6 08:49:37 1994`) forms.
+fn http_date(text: &str, now_s: u64) -> Option<u64> {
+    if text.len() == 29 {
+        return imf_fixdate(text);
     }
+    if text.len() == 24 {
+        return asctime_date(text);
+    }
+    rfc850_date(text, now_s)
+}
+
+fn imf_fixdate(text: &str) -> Option<u64> {
     let mut parts = text.split(' ');
     if !matches!(
         parts.next()?,
@@ -388,7 +400,74 @@ fn http_date(text: &str) -> Option<u64> {
         return None;
     }
     let day = fixed_digits(parts.next()?, 2)?;
-    let month = match parts.next()? {
+    let month = month_of(parts.next()?)?;
+    let year = fixed_digits(parts.next()?, 4)?;
+    let clock = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    epoch_seconds(year, month, day, clock)
+}
+
+/// `Sunday, 06-Nov-94 08:49:37 GMT`: a two-digit year more than 50 years ahead of now is the last century's.
+fn rfc850_date(text: &str, now_s: u64) -> Option<u64> {
+    let mut parts = text.split(' ');
+    if !matches!(
+        parts.next()?,
+        "Monday," | "Tuesday," | "Wednesday," | "Thursday," | "Friday," | "Saturday," | "Sunday,"
+    ) {
+        return None;
+    }
+    let mut date = parts.next()?.split('-');
+    let day = fixed_digits(date.next()?, 2)?;
+    let month = month_of(date.next()?)?;
+    let yy = fixed_digits(date.next()?, 2)?;
+    if date.next().is_some() {
+        return None;
+    }
+    let clock = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let this_year = year_of(now_s);
+    let mut year = this_year - this_year % 100 + yy;
+    if year > this_year + 50 {
+        year -= 100;
+    }
+    epoch_seconds(year, month, day, clock)
+}
+
+/// `Sun Nov  6 08:49:37 1994`: the day of the month is space-padded to two characters.
+fn asctime_date(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if !text.is_ascii()
+        || bytes[3] != b' '
+        || bytes[7] != b' '
+        || bytes[10] != b' '
+        || bytes[19] != b' '
+    {
+        return None;
+    }
+    if !matches!(
+        &text[..3],
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let month = month_of(&text[4..7])?;
+    let day = match &bytes[8..10] {
+        [b' ', d] if d.is_ascii_digit() => u64::from(d - b'0'),
+        [a, b] if a.is_ascii_digit() && b.is_ascii_digit() => {
+            u64::from(a - b'0') * 10 + u64::from(b - b'0')
+        }
+        _ => return None,
+    };
+    let year = fixed_digits(&text[20..], 4)?;
+    epoch_seconds(year, month, day, &text[11..19])
+}
+
+fn month_of(name: &str) -> Option<u64> {
+    Some(match name {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -402,9 +481,12 @@ fn http_date(text: &str) -> Option<u64> {
         "Nov" => 11,
         "Dec" => 12,
         _ => return None,
-    };
-    let year = fixed_digits(parts.next()?, 4)?;
-    let mut clock = parts.next()?.split(':');
+    })
+}
+
+/// A checked calendar date and `HH:MM:SS` clock as epoch seconds, clamped to zero before 1970.
+fn epoch_seconds(year: u64, month: u64, day: u64, clock: &str) -> Option<u64> {
+    let mut clock = clock.split(':');
     let hour = fixed_digits(clock.next()?, 2)?;
     let minute = fixed_digits(clock.next()?, 2)?;
     let second = fixed_digits(clock.next()?, 2)?;
@@ -417,8 +499,6 @@ fn http_date(text: &str) -> Option<u64> {
         _ => 31,
     };
     if clock.next().is_some()
-        || parts.next()? != "GMT"
-        || parts.next().is_some()
         || !(1..=days_in_month).contains(&day)
         || hour > 23
         || minute > 59
@@ -430,6 +510,22 @@ fn http_date(text: &str) -> Option<u64> {
         return Some(0);
     };
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The proleptic Gregorian year of epoch second `secs`.
+fn year_of(secs: u64) -> u64 {
+    let days = secs / 86_400 + 719_468;
+    let era = days / 146_097;
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let year = yoe + era * 400;
+    if mp >= 10 {
+        year + 1
+    } else {
+        year
+    }
 }
 
 fn fixed_digits(text: &str, width: usize) -> Option<u64> {

@@ -158,6 +158,8 @@ struct Script {
     after_post: Option<u64>,
     secret: SecureVec,
     secret_reads: AtomicUsize,
+    secret_handles: Mutex<Vec<u32>>,
+    secret_down: bool,
     draws: Mutex<VecDeque<Result<[u8; 32], Fail>>>,
     expected_max_body: Option<u64>,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
@@ -172,6 +174,8 @@ impl Script {
             after_post: None,
             secret: SecureVec::from(secret.as_bytes()),
             secret_reads: AtomicUsize::new(0),
+            secret_handles: Mutex::new(Vec::new()),
+            secret_down: false,
             draws: Mutex::new(VecDeque::new()),
             expected_max_body: None,
             replies: Mutex::new(VecDeque::new()),
@@ -258,8 +262,12 @@ impl Io for Script {
         Ok(sha256(data))
     }
 
-    async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         self.secret_reads.fetch_add(1, Ordering::Relaxed);
+        self.secret_handles.lock().unwrap().push(handle.0);
+        if self.secret_down {
+            return Err(NeedErr::Denied);
+        }
         Ok(self.secret.clone())
     }
 
@@ -440,6 +448,14 @@ fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
             r#"{"access_token":"t","token_type":"mac"}"#,
             errors::MINT_FAILED,
         ),
+        (
+            r#"{"access_token":"t","token_type":["Bearer"]}"#,
+            errors::MINT_FAILED,
+        ),
+        (
+            r#"{"access_token":"t","token_type":1}"#,
+            errors::MINT_FAILED,
+        ),
         ("not json", errors::MINT_FAILED),
     ] {
         let io = Script::new(1, "id:sec").reply(200, &[], body);
@@ -515,6 +531,51 @@ fn other_endpoint_errors_are_upstream_failures() {
             .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))));
         assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 17)));
         assert_eq!(io.posts().len(), 1);
+    }
+}
+
+#[test]
+fn a_null_token_type_reads_as_absent() {
+    let io = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"t","token_type":null}"#);
+    let answer = mint_with(&io, CLIENT, &Ask::default()).unwrap();
+    assert_eq!(answer.token.as_slice(), b"t");
+}
+
+#[test]
+fn retry_after_accepts_the_obsolete_http_date_forms() {
+    // RFC 9110 section 5.6.7: the IMF-fixdate, RFC 850 and asctime forms of one instant.
+    let at = 784_111_777;
+    for text in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(
+            token::retry_after_at(text.as_bytes(), at - 7),
+            Some(7),
+            "{text}"
+        );
+    }
+    // A two-digit year more than 50 years ahead of now is the last century's.
+    let in_2026 = 1_780_000_000;
+    assert_eq!(
+        token::retry_after_at(b"Saturday, 01-Jan-77 00:00:00 GMT", in_2026),
+        Some(0)
+    );
+    assert_eq!(
+        token::retry_after_at(b"Friday, 01-Jan-27 00:00:00 GMT", in_2026),
+        Some(1_798_761_600 - in_2026)
+    );
+    for text in [
+        "Sun, 06-Nov-94 08:49:37 GMT",
+        "Sunday, 6-Nov-94 08:49:37 GMT",
+        "Sunday, 06-Nov-1994 08:49:37 GMT",
+        "Sunday, 06-Xxx-94 08:49:37 GMT",
+        "Sun Nov 06 08:49:37 94",
+        "Sun Feb 30 08:49:37 1994",
+        "Xyz Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
     }
 }
 
@@ -1851,6 +1912,14 @@ fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
             "max_response_bytes",
         ),
         (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"https://x.example/t","max_response_bytes":1023}}"#,
+            "max_response_bytes",
+        ),
+        (
+            r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"https://x.example/t","max_response_bytes":1048577}}"#,
+            "max_response_bytes",
+        ),
+        (
             r#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"typo_key":"SECRET-VALUE"}}"#,
             "settings",
         ),
@@ -2002,7 +2071,16 @@ fn a_connection_authorization_endpoint_accepts_a_query_and_refuses_a_fragment() 
         with_query
     );
 
-    for name in ["client%5fid", "scope", "state"] {
+    for name in [
+        "client%5fid",
+        "scope",
+        "state",
+        "response_type",
+        "redirect_uri",
+        "code_challenge",
+        "code_challenge_method",
+        "resource",
+    ] {
         let colliding = CONNECTION.replace(endpoint, &format!("{endpoint}?{name}=fixed"));
         let fail = fail_of(migrate::settle(colliding.as_bytes()));
         assert_eq!(fail.code(), refused::R_CONFIG);
@@ -2611,4 +2689,28 @@ fn begin_with_a_blank_scope_falls_back_to_the_configured_scopes() {
         panic!("redirect");
     };
     assert!(url.contains("&scope=a%20b&"), "{url}");
+}
+
+#[test]
+fn a_mint_reads_the_bound_handle_and_a_failed_secret_read_fails_the_mint() {
+    for config in [
+        CLIENT.replace(r#""$secret":1"#, r#""$secret":7"#),
+        JWT.replace(r#""$secret":1"#, r#""$secret":7"#),
+    ] {
+        let mut io = Script::new(1, "id:sec");
+        io.secret_down = true;
+        let fail = fail_of(block_on(mint::outbound(
+            &io,
+            &binding(&config),
+            Ask::default(),
+        )));
+        let denied = Fail::from(NeedErr::Denied);
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (denied.status(), denied.code()),
+            "{config}"
+        );
+        assert_eq!(*io.secret_handles.lock().unwrap(), [7], "{config}");
+        assert!(io.posts().is_empty(), "{config}");
+    }
 }
