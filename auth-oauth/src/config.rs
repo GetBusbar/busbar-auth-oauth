@@ -185,30 +185,27 @@ pub(crate) struct Settings {
 
 impl Settings {
     /// Every key the settings state, by name (a null counts as not stated: it was read as None).
-    pub(crate) fn stated(&self) -> Vec<&'static str> {
-        let mut keys = Vec::new();
-        let mut note = |name: &'static str, present: bool| {
-            if present {
-                keys.push(name);
-            }
-        };
-        note("token_url", self.token_url.is_some());
-        note("token_uri", self.token_uri.is_some());
-        note("scope", self.scope.is_some());
-        note("subject", self.subject.is_some());
-        note("resource", self.resource.is_some());
-        note("subject_token_type", self.subject_token_type.is_some());
-        note("max_response_bytes", self.max_response_bytes.is_some());
-        note("issuer", self.issuer.is_some());
-        note("client_id", self.client_id.is_some());
-        note("redirect_uri", self.redirect_uri.is_some());
-        note(
-            "authorization_endpoint",
-            self.authorization_endpoint.is_some(),
-        );
-        note("token_endpoint", self.token_endpoint.is_some());
-        note("scopes", self.scopes.is_some());
-        keys
+    pub(crate) fn stated(&self) -> impl Iterator<Item = &'static str> + use<> {
+        [
+            ("token_url", self.token_url.is_some()),
+            ("token_uri", self.token_uri.is_some()),
+            ("scope", self.scope.is_some()),
+            ("subject", self.subject.is_some()),
+            ("resource", self.resource.is_some()),
+            ("subject_token_type", self.subject_token_type.is_some()),
+            ("max_response_bytes", self.max_response_bytes.is_some()),
+            ("issuer", self.issuer.is_some()),
+            ("client_id", self.client_id.is_some()),
+            ("redirect_uri", self.redirect_uri.is_some()),
+            (
+                "authorization_endpoint",
+                self.authorization_endpoint.is_some(),
+            ),
+            ("token_endpoint", self.token_endpoint.is_some()),
+            ("scopes", self.scopes.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, present)| present.then_some(key))
     }
 
     /// The key removed (a 1.5.5 shared key a style does not read).
@@ -310,15 +307,7 @@ impl AccessCfg {
             Some(0) => return Err(config_refusal("verify.jwks_ttl_secs: must be at least 1")),
             Some(n) => n,
         };
-        let max_response = match verify.max_response_bytes {
-            None => DEFAULT_MAX_RESPONSE,
-            Some(n) if MAX_RESPONSE_RANGE.contains(&n) => n,
-            Some(_) => {
-                return Err(config_refusal(
-                    "verify.max_response_bytes: must be from 1024 to 1048576",
-                ));
-            }
-        };
+        let max_response = max_response_bytes("verify", verify.max_response_bytes)?;
         Ok(AccessCfg {
             issuer,
             jwks_url: jwks_url.to_owned(),
@@ -357,6 +346,19 @@ impl Instance {
     }
 }
 
+fn max_response_bytes(member: &str, value: Option<u64>) -> Result<u64, Fail> {
+    let limit = value.unwrap_or(DEFAULT_MAX_RESPONSE);
+    if MAX_RESPONSE_RANGE.contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(config_refusal(format!(
+            "{member}.max_response_bytes: must be from {} to {}",
+            MAX_RESPONSE_RANGE.start(),
+            MAX_RESPONSE_RANGE.end()
+        )))
+    }
+}
+
 fn required_in<'a>(member: &str, value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     match value.as_deref() {
         Some(v) if !v.trim().is_empty() => Ok(v),
@@ -371,11 +373,7 @@ pub(crate) fn config_refusal(text: impl Into<std::borrow::Cow<'static, str>>) ->
 
 /// The words of every style, for the refusal of an unknown one.
 fn words() -> String {
-    Style::ALL
-        .iter()
-        .map(|s| s.word())
-        .collect::<Vec<_>>()
-        .join(", ")
+    Style::ALL.map(Style::word).join(", ")
 }
 
 /// Whether `url` is a usable `http(s)` URL: a scheme, then something.
@@ -387,10 +385,7 @@ fn is_http_url(url: &str) -> bool {
 }
 
 fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
-    match value.as_deref() {
-        Some(v) if !v.trim().is_empty() => Ok(v),
-        _ => Err(config_refusal(format!("settings.{key}: required"))),
-    }
+    required_in("settings", value, key)
 }
 
 fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
@@ -479,15 +474,7 @@ impl Binding {
                 )));
             }
         }
-        let max_response = match settings.max_response_bytes {
-            None => DEFAULT_MAX_RESPONSE,
-            Some(n) if MAX_RESPONSE_RANGE.contains(&n) => n,
-            Some(_) => {
-                return Err(config_refusal(
-                    "settings.max_response_bytes: must be from 1024 to 1048576",
-                ));
-            }
-        };
+        let max_response = max_response_bytes("settings", settings.max_response_bytes)?;
         let credential = || match bag.credential {
             Some(c) => Ok(SecretHandle(c.secret)),
             None => Err(config_refusal(format!(

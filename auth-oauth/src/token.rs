@@ -16,7 +16,7 @@ use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
 use crate::errors;
 use crate::form::Form;
-use crate::io::{credential_text, Io, TokenCall, TokenReply};
+use crate::io::{Io, TokenCall, TokenReply};
 
 /// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
 /// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
@@ -54,12 +54,6 @@ impl Rejected {
             .with_error(errors::MINT_FAILED),
             Rejected::Fail(fail) => fail,
         }
-    }
-}
-
-impl From<Fail> for Rejected {
-    fn from(fail: Fail) -> Self {
-        Rejected::Fail(fail)
     }
 }
 
@@ -130,9 +124,9 @@ fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
 fn oauth_error(body: &[u8]) -> Option<String> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded).ok()?;
-    let code = field_text(fields.error)?;
-    let code = credential_text(&code);
-    plain_word(code).then(|| code.to_owned())
+    with_field_text(fields.error, |code| {
+        plain_word(code).then(|| code.to_owned())
+    })?
 }
 
 /// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text.
@@ -158,7 +152,8 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         )
         .with_error(errors::MINT_FAILED)
     })?;
-    let access = match field_text(fields.access) {
+    let guarded = |text: &str| SecureVec::from(text.as_bytes());
+    let access = match with_field_text(fields.access, guarded) {
         Some(a) if !a.is_empty() => a,
         _ => {
             return Err(Fail::failed_because(
@@ -175,27 +170,21 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         )
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
-    if let Some(kind) = field_text(fields.kind) {
-        if !credential_text(&kind).eq_ignore_ascii_case("bearer") {
-            return Err(Fail::failed_because(
-                failed::F_PROTOCOL,
-                "the token endpoint answered a token_type that is not bearer",
-            )
-            .with_error(errors::MINT_FAILED));
-        }
+    if with_field_text(fields.kind, |kind| kind.eq_ignore_ascii_case("bearer")) == Some(false) {
+        return Err(Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the token endpoint answered a token_type that is not bearer",
+        )
+        .with_error(errors::MINT_FAILED));
     }
     Ok(Token {
         access,
         expires_in: fields
             .expires
             .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
-        refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
-        scope: field_text(fields.scope)
-            .filter(|t| !t.is_empty())
-            .map(|text| credential_text(&text).to_owned()),
-        issued_token_type: field_text(fields.issued)
-            .filter(|t| !t.is_empty())
-            .map(|text| credential_text(&text).to_owned()),
+        refresh: with_field_text(fields.refresh, guarded).filter(|t| !t.is_empty()),
+        scope: with_field_text(fields.scope, str::to_owned).filter(|t| !t.is_empty()),
+        issued_token_type: with_field_text(fields.issued, str::to_owned).filter(|t| !t.is_empty()),
     })
 }
 
@@ -203,19 +192,17 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
 /// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
 /// (`None`, which the caller states as 0).
 fn expires_in_s(value: BorrowedRaw<'_>) -> Option<u64> {
-    let decoded;
-    let text = match value.kind() {
-        JsonType::Number => value.as_json(),
-        JsonType::String => {
-            decoded = field_text(Some(value))?;
-            credential_text(&decoded).trim()
+    fn seconds(text: &str) -> Option<u64> {
+        if let Ok(n) = text.parse::<u64>() {
+            return Some(n);
         }
-        _ => return None,
-    };
-    if let Ok(n) = text.parse::<u64>() {
-        return Some(n);
+        text.parse::<f64>().ok().and_then(float_secs)
     }
-    text.parse::<f64>().ok().and_then(float_secs)
+    match value.kind() {
+        JsonType::Number => seconds(value.as_json()),
+        JsonType::String => with_field_text(Some(value), |text| seconds(text.trim()))?,
+        _ => None,
+    }
 }
 
 /// Original raw members selected by their first decoded key, including a null/wrong-shaped value.
@@ -284,7 +271,7 @@ fn response_fields<'a>(
 }
 
 /// An unescaped string already holds its validated bytes. Decode escapes in a guarded arena.
-fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
+fn with_field_text<T>(field: Option<BorrowedRaw<'_>>, read: impl FnOnce(&str) -> T) -> Option<T> {
     let field = field?;
     if field.kind() != JsonType::String {
         return None;
@@ -292,12 +279,12 @@ fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     let raw = field.as_json();
     let contents = raw.strip_prefix('"')?.strip_suffix('"')?;
     if !contents.contains('\\') {
-        return Some(SecureVec::from(contents.as_bytes()));
+        return Some(read(contents));
     }
     let raw = raw.as_bytes();
     let mut decoded = SecureVec::zeroed(raw.len());
     let text: &str = sonic_rs::from_slice_borrowed(raw, &mut decoded).ok()?;
-    Some(SecureVec::from(text.as_bytes()))
+    Some(read(text))
 }
 
 fn float_secs(f: f64) -> Option<u64> {
@@ -305,8 +292,7 @@ fn float_secs(f: f64) -> Option<u64> {
 }
 
 /// A `Retry-After` `delay-seconds` value (RFC 9110 section 10.2.3).
-fn retry_after_s(value: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(value).ok()?.trim();
+fn retry_after_s(text: &str) -> Option<u64> {
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }
@@ -315,17 +301,14 @@ fn retry_after_s(value: &[u8]) -> Option<u64> {
 
 /// A `Retry-After` header as seconds from `now_s`: seconds as stated, or the IMF-fixdate's distance from now.
 pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
-    if let Some(secs) = retry_after_s(value) {
-        return Some(secs);
-    }
     let text = std::str::from_utf8(value).ok()?.trim();
-    http_date(text).map(|at| at.saturating_sub(now_s))
+    retry_after_s(text).or_else(|| http_date(text).map(|at| at.saturating_sub(now_s)))
 }
 
 /// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
 fn http_date(text: &str) -> Option<u64> {
     let mut parts = text.split_whitespace();
-    let _weekday = parts.next()?;
+    parts.next()?; // weekday
     let day: u64 = parts.next()?.parse().ok()?;
     let month = match parts.next()? {
         "Jan" => 1,
