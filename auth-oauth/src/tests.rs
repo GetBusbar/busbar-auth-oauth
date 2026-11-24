@@ -1384,7 +1384,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         let verifier = b64url(&drawn);
         assert_eq!(verifier.len(), 43);
         let challenge = b64url(&sha256(verifier.as_bytes()));
-        assert_ne!(challenge, "challenge-from-core");
         assert_eq!(
             url,
             format!(
@@ -1403,7 +1402,7 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         );
         assert_eq!(io.posts().len(), index, "BEGIN calls no endpoint");
 
-        // COMPLETE over the STATE core sealed, while core still sends a different (retired) L_CODE_VERIFIER.
+        // COMPLETE over the STATE core sealed: the verifier comes only from STATE.
         let input = complete_input("code=the-code&state=state-key", sealed);
         block_on(connect::login(
             &io,
@@ -1420,7 +1419,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         );
         let sent = form::query_value(body, "code_verifier").unwrap();
         assert_eq!(sent, verifier);
-        assert_ne!(sent, "verifier-from-core");
         let (_, query) = url.split_once('?').unwrap();
         assert_eq!(
             form::query_value(query, "code_challenge").unwrap(),
@@ -2506,4 +2504,111 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
             .and_then(|v| v.as_str()),
         Some("jwt-bearer")
     );
+}
+
+#[test]
+fn open_refuses_a_service_accounts_own_plaintext_token_uri_off_loopback() {
+    let with_uri = |uri: &str| {
+        SERVICE_ACCOUNT.replace(
+            r#""client_email":"#,
+            &format!(r#""token_uri":"{uri}","client_email":"#),
+        )
+    };
+    for uri in ["http://idp.example/token", "http://10.0.0.5:8080/token"] {
+        let io = Script::new(1, &with_uri(uri));
+        let fail = fail_of(open_with(&io, JWT));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{uri}"
+        );
+        assert_eq!(
+            fail.text(),
+            "credential: token_uri must use https: plaintext http is allowed only toward loopback",
+            "{uri}"
+        );
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+    }
+    for uri in [
+        "http://127.0.0.1/token",
+        "http://localhost:8080/token",
+        "https://idp.example/token",
+    ] {
+        let io = Script::new(1, &with_uri(uri));
+        open_with(&io, JWT).unwrap_or_else(|f| panic!("{uri}: {}", f.text()));
+    }
+}
+
+#[test]
+fn complete_says_an_undecodable_code_is_unreadable_and_an_absent_one_is_missing() {
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "");
+    let run = |query: &str| {
+        fail_of(block_on(connect::login(
+            &io,
+            b.connection().unwrap(),
+            login_in(kind::LOGIN_COMPLETE, &complete_input(query, STATE)),
+        )))
+    };
+    let unreadable = run("code=%FF%FE&state=k");
+    assert_eq!(unreadable.code(), refused::R_INVALID);
+    assert_eq!(
+        unreadable.text(),
+        "the authorization response carries an unreadable code"
+    );
+    for query in ["state=k", "code=&state=k"] {
+        let absent = run(query);
+        assert_eq!(absent.code(), refused::R_INVALID, "{query}");
+        assert_eq!(
+            absent.text(),
+            "the authorization response carries no code",
+            "{query}"
+        );
+    }
+    assert!(io.posts().is_empty());
+}
+
+#[test]
+fn complete_refuses_a_repeated_empty_or_unreadable_issuer_as_a_security_check() {
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "");
+    for query in [
+        "code=c&iss=a&iss=a",
+        "code=c&iss=%zz",
+        "code=c&iss=",
+        "code=c&iss=https%3A%2F%2Fas.example&iss=https%3A%2F%2Fas.example",
+    ] {
+        let fail = fail_of(block_on(connect::login(
+            &io,
+            b.connection().unwrap(),
+            login_in(kind::LOGIN_COMPLETE, &complete_input(query, STATE)),
+        )));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, kind::SECURITY_CHECK),
+            "{query}"
+        );
+    }
+    assert!(io.posts().is_empty());
+}
+
+#[test]
+fn begin_with_a_blank_scope_falls_back_to_the_configured_scopes() {
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "").draw([1; 32]);
+    let blank = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+        (atag::L_SCOPE, "  "),
+    ]);
+    let LoginAnswer::Redirect { url, .. } = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &blank),
+    ))
+    .unwrap() else {
+        panic!("redirect");
+    };
+    assert!(url.contains("&scope=a%20b&"), "{url}");
 }

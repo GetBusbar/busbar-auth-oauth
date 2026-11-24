@@ -262,8 +262,10 @@ impl Jwk {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JwkSet {
     pub keys: Vec<Jwk>,
-    /// Identifiers of recognized public keys reserved for encryption.
-    encryption_kids: Vec<String>,
+    /// Identifiers of the skipped entries: recognized public keys reserved for encryption, and entries this
+    /// verifier cannot use. A refetch does not make either a key that verifies, so a token naming one is refused,
+    /// never answered KEYS_STALE.
+    skipped_kids: Vec<String>,
     /// Entries skipped as not usable signing keys (RFC 7517 section 5: a consumer ignores keys it cannot use).
     pub skipped: usize,
 }
@@ -291,12 +293,11 @@ impl JwkSet {
                 continue;
             }
             set.skipped += 1;
-            if is_public_encryption_key(entry) {
-                if let Some(kid) = entry.get("kid").and_then(|v| v.as_str()) {
-                    set.encryption_kids.push(kid.to_owned());
-                }
-            } else {
+            if !is_public_encryption_key(entry) {
                 unreadable = true;
+            }
+            if let Some(kid) = entry.get("kid").and_then(|v| v.as_str()) {
+                set.skipped_kids.push(kid.to_owned());
             }
         }
         if set.keys.is_empty() && unreadable {
@@ -305,10 +306,10 @@ impl JwkSet {
         Ok(set)
     }
 
-    /// Whether the fetched set already identifies this signing or recognized encryption key.
+    /// Whether the fetched set already names this key id: a signing key, or an entry it skipped.
     pub(crate) fn contains_kid(&self, kid: &str) -> bool {
         self.keys.iter().any(|key| key.kid.as_deref() == Some(kid))
-            || self.encryption_kids.iter().any(|id| id == kid)
+            || self.skipped_kids.iter().any(|id| id == kid)
     }
 
     /// The keys that fit `alg` and match `kid` when a key ID is given.

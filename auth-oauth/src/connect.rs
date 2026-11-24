@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `caller-connection`
+//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for a `caller-connection`
 //! instance, a public PKCE client.
 //!
 //! BEGIN mints the PKCE pair (RFC 7636): 32 bytes from the host DRBG (`random`) are the `code_verifier`, base64url
@@ -264,7 +264,7 @@ impl LoginAnswer {
     }
 }
 
-/// One login step of an `caller-connection` instance.
+/// One login step of a `caller-connection` instance.
 pub(crate) async fn login<I: Io>(
     io: &I,
     conn: &Connection,
@@ -428,7 +428,16 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
     }
     let code = form::query_secret(query, "code")
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| missing("the authorization response carries no code"))?;
+        .ok_or_else(|| {
+            // A code that is present but does not decode to text is unreadable, not missing.
+            missing(
+                if form::query_field(query, "code").is_some_and(|c| !c.is_empty()) {
+                    "the authorization response carries an unreadable code"
+                } else {
+                    "the authorization response carries no code"
+                },
+            )
+        })?;
     Ok(Form::new()
         .pair("grant_type", "authorization_code")
         .pair("code", credential_text(&code))

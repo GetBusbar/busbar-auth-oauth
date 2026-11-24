@@ -15,14 +15,17 @@ use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use busbar_plugin_abi::auth::{self as kind, tag as atag, ReplayRec};
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
+use busbar_plugin_abi::need::need::NeedErr;
 use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Records, Reply};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::types::{Bytes, Pair, Status, Str};
 
-use super::{b64url, fail_of, sha256};
+use super::{b64url, block_on, fail_of, sha256};
 use crate::access::{self, Live, Request, Resource, Verdict};
 use crate::config::{AccessCfg, Instance};
+use crate::io::{KeysIo, TokenReply};
 use crate::jwks::JwkSet;
 use crate::migrate;
 
@@ -782,5 +785,260 @@ fn the_verifier_config_is_its_own_shape() {
             (Status::REFUSED, refused::R_CONFIG),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn a_signing_entry_the_verifier_cannot_use_is_a_known_kid_and_a_token_naming_it_is_refused() {
+    let issuer = Signer::new();
+    let (x, y) = issuer.xy();
+    let body = format!(
+        r#"{{"keys":[
+        {{"kty":"EC","crv":"P-256","kid":"as-1","use":"sig","alg":"ES256","x":"{x}","y":"{y}"}},
+        {{"kty":"EC","crv":"P-256","kid":"big","use":"sig","alg":"RS256","x":"{x}","y":"{y}"}}
+    ]}}"#
+    );
+    let set = JwkSet::parse(body.as_bytes()).unwrap();
+    assert_eq!(set.keys.len(), 1);
+    assert_eq!(set.skipped, 1);
+    assert!(set.contains_kid("big"));
+    assert!(set.contains_kid("as-1"));
+    assert!(!set.contains_kid("other"));
+
+    let resource = verifier(&issuer);
+    resource.hold_keys(set);
+    let named = |kid: &str| {
+        issuer.jws(
+            &format!(r#"{{"typ":"at+jwt","alg":"ES256","kid":"{kid}"}}"#),
+            &format!(
+                r#"{{"iss":"{ISSUER}","sub":"u","aud":"a","exp":{}}}"#,
+                NOW + 60
+            ),
+        )
+    };
+    let big = named("big");
+    refused_bad(judge(
+        &resource,
+        &[("authorization", format!("Bearer {big}"))],
+    ));
+    let unknown = named("unknown");
+    assert_eq!(
+        judge(&resource, &[("authorization", format!("Bearer {unknown}"))]),
+        Verdict::KeysStale
+    );
+}
+
+/// One authorization header line holding raw bytes, as `judge_result` builds them from text.
+fn judge_lines(resource: &Resource, lines: &[Vec<u8>]) -> Verdict {
+    let headers: Vec<_> = lines
+        .iter()
+        .map(|value| Pair {
+            name: Str::new("authorization"),
+            value: Bytes::new(value.as_slice()),
+        })
+        .collect();
+    resource.judge(&TestCrypto, &request(&headers)).unwrap()
+}
+
+#[test]
+fn a_bearer_line_with_a_non_text_byte_counts_toward_more_than_one() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    let token = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
+    let good = format!("Bearer {token}").into_bytes();
+    let odd = b"Bearer abc\x80def".to_vec();
+    for lines in [
+        [good.clone(), odd.clone()],
+        [odd.clone(), good.clone()],
+        [odd.clone(), odd.clone()],
+    ] {
+        let why = refused_bad(judge_lines(&resource, &lines));
+        assert!(why.contains("more than one"), "{why}");
+    }
+    // Alone it is no credential this verifier reads.
+    assert!(matches!(
+        judge_lines(&resource, &[odd]),
+        Verdict::NotMine(_)
+    ));
+    live(judge_lines(&resource, &[good]));
+}
+
+/// A key set fetch double: the replies in order.
+struct Fetches(std::sync::Mutex<std::collections::VecDeque<Result<TokenReply, NeedErr>>>);
+
+impl Fetches {
+    fn answering(status: u16, body: &str) -> Fetches {
+        Fetches(std::sync::Mutex::new(
+            [Ok(TokenReply {
+                status,
+                headers: Vec::new(),
+                body: SecureVec::from(body.as_bytes()),
+            })]
+            .into(),
+        ))
+    }
+}
+
+impl KeysIo for Fetches {
+    async fn get(&self, _url: &str, _max_body: u64) -> Result<TokenReply, NeedErr> {
+        self.0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the refresh made a fetch the double did not expect")
+    }
+}
+
+#[test]
+fn a_failed_key_set_refresh_keeps_the_set_already_held() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    let token = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
+    let headers = [("authorization", format!("Bearer {token}"))];
+    live(judge(&resource, &headers));
+    for (status, body, code) in [
+        (503, r#"{"keys":[]}"#, failed::F_UPSTREAM),
+        (404, "not found", failed::F_UPSTREAM),
+        (200, "not a key set", failed::F_PROTOCOL),
+        (200, r#"{"nokeys":[]}"#, failed::F_PROTOCOL),
+    ] {
+        let fail = fail_of(block_on(
+            resource.refresh_keys(&Fetches::answering(status, body)),
+        ));
+        assert_eq!((fail.status(), fail.code()), (Status::FAILED, code));
+        live(judge(&resource, &headers));
+    }
+}
+
+/// A DPoP proof by `client` over `token` with `jti_member` (a JSON member with its comma, or nothing) and `iat`.
+fn proof_with(client: &Signer, token: &str, jti_member: &str, iat: u64) -> String {
+    let ath = b64url(&sha256(token.as_bytes()));
+    client.jws(
+        &format!(
+            r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{}}}"#,
+            client.jwk()
+        ),
+        &format!(
+            r#"{{{jti_member}"htm":"GET","htu":"https://rs.example/api/items","iat":{iat},"ath":"{ath}"}}"#
+        ),
+    )
+}
+
+#[test]
+fn a_dpop_proof_needs_a_bounded_jti_and_an_iat_inside_the_window() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let token = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let judge_proof = |jti_member: &str, iat: u64| {
+        judge(
+            &resource,
+            &[
+                ("authorization", format!("DPoP {token}")),
+                ("dpop", proof_with(&client, &token, jti_member, iat)),
+            ],
+        )
+    };
+    let long = format!(r#""jti":"{}","#, "j".repeat(129));
+    for jti_member in [String::new(), r#""jti":"","#.to_owned(), long] {
+        let why = refused_bad(judge_proof(&jti_member, NOW));
+        assert!(why.contains("jti"), "{why}");
+    }
+    let edge = format!(r#""jti":"{}","#, "j".repeat(128));
+    live(judge_proof(&edge, NOW));
+    for iat in [NOW - 301, NOW + 61] {
+        let why = refused_bad(judge_proof(r#""jti":"p-1","#, iat));
+        assert!(why.contains("iat"), "{iat}: {why}");
+    }
+    for iat in [NOW - 300, NOW + 60] {
+        live(judge_proof(r#""jti":"p-1","#, iat));
+    }
+}
+
+#[test]
+fn access_token_header_and_claim_refusals() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    let plain = r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1"}"#;
+    let claims = |members: &str| format!(r#"{{"iss":"{ISSUER}","aud":"a"{members}}}"#);
+    let exp = format!(r#","exp":{}"#, NOW + 600);
+    let refusals = [
+        (
+            r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1","crit":["exp"]}"#,
+            claims(&format!(r#","sub":"u"{exp}"#)),
+            "critical",
+        ),
+        (
+            r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1","b64":false}"#,
+            claims(&format!(r#","sub":"u"{exp}"#)),
+            "b64",
+        ),
+        (
+            plain,
+            claims(&format!(r#","sub":"u"{exp},"nbf":{}"#, NOW + 61)),
+            "nbf",
+        ),
+        (plain, claims(r#","sub":"u""#), "exp"),
+        (plain, claims(&exp), "subject"),
+        (plain, claims(&format!(r#","sub":""{exp}"#)), "subject"),
+    ];
+    for (header, payload, words) in refusals {
+        let token = issuer.jws(header, &payload);
+        let why = refused_bad(judge(
+            &resource,
+            &[("authorization", format!("Bearer {token}"))],
+        ));
+        assert!(why.contains(words), "{words}: {why}");
+    }
+    let token = issuer.jws(
+        plain,
+        &claims(&format!(r#","sub":"u"{exp},"nbf":{}"#, NOW + 60)),
+    );
+    live(judge(
+        &resource,
+        &[("authorization", format!("Bearer {token}"))],
+    ));
+}
+
+#[test]
+fn a_key_less_token_with_no_key_set_held_yet_fails_unavailable() {
+    let issuer = Signer::new();
+    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
+        panic!("a verifier");
+    };
+    let resource = Resource::new(cfg);
+    let token = issuer.jws(
+        r#"{"typ":"at+jwt","alg":"ES256"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"u","aud":"a","exp":{}}}"#,
+            NOW + 600
+        ),
+    );
+    let fail = fail_of(judge_result(
+        &resource,
+        &[("authorization", format!("Bearer {token}"))],
+    ));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+}
+
+#[test]
+fn an_audience_is_stated_up_to_512_bytes_and_none_beyond() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    for (len, stated) in [(512, true), (513, false)] {
+        let aud = "a".repeat(len);
+        let token = token(&issuer, &format!(r#""{aud}""#), None);
+        let live = live(judge(
+            &resource,
+            &[("authorization", format!("Bearer {token}"))],
+        ));
+        let want = stated.then_some(aud.as_str());
+        assert_eq!(live.audience.as_deref(), want, "{len}");
     }
 }

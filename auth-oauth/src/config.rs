@@ -447,21 +447,32 @@ fn validate_endpoint_setting(url: &str, key: &str) -> Result<(), Fail> {
         return Err(refuse(&format!("must use http or https{}", named())));
     }
     oauth_endpoint(url).map_err(refuse)?;
-    if scheme.eq_ignore_ascii_case("http") {
-        // Require a spelled-out loopback literal or localhost, as the host's plaintext policy does.
-        let host = if let Some(ipv6) = authority.strip_prefix('[') {
-            ipv6.split(']').next().unwrap_or_default()
-        } else {
-            authority.split(':').next().unwrap_or_default()
-        };
-        if !is_loopback(host) {
-            return Err(refuse(&format!(
-                "must use https{}: plaintext http is allowed only toward loopback",
-                named()
-            )));
-        }
+    if plaintext_off_loopback(url) {
+        return Err(refuse(&format!(
+            "must use https{}: plaintext http is allowed only toward loopback",
+            named()
+        )));
     }
     Ok(())
+}
+
+/// Whether `url` is plaintext `http` toward a host that is not a spelled-out loopback literal or localhost, which
+/// the host's plaintext policy refuses. Every token endpoint this plugin dials is held to it.
+pub(crate) fn plaintext_off_loopback(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    !is_loopback(host)
 }
 
 /// Whether `host` (as written in a URL, brackets removed) is loopback: `localhost` or a loopback address literal
@@ -682,7 +693,7 @@ impl Binding {
         })
     }
 
-    /// The connection settings, when this is an `caller-connection` instance.
+    /// The connection settings, when this is a `caller-connection` instance.
     pub(crate) fn connection(&self) -> Option<&Connection> {
         match self {
             Binding::Connection(c) => Some(c),
