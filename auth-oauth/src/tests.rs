@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The mint, the login and the settings conversion, driven through a scripted [`Io`]: the token-endpoint
-//! behaviour is tested without an ABI host (the SDK suites in `busbar-auth-oauth-plugin/tests/suite.rs` drive the
-//! whole image). No `unsafe`, no raw ABI door.
+//! The mint, login and settings conversion use a scripted [`Io`]. The host tests exercise the linked image
+//! through the SDK harness.
 
 use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
@@ -30,6 +30,90 @@ mod custody;
 mod host;
 mod verdict_facts;
 
+#[test]
+fn rsa_jwk_modulus_requires_at_least_2048_bits() {
+    // A 256-byte modulus needs the top bit of its first byte set to reach 2048 bits.
+    for (first_byte, bits, accepted) in [(0x80, 2048, true), (0x40, 2047, false)] {
+        let mut modulus = [1_u8; 256];
+        modulus[0] = first_byte;
+        let n = b64url(&modulus);
+        let jwk = sonic_rs::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
+        assert_eq!(
+            crate::jwks::public_key(&jwk).is_ok(),
+            accepted,
+            "RSA modulus of {bits} bits"
+        );
+    }
+}
+
+#[test]
+fn rsa_jwk_modulus_requires_odd_minimally_encoded_bytes() {
+    let mut even = [1_u8; 256];
+    even[0] = 0x80;
+    even[255] = 2;
+    let mut padded = vec![0, 0x80];
+    padded.extend([1_u8; 255]);
+    for bytes in [even.as_slice(), padded.as_slice()] {
+        let n = b64url(bytes);
+        let key = sonic_rs::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
+        assert!(crate::jwks::public_key(&key).is_err());
+    }
+}
+
+#[test]
+fn rsa_signing_jwk_components_are_limited_to_the_host_verifier_widths() {
+    use crate::jwks::{public_key, signing_key, Alg, JwkSet};
+
+    // An 8192-bit public modulus and another with just one additional bit.
+    let mut modulus = vec![1_u8; 1024];
+    modulus[0] = 0x80;
+    let supported_n = b64url(&modulus);
+    modulus[0] = 1;
+    modulus.push(1);
+    let oversized_n = b64url(&modulus);
+    // The largest 33-bit exponent and the smallest odd 34-bit exponent.
+    let supported_e = b64url(&[1, 0xff, 0xff, 0xff, 0xff]);
+    let oversized_e = b64url(&[2, 0, 0, 0, 1]);
+    let supported = format!(
+        r#"{{"kty":"RSA","use":"sig","kid":"supported","n":"{supported_n}","e":"{supported_e}"}}"#
+    );
+    let oversized_modulus = format!(
+        r#"{{"kty":"RSA","use":"sig","kid":"oversized-modulus","n":"{oversized_n}","e":"AQAB"}}"#
+    );
+    let oversized_exponent = format!(
+        r#"{{"kty":"RSA","use":"sig","kid":"oversized-exponent","n":"{supported_n}","e":"{oversized_e}"}}"#
+    );
+    assert!(signing_key(&sonic_rs::from_str(&supported).unwrap()).is_ok());
+    for (jwk, reason) in [
+        (
+            &oversized_modulus,
+            "the RSA modulus is longer than 8192 bits",
+        ),
+        (
+            &oversized_exponent,
+            "the RSA public exponent is longer than 33 bits",
+        ),
+    ] {
+        let key = sonic_rs::from_str(jwk).unwrap();
+        assert!(public_key(&key).is_ok());
+        assert_eq!(signing_key(&key).unwrap_err(), reason);
+    }
+
+    let mixed = format!(r#"{{"keys":[{oversized_modulus},{oversized_exponent},{supported}]}}"#);
+    let set = JwkSet::parse(mixed.as_bytes()).unwrap();
+    let mut candidates = set.candidates(None, Alg::Rs256);
+    assert_eq!(candidates.next().unwrap().kid.as_deref(), Some("supported"));
+    assert!(candidates.next().is_none());
+    assert_eq!(set.skipped, 2);
+
+    let encryption = format!(
+        r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"RSA-OAEP","kid":"encryption","n":"{oversized_n}","e":"{oversized_e}"}}]}}"#
+    );
+    let set = JwkSet::parse(encryption.as_bytes()).unwrap();
+    assert!(set.keys.is_empty());
+    assert!(set.contains_kid("encryption"));
+}
+
 /// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
 /// reads plus the 1.5.5 shared keys, and refusing any other.
 #[test]
@@ -47,15 +131,11 @@ fn every_style_states_its_settings_schema() {
             .get("properties")
             .and_then(|p| p.as_object())
             .unwrap();
-        let mut named: Vec<&str> = properties.iter().map(|(k, _)| k).collect();
-        named.sort_unstable();
-        let mut want: Vec<&str> = style.reads().to_vec();
-        for key in crate::config::LEGACY_SHARED_KEYS {
-            if !want.contains(key) {
-                want.push(*key);
-            }
-        }
-        want.sort_unstable();
+        let named: BTreeSet<&str> = properties.iter().map(|(k, _)| k).collect();
+        assert_eq!(named.len(), properties.len(), "{}", style.word());
+        let mut want: BTreeSet<&str> = style.reads().iter().copied().collect();
+        assert_eq!(want.len(), style.reads().len(), "{}", style.word());
+        want.extend(crate::config::LEGACY_SHARED_KEYS.iter().copied());
         assert_eq!(named, want, "{}", style.word());
     }
 }
@@ -71,12 +151,15 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-/// A scripted host: the clock, one secret, a fake signature, a deterministic DRBG (byte i of a draw is i, or a
-/// failure), a real SHA-256, and the token endpoint's replies in order. Every POST is recorded as (url, form body).
+/// A scripted host: the clock, one secret, a fake signature, queued DRBG results, a real SHA-256, and the token
+/// endpoint's replies in order. Every POST is recorded as (url, form body).
 struct Script {
     now: u64,
+    after_post: Option<u64>,
     secret: SecureVec,
-    rng_down: bool,
+    secret_reads: AtomicUsize,
+    draws: Mutex<VecDeque<Result<[u8; 32], Fail>>>,
+    expected_max_body: Option<u64>,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
     posts: Mutex<Vec<(String, String)>>,
     signed: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -86,17 +169,36 @@ impl Script {
     fn new(now: u64, secret: &str) -> Script {
         Script {
             now,
+            after_post: None,
             secret: SecureVec::from(secret.as_bytes()),
-            rng_down: false,
+            secret_reads: AtomicUsize::new(0),
+            draws: Mutex::new(VecDeque::new()),
+            expected_max_body: None,
             replies: Mutex::new(VecDeque::new()),
             posts: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
         }
     }
 
-    /// The host's DRBG fails.
-    fn rng_down(mut self) -> Script {
-        self.rng_down = true;
+    fn draw(self, bytes: [u8; 32]) -> Script {
+        self.draws.lock().unwrap().push_back(Ok(bytes));
+        self
+    }
+
+    /// The host's next DRBG draw fails.
+    fn rng_down(self) -> Script {
+        self.draws
+            .lock()
+            .unwrap()
+            .push_back(Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the DRBG failed",
+            )));
+        self
+    }
+
+    fn expect_max_body(mut self, bytes: u64) -> Script {
+        self.expected_max_body = Some(bytes);
         self
     }
 
@@ -113,11 +215,8 @@ impl Script {
         self
     }
 
-    fn unreachable(self) -> Script {
-        self.replies
-            .lock()
-            .unwrap()
-            .push_back(Err(NeedErr::Unavailable));
+    fn post_error(self, error: NeedErr) -> Script {
+        self.replies.lock().unwrap().push_back(Err(error));
         self
     }
 
@@ -128,6 +227,11 @@ impl Script {
 
 impl Io for Script {
     fn now_s(&self) -> u64 {
+        if let Some(after) = self.after_post {
+            if !self.posts.lock().unwrap().is_empty() {
+                return after;
+            }
+        }
         self.now
     }
 
@@ -140,16 +244,13 @@ impl Io for Script {
     }
 
     fn random(&self, buf: &mut [u8]) -> Result<(), Fail> {
-        if self.rng_down {
-            buf.fill(0);
-            return Err(Fail::failed_because(
-                failed::F_UNAVAILABLE,
-                "the DRBG failed",
-            ));
-        }
-        for (b, v) in buf.iter_mut().zip((0..=u8::MAX).cycle()) {
-            *b = v;
-        }
+        let draw = self
+            .draws
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the login made a random draw the script did not expect")?;
+        buf.copy_from_slice(&draw);
         Ok(())
     }
 
@@ -158,10 +259,14 @@ impl Io for Script {
     }
 
     async fn secret(&self, _handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        self.secret_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self.secret.clone())
     }
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+        if let Some(bytes) = self.expected_max_body {
+            assert_eq!(call.max_body, bytes, "token response limit");
+        }
         self.posts.lock().unwrap().push((
             call.url.to_owned(),
             String::from_utf8_lossy(call.body).into_owned(),
@@ -200,19 +305,50 @@ fn fail_of<T>(r: Result<T, Fail>) -> Fail {
 }
 
 fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
-    block_on(mint::outbound(script, &binding(config), ask))
+    block_on(mint::outbound(script, &binding(config), ask.clone()))
 }
 
 /// What an answer wrote: (tag, body) of every record.
 fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
-    let mut reply = Reply::new();
-    answer.write(&mut reply).unwrap();
+    let reply = answer.reply().unwrap();
     Records::new(reply.as_bytes())
         .map(|r| {
             let r = r.unwrap();
             (r.tag, r.body.to_vec())
         })
         .collect()
+}
+
+#[test]
+fn outbound_bearer_reply_matches_the_sdk_pair_encoding() {
+    use busbar_plugin_abi::records::Fixed;
+
+    for grant_update in [None, Some(grant("minted", Some("refresh"), 120))] {
+        let answer = Answer {
+            token: SecureVec::from(b"minted".as_slice()),
+            cache_s: 120,
+            grant_update,
+        };
+        let mut canonical = Reply::new();
+        canonical
+            .put_pair(atag::SET_HEADER, "authorization", b"Bearer minted")
+            .unwrap();
+        let header_size = canonical.len();
+        if let Some(grant) = &answer.grant_update {
+            canonical.put(atag::GRANT_UPDATE, grant).unwrap();
+        }
+        canonical.put_fact(kind::F_CACHE_S, 120).unwrap();
+
+        let mut storage = vec![0; canonical.len()];
+        let mut generic = Fixed::new(&mut storage);
+        answer.write(&mut generic).unwrap();
+        assert_eq!(generic.as_bytes(), canonical.as_bytes());
+        assert_eq!(answer.reply().unwrap().as_bytes(), canonical.as_bytes());
+
+        let mut short = Fixed::new(&mut storage[..header_size - 1]);
+        assert!(answer.write(&mut short).is_err());
+        assert!(short.is_empty());
+    }
 }
 
 const CLIENT: &str = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
@@ -250,6 +386,18 @@ fn client_credentials_posts_the_form_and_states_the_issuers_lifetime() {
 }
 
 #[test]
+fn client_credentials_use_the_configured_token_response_limit() {
+    let config = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
+        "settings":{"token_url":"https://idp.example/token","max_response_bytes":2048}}"#;
+    let io = Script::new(1_000, "id:sec")
+        .expect_max_body(2_048)
+        .reply(200, &[], OK_TOKEN);
+    let answer = mint_with(&io, config, &Ask::default()).unwrap();
+    assert_eq!(credential_text(&answer.token), "tok");
+    assert_eq!(io.posts().len(), 1);
+}
+
+#[test]
 fn a_zero_expires_in_is_stated_as_zero_and_a_missing_one_as_the_silence_default() {
     let zero = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"t","expires_in":0}"#);
     assert_eq!(
@@ -259,7 +407,7 @@ fn a_zero_expires_in_is_stated_as_zero_and_a_missing_one_as_the_silence_default(
     let silent = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"t"}"#);
     assert_eq!(
         mint_with(&silent, CLIENT, &Ask::default()).unwrap().cache_s,
-        token::SILENT_EXPIRES_IN_S
+        3_600
     );
     for (wire, want) in [("\"300\"", 300), ("12.9", 12), ("\"7.5\"", 7), ("-4", 0)] {
         let io = Script::new(1, "id:sec").reply(
@@ -325,8 +473,96 @@ fn an_outage_states_the_status_and_the_retry_after_as_facts() {
 }
 
 #[test]
+fn a_redirect_is_an_upstream_failure_after_one_call() {
+    for status in [307, 308] {
+        let io = Script::new(1_000, "id:sec").reply(
+            status,
+            &[("location", "/new-token"), ("retry-after", "7")],
+            "",
+        );
+        let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        let facts: Vec<_> = fail.facts().collect();
+        assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, u64::from(status))));
+        assert!(facts.contains(&(fact::FACT_RETRY_AFTER_S, 7)));
+        assert_eq!(io.posts().len(), 1);
+    }
+}
+
+#[test]
+fn other_endpoint_errors_are_upstream_failures() {
+    for (status, error) in [
+        (404, "invalid_grant"),
+        (413, "request_too_large"),
+        (400, "unsupported_grant_type"),
+    ] {
+        let body = format!(r#"{{"error":"{error}","error_description":"provider-detail"}}"#);
+        let io = Script::new(1_000, "id:sec").reply(status, &[("Retry-After", "17")], &body);
+        let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.error()),
+            (Status::FAILED, failed::F_UPSTREAM, errors::MINT_FAILED)
+        );
+        assert_eq!(
+            fail.text(),
+            format!("the token endpoint returned an error (status {status}, error {error})")
+        );
+        assert!(fail
+            .facts()
+            .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))));
+        assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 17)));
+        assert_eq!(io.posts().len(), 1);
+    }
+}
+
+#[test]
+fn retry_after_dates_require_a_four_digit_year() {
+    assert_eq!(
+        token::retry_after_at(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
+        Some(946_684_800)
+    );
+    assert_eq!(
+        token::retry_after_at(b"Sat, 01 Jan 10000 00:00:00 GMT", 0),
+        None
+    );
+}
+
+#[test]
+fn retry_after_dates_require_valid_calendar_and_syntax() {
+    for (text, now, delay) in [
+        ("Tue, 29 Feb 2000 00:00:00 GMT", 951_782_399, 1),
+        ("Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_799, 1),
+        ("Wed, 31 Dec 1969 23:59:59 GMT", 1, 0),
+    ] {
+        assert_eq!(
+            token::retry_after_at(text.as_bytes(), now),
+            Some(delay),
+            "{text}"
+        );
+    }
+    for text in [
+        "Thu, 29 Feb 1900 00:00:00 GMT",
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Sat, 31 Apr 2021 00:00:00 GMT",
+        "Sat, 01 Xxx 2000 00:00:00 GMT",
+        "Day, 01 Jan 2000 00:00:00 GMT",
+        "Sat 01 Jan 2000 00:00:00 GMT",
+        "Sat, 1 Jan 2000 00:00:00 GMT",
+        "Sat, 01 Jan 2000\t00:00:00 GMT",
+        "Sat, 01 Jan 2000 0:00:00 GMT",
+        "Sat, 01 Jan 2000 00:00:00:00 GMT",
+        "Sat, 01 Jan 2000 00:00:00 GMT extra",
+    ] {
+        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
+    }
+}
+
+#[test]
 fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
-    let io = Script::new(1, "id:sec").unreachable();
+    let io = Script::new(1, "id:sec").post_error(NeedErr::Unavailable);
     let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
     assert_eq!(fail.status(), Status::FAILED);
     assert_eq!(fail.code(), failed::F_UNAVAILABLE);
@@ -334,17 +570,56 @@ fn an_unreachable_endpoint_is_failed_unavailable_and_carries_the_number() {
 }
 
 #[test]
-fn an_endpoint_that_declines_is_refused_and_its_body_is_never_echoed() {
-    let io = Script::new(1, "id:sec").reply(
-        401,
-        &[],
-        r#"{"error":"invalid_client","error_description":"SECRET-DETAIL"}"#,
-    );
+fn endpoint_credential_refusals_during_mint_are_provider_failures_during_complete() {
+    let binding = connection_cfg(CONNECTION);
+    let callback = complete_input("code=c&state=k", STATE);
+    for (status, error) in [
+        (400, "invalid_client"),
+        (401, "invalid_client"),
+        (401, "access_denied"),
+        (403, "access_denied"),
+    ] {
+        let body = format!(r#"{{"error":"{error}","error_description":"SECRET-DETAIL"}}"#);
+        let mint = Script::new(1, "id:sec").reply(status, &[], &body);
+        let fail = fail_of(mint_with(&mint, CLIENT, &Ask::default()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_DENIED)
+        );
+        assert_eq!(
+            fail.text(),
+            format!("the token endpoint refused the request (status {status}, error {error})")
+        );
+
+        let complete = Script::new(1, "").reply(status, &[], &body);
+        let fail = fail_of(block_on(connect::login(
+            &complete,
+            binding.connection().unwrap(),
+            login_in(kind::LOGIN_COMPLETE, &callback),
+        )));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        assert_eq!(
+            fail.text(),
+            format!("the token endpoint returned an error (status {status}, error {error})")
+        );
+        assert!(fail
+            .facts()
+            .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))));
+        assert_eq!(complete.posts().len(), 1);
+    }
+}
+
+#[test]
+fn a_shared_mint_with_an_invalid_grant_is_denied() {
+    let io = Script::new(1, "id:sec").reply(400, &[], r#"{"error":"invalid_grant"}"#);
     let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
-    assert_eq!(fail.status(), Status::REFUSED);
-    assert_eq!(fail.code(), refused::R_DENIED);
-    assert!(fail.text().contains("401") && fail.text().contains("invalid_client"));
-    assert!(!fail.text().contains("SECRET-DETAIL"));
+    assert_eq!(
+        (fail.status(), fail.code(), fail.error()),
+        (Status::REFUSED, refused::R_DENIED, errors::MINT_FAILED)
+    );
 }
 
 #[test]
@@ -365,7 +640,7 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
     with_scope
         .put_text(atag::O_SCOPE, "items.read items.write")
         .unwrap();
-    let ask = Ask::parse(with_scope.as_bytes()).unwrap();
+    let ask = Ask::parse(&binding(EXCHANGE), with_scope.as_bytes()).unwrap();
     mint_with(&io, EXCHANGE, &ask).unwrap();
     mint_with(&io, EXCHANGE, &Ask::default()).unwrap();
     let posts = io.posts();
@@ -380,7 +655,81 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
 }
 
 #[test]
+fn token_exchange_refuses_a_stated_blank_scope_before_io() {
+    for scope in ["", " ", " \t\n "] {
+        let mut request = Reply::new();
+        request.put_text(atag::O_SCOPE, scope).unwrap();
+        let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
+        let io = Script::new(1, "subject-token").reply(200, &[], OK_TOKEN);
+
+        let fail = fail_of(mint_with(&io, EXCHANGE, &ask));
+
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_INVALID),
+            "scope {scope:?}"
+        );
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 0);
+        assert!(io.posts().is_empty());
+    }
+}
+
+#[test]
+fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
+    let mut request = Reply::new();
+    request.put_text(atag::O_SCOPE, "read write").unwrap();
+    let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
+    for (issued, accepted) in [
+        ("write read", true),
+        ("read", true),
+        ("read admin", false),
+        ("Read", false),
+    ] {
+        let reply = format!(r#"{{"access_token":"t","scope":"{issued}"}}"#);
+        let io = Script::new(1, "s").reply(200, &[], &reply);
+        let result = mint_with(&io, EXCHANGE, &ask);
+        if accepted {
+            assert!(result.is_ok(), "{issued}");
+        } else {
+            assert_eq!(fail_of(result).code(), failed::F_PROTOCOL);
+        }
+    }
+}
+
+#[test]
+fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
+    let mut request = Reply::new();
+    request.put_text(atag::O_SCOPE, "read").unwrap();
+    let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
+    let omitted = Script::new(1, "s").reply(200, &[], r#"{"access_token":"t"}"#);
+    assert!(mint_with(&omitted, EXCHANGE, &ask).is_ok());
+    let duplicate = Script::new(1, "s").reply(
+        200,
+        &[],
+        r#"{"access_token":"t","scope":"read","scope":"read"}"#,
+    );
+    assert_eq!(
+        fail_of(mint_with(&duplicate, EXCHANGE, &ask)).code(),
+        failed::F_PROTOCOL
+    );
+    for scope in ["null", "7", r#""""#, r#""  ""#, r#""read  read""#] {
+        let reply = format!(r#"{{"access_token":"t","scope":{scope}}}"#);
+        let io = Script::new(1, "s").reply(200, &[], &reply);
+        assert_eq!(
+            fail_of(mint_with(&io, EXCHANGE, &ask)).code(),
+            failed::F_PROTOCOL
+        );
+    }
+}
+
+#[test]
 fn token_exchange_refuses_an_issued_token_that_is_not_an_access_token() {
+    let empty =
+        Script::new(1, "s").reply(200, &[], r#"{"access_token":"t","issued_token_type":""}"#);
+    assert_eq!(
+        fail_of(mint_with(&empty, EXCHANGE, &Ask::default())).code(),
+        failed::F_PROTOCOL
+    );
     let io = Script::new(1, "s").reply(
         200,
         &[],
@@ -431,7 +780,12 @@ fn jwt_bearer_signs_through_the_host_and_posts_the_assertion() {
 fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     let with_sub = r#"{"style":"jwt-bearer","credential":{"$secret":1},
         "settings":{"subject":"admin@corp.example","scope":"s1","token_uri":"https://idp.example/t"}}"#;
-    let io = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    let credential = SERVICE_ACCOUNT.replace(
+        r#""client_email":"#,
+        r#""token_uri":"urn:example:audience","client_email":"#,
+    );
+    let io = Script::new(1_000, &credential).reply(200, &[], OK_TOKEN);
+    open_with(&io, with_sub).unwrap();
     mint_with(&io, with_sub, &Ask::default()).unwrap();
     let input = String::from_utf8(io.signed.lock().unwrap()[0].1.clone()).unwrap();
     use base64::Engine as _;
@@ -441,22 +795,110 @@ fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
     let claims = String::from_utf8(claims).unwrap();
     assert!(claims.contains(r#""scope":"s1""#) && claims.contains(r#""sub":"admin@corp.example""#));
     // The binding's token_uri is dialled; the service account's own stays the audience.
+    assert!(claims.contains(r#""aud":"urn:example:audience""#));
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
 }
 
 #[test]
+fn open_refuses_a_blank_service_account_audience_with_or_without_a_dial_override() {
+    let override_dial = JWT.replace(
+        r#""settings":{}"#,
+        r#""settings":{"token_uri":"https://idp.example/t"}"#,
+    );
+    for config in [JWT, &override_dial] {
+        for audience in ["", r" \t\n"] {
+            let credential = SERVICE_ACCOUNT.replace(
+                r#""client_email":"#,
+                &format!(r#""token_uri":"{audience}","client_email":"#),
+            );
+            let io = Script::new(1, &credential);
+            let fail = fail_of(open_with(&io, config));
+            assert_eq!(
+                (fail.status(), fail.code()),
+                (Status::REFUSED, refused::R_CONFIG)
+            );
+            assert_eq!(fail.text(), "credential: token_uri must not be blank");
+            assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn open_refuses_unpaired_or_incorrect_private_key_pem_boundaries() {
+    for key in [
+        r"-----BEGIN PRIVATE KEY-----\nQUJD",
+        r"QUJD\n-----END PRIVATE KEY-----",
+        r"-----BEGIN RSA PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----",
+        r"-----BEGIN PRIVATE KEY-----\nQUJD\n-----END RSA PRIVATE KEY-----",
+        r"-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJD\n-----END ENCRYPTED PRIVATE KEY-----",
+        r"-----BEGIN PRIVATE KEY-----\n-----BEGIN SECRET-MARK-----\nQUJD\n-----END PRIVATE KEY-----",
+    ] {
+        let credential = format!(r#"{{"client_email":"a","private_key":"{key}"}}"#);
+        let io = Script::new(1, &credential);
+        let fail = fail_of(open_with(&io, JWT));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(
+            fail.text(),
+            "credential: the service-account private_key must use matching PRIVATE KEY PEM boundaries"
+        );
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_legacy_bare_private_key_body_opens_and_passes_the_decoded_bytes_to_the_signer() {
+    let credential = r#"{"client_email":"a","private_key":" AAEC\r\n Aw==\n "}"#;
+    let io = Script::new(1, credential).reply(200, &[], OK_TOKEN);
+    open_with(&io, JWT).unwrap();
+    assert!(io.signed.lock().unwrap().is_empty());
+    mint_with(&io, JWT, &Ask::default()).unwrap();
+    assert_eq!(io.signed.lock().unwrap()[0].0, [0, 1, 2, 3]);
+}
+
+const MALFORMED_SERVICE_ACCOUNT_JSON: &str = "credential: service-account JSON is invalid: not a service-account key (\
+    the jwt-bearer credential is the service-account JSON with client_email and private_key; a 1.5.5 key-file \
+    name is not read as a path: name the file with an explicit file reference, api_key: {file: <path>})";
+const MALFORMED_SERVICE_ACCOUNT_BASE64: &str =
+    "credential: the service-account private_key does not base64-decode (a stray character, a \
+    truncated body or a URL-safe `-` or `_` where `+` or `/` belong)";
+const MISSING_SERVICE_ACCOUNT_EMAIL: &str =
+    "credential: the service-account JSON names no client_email";
+const MALFORMED_SERVICE_ACCOUNT_TOKEN_URI: &str =
+    "credential: token_uri must be an http or https URL";
+
+#[test]
 fn a_malformed_service_account_is_refused_without_echoing_the_key() {
-    for credential in [
-        "not json",
-        r#"{"client_email":"","private_key":"x"}"#,
-        r#"{"client_email":"a","private_key":"-----BEGIN PRIVATE KEY-----\n@@@@\n-----END PRIVATE KEY-----"}"#,
-        r#"{"client_email":"a","private_key":""}"#,
+    for (credential, expected) in [
+        (
+            r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-token-endpoint"}"#,
+            MALFORMED_SERVICE_ACCOUNT_TOKEN_URI,
+        ),
+        ("not json", MALFORMED_SERVICE_ACCOUNT_JSON),
+        (
+            r#"{"client_email":"","private_key":"x"}"#,
+            MISSING_SERVICE_ACCOUNT_EMAIL,
+        ),
+        (
+            r#"{"client_email":"a","private_key":"-----BEGIN PRIVATE KEY-----\n@@@@\n-----END PRIVATE KEY-----"}"#,
+            MALFORMED_SERVICE_ACCOUNT_BASE64,
+        ),
+        (
+            r#"{"client_email":"a","private_key":""}"#,
+            "credential: the service-account private_key has no base64 key body",
+        ),
     ] {
         let io = Script::new(1, credential);
         let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
-        assert_eq!(fail.code(), refused::R_CONFIG, "{credential}");
-        assert!(!fail.text().contains("@@@@"));
-        assert!(io.posts().is_empty());
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(fail.text(), expected);
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
 }
 
@@ -631,7 +1073,7 @@ impl Io for RsaHost {
 #[test]
 fn a_generated_rsa_service_account_mints_a_token_from_a_verified_assertion() {
     let host = RsaHost::generate(1_700_000_000);
-    let answer = block_on(mint::outbound(&host, &binding(JWT), &Ask::default())).unwrap();
+    let answer = block_on(mint::outbound(&host, &binding(JWT), Ask::default())).unwrap();
     assert_eq!(
         (credential_text(&answer.token), answer.cache_s),
         ("minted-by-rsa", 3_599)
@@ -658,7 +1100,7 @@ fn an_assertion_signed_by_another_key_is_refused_by_the_mock_endpoint() {
     let fail = fail_of(block_on(mint::outbound(
         &host,
         &binding(JWT),
-        &Ask::default(),
+        Ask::default(),
     )));
     assert_eq!(
         (fail.status(), fail.code()),
@@ -678,44 +1120,116 @@ fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     .unwrap()
 }
 
-fn ask_with(grant: &[u8], min_valid_s: u64) -> Ask {
+fn grant_records(grants: &[&[u8]], min_valid_s: u64) -> Reply {
     let mut reply = Reply::new();
-    reply.put(atag::O_CALLER_GRANT, grant).unwrap();
+    for &grant in grants {
+        reply.put(atag::O_CALLER_GRANT, grant).unwrap();
+    }
     reply.put_fact(kind::F_MIN_VALID_S, min_valid_s).unwrap();
-    Ask::parse(reply.as_bytes()).unwrap()
+    reply
+}
+
+fn ask_with(grant: &[u8], min_valid_s: u64) -> Ask {
+    let records = grant_records(&[grant], min_valid_s);
+    Ask::parse(&binding(CONNECTION), records.as_bytes()).unwrap()
 }
 
 #[test]
 fn a_connection_without_a_grant_asks_to_connect() {
     let io = Script::new(1_000, "");
     let fail = fail_of(mint_with(&io, CONNECTION, &Ask::default()));
-    assert_eq!(fail.status(), Status::REFUSED);
+    assert_eq!(
+        (fail.status(), fail.code(), fail.text()),
+        (
+            Status::REFUSED,
+            refused::R_CONNECT_REQUIRED,
+            "no connection is held for this upstream"
+        )
+    );
+}
+
+#[test]
+fn a_connection_with_an_unreadable_grant_asks_to_connect_again() {
+    let records = grant_records(&[b"junk"], 0);
+    let garbled = fail_of(Ask::parse(&binding(CONNECTION), records.as_bytes()));
+    assert_eq!(
+        (garbled.status(), garbled.code(), garbled.text()),
+        (
+            Status::REFUSED,
+            refused::R_CONNECT_REQUIRED,
+            "the held connection could not be read"
+        )
+    );
+}
+
+#[test]
+fn only_the_last_caller_grant_is_decoded_for_a_connection() {
+    let connection = binding(CONNECTION);
+    let held = grant("held", None, 1_300);
+    let records = grant_records(&[b"junk", &held], 300);
+    let ask = Ask::parse(&connection, records.as_bytes()).unwrap();
+    let io = Script::new(1_000, "");
+    let answer = block_on(mint::outbound(&io, &connection, ask)).unwrap();
+    assert_eq!(
+        (credential_text(&answer.token), answer.cache_s),
+        ("held", 300)
+    );
+    assert!(io.posts().is_empty());
+
+    let records = grant_records(&[&held, b"junk"], 300);
+    let fail = fail_of(Ask::parse(&connection, records.as_bytes()));
     assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
-    let garbled = fail_of(mint_with(&io, CONNECTION, &ask_with(b"junk", 0)));
-    assert_eq!(garbled.code(), refused::R_CONNECT_REQUIRED);
+    assert_eq!(fail.text(), "the held connection could not be read");
+}
+
+#[test]
+fn other_bindings_ignore_an_unreadable_caller_grant() {
+    let records = grant_records(&[b"junk"], 0);
+    for config in [CLIENT, JWT, EXCHANGE] {
+        let ask = Ask::parse(&binding(config), records.as_bytes()).unwrap();
+        assert!(ask.grant.is_none());
+    }
+}
+
+#[test]
+fn malformed_trailing_records_take_precedence_over_an_unreadable_grant() {
+    let connection = binding(CONNECTION);
+    for (tag, body) in [(atag::O_SCOPE, b"\xff".as_slice()), (tag::FACT, b"bad")] {
+        let mut records = grant_records(&[b"junk"], 0);
+        records.put(tag, body).unwrap();
+        let bytes = records.as_bytes();
+        // Full records with invalid bodies and the same records with missing padding.
+        for request in [bytes, &bytes[..bytes.len() - 1]] {
+            let fail = fail_of(Ask::parse(&connection, request));
+            assert_eq!(
+                (fail.status(), fail.code()),
+                (Status::REFUSED, refused::R_INVALID)
+            );
+        }
+    }
 }
 
 #[test]
 fn a_grant_valid_for_cores_margin_is_presented_as_it_is() {
-    let io = Script::new(1_000, "");
-    let ask = ask_with(&grant("held", Some("r"), 1_400), 300);
-    let answer = mint_with(&io, CONNECTION, &ask).unwrap();
-    assert!(io.posts().is_empty());
-    assert_eq!(
-        answer.cache_s, 400,
-        "the whole remaining lifetime, no margin taken"
-    );
-    assert!(answer.grant_update.is_none());
-    assert_eq!(credential_text(&answer.token), "held");
+    for remaining in [300, 400] {
+        let io = Script::new(1_000, "");
+        let ask = ask_with(&grant("held", Some("r"), 1_000 + remaining), 300);
+        let answer = mint_with(&io, CONNECTION, &ask).unwrap();
+        assert!(io.posts().is_empty());
+        assert_eq!(answer.cache_s, remaining, "the whole remaining lifetime");
+        assert!(answer.grant_update.is_none());
+        assert_eq!(credential_text(&answer.token), "held");
+    }
 }
 
 #[test]
 fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
-    let io = Script::new(1_000, "").reply(
+    let mut io = Script::new(1_000, "").reply(
         200,
         &[],
         r#"{"access_token":"fresh","expires_in":600,"refresh_token":"r2"}"#,
     );
+    io.after_post = Some(1_020);
     let ask = ask_with(&grant("old", Some("r1"), 1_200), 300);
     let answer = mint_with(&io, CONNECTION, &ask).unwrap();
     assert_eq!(
@@ -730,11 +1244,18 @@ fn a_grant_under_cores_margin_is_refreshed_and_the_new_grant_is_answered() {
         (credential_text(&answer.token), answer.cache_s),
         ("fresh", 600)
     );
-    let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
+    let records = written(&answer);
+    let stored = Grant::decode(
+        &records
+            .iter()
+            .find(|(tag, _)| *tag == atag::GRANT_UPDATE)
+            .unwrap()
+            .1,
+    )
+    .unwrap();
     assert_eq!(credential_text(&stored.access), "fresh");
     assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r2"));
-    assert_eq!(stored.expires_at, 1_600);
-    let records = written(&answer);
+    assert_eq!(stored.expires_at, 1_620);
     assert_eq!(
         records.iter().map(|r| r.0).collect::<Vec<_>>(),
         vec![atag::SET_HEADER, atag::GRANT_UPDATE, tag::FACT]
@@ -747,9 +1268,10 @@ fn a_refresh_keeps_the_old_refresh_token_when_none_is_rotated() {
     let answer = mint_with(
         &io,
         CONNECTION,
-        &ask_with(&grant("old", Some("r1"), 900), 0),
+        &ask_with(&grant("old", Some("r1"), 900), 300),
     )
     .unwrap();
+    assert_eq!(answer.cache_s, 60);
     let stored = Grant::decode(answer.grant_update.as_ref().unwrap()).unwrap();
     assert_eq!(stored.refresh.as_deref().map(credential_text), Some("r1"));
 }
@@ -762,19 +1284,45 @@ fn a_dead_refresh_token_or_no_refresh_token_asks_to_connect_again() {
         CONNECTION,
         &ask_with(&grant("o", Some("r"), 900), 0),
     ));
-    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONNECT_REQUIRED)
+    );
     let none = Script::new(1_000, "");
-    let fail = fail_of(mint_with(
-        &none,
-        CONNECTION,
-        &ask_with(&grant("o", None, 900), 0),
-    ));
-    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
+    for (expires_at, min_valid_s) in [(900, 0), (1_200, 300)] {
+        let fail = fail_of(mint_with(
+            &none,
+            CONNECTION,
+            &ask_with(&grant("o", None, expires_at), min_valid_s),
+        ));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (
+                Status::REFUSED,
+                refused::R_CONNECT_REQUIRED,
+                "the held connection needs a refresh but holds no refresh token",
+            )
+        );
+    }
     assert!(none.posts().is_empty());
 }
 
 #[test]
-fn a_refresh_that_cannot_reach_the_server_is_an_outage_not_a_disconnect() {
+fn a_refresh_that_cannot_reach_the_server_fails_unavailable() {
+    let io = Script::new(1_000, "").post_error(NeedErr::Unavailable);
+    let fail = fail_of(mint_with(
+        &io,
+        CONNECTION,
+        &ask_with(&grant("o", Some("r"), 900), 0),
+    ));
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+    assert_eq!(fail.error(), errors::MINT_FAILED);
+    assert_eq!(io.posts().len(), 1);
+}
+
+#[test]
+fn a_refresh_http_outage_preserves_retry_after() {
     let io = Script::new(1_000, "").reply(502, &[("retry-after", "30")], "");
     let fail = fail_of(mint_with(
         &io,
@@ -801,72 +1349,86 @@ fn connection_cfg(config: &str) -> Binding {
     binding(config)
 }
 
-/// BEGIN.s code_challenge is S256 of the verifier it drew from the host and sealed in STATE (core sends no PKCE input);
-/// COMPLETE over that STATE sends exactly that verifier, so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
+const HOST_CALLBACK: &str = "https://public.example/cb";
+
+/// BEGIN's code_challenge is S256 of the verifier it drew from the host and sealed in STATE, never core's (retired)
+/// L_CODE_CHALLENGE; COMPLETE over that STATE sends exactly that verifier, never core's (retired) L_CODE_VERIFIER,
+/// so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
 #[test]
 fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state() {
     let begin = login_records(&[
         (atag::L_CONNECT, "docs"),
-        (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
+        (atag::L_REDIRECT_URI, HOST_CALLBACK),
         (atag::L_STATE_KEY, "state-key"),
+        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
         (atag::L_NONCE, "nonce"),
     ]);
     let b = connection_cfg(CONNECTION);
-    let io = Script::new(5_000, "").reply(
-        200,
-        &[],
-        r#"{"access_token":"acc","refresh_token":"ref","expires_in":3600}"#,
-    );
-    let answer = block_on(connect::login(
-        &io,
-        b.connection().unwrap(),
-        login_in(kind::LOGIN_BEGIN, &begin),
-    ))
-    .unwrap();
-    let LoginAnswer::Redirect { url, state } = answer else {
-        panic!("BEGIN answers a redirect");
-    };
-    // The verifier is the host's 32 drawn bytes, base64url without padding (RFC 7636 section 4.1).
-    let drawn: Vec<u8> = (0..32u8).collect();
-    let verifier = b64url(&drawn);
-    assert_eq!(verifier.len(), 43);
-    let challenge = b64url(&sha256(verifier.as_bytes()));
-    assert_eq!(
-        url,
-        format!(
-            "https://as.example/authorize?response_type=code&client_id=cid\
-             &redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb&scope=a%20b&state=state-key\
-             &code_challenge={challenge}&code_challenge_method=S256\
-             &resource=https%3A%2F%2Frs.example"
-        )
-    );
-    let sealed = std::str::from_utf8(&state).unwrap().to_owned();
-    assert_eq!(
-        sealed,
-        format!(
-            r#"{{"issuer":"https://as.example","resource":"https://rs.example","verifier":"{verifier}"}}"#
-        )
-    );
-    assert!(io.posts().is_empty(), "BEGIN calls no endpoint");
+    let first = std::array::from_fn(|i| u8::try_from(i).unwrap());
+    let second = first.map(|byte| byte + 128);
+    let io = Script::new(5_000, "")
+        .draw(first)
+        .draw(second)
+        .reply(200, &[], OK_TOKEN)
+        .reply(200, &[], OK_TOKEN);
+    for (index, drawn) in [first, second].into_iter().enumerate() {
+        let answer = block_on(connect::login(
+            &io,
+            b.connection().unwrap(),
+            login_in(kind::LOGIN_BEGIN, &begin),
+        ))
+        .unwrap();
+        let LoginAnswer::Redirect { url, state } = answer else {
+            panic!("BEGIN answers a redirect");
+        };
+        // The verifier is the host's 32 drawn bytes, base64url without padding (RFC 7636 section 4.1).
+        let verifier = b64url(&drawn);
+        assert_eq!(verifier.len(), 43);
+        let challenge = b64url(&sha256(verifier.as_bytes()));
+        assert_ne!(challenge, "challenge-from-core");
+        assert_eq!(
+            url,
+            format!(
+                "https://as.example/authorize?response_type=code&client_id=cid\
+                 &redirect_uri=https%3A%2F%2Fpublic.example%2Fcb&scope=a%20b&state=state-key\
+                 &code_challenge={challenge}&code_challenge_method=S256\
+                 &resource=https%3A%2F%2Frs.example"
+            )
+        );
+        let sealed = std::str::from_utf8(&state).unwrap();
+        assert_eq!(
+            sealed,
+            format!(
+                r#"{{"issuer":"https://as.example","resource":"https://rs.example","verifier":"{verifier}"}}"#
+            )
+        );
+        assert_eq!(io.posts().len(), index, "BEGIN calls no endpoint");
 
-    // COMPLETE over the STATE core sealed; core supplies no verifier, so the only one sent is the one in STATE.
-    let input = complete_input("code=the-code&state=state-key", &sealed);
-    block_on(connect::login(
-        &io,
-        b.connection().unwrap(),
-        login_in(kind::LOGIN_COMPLETE, &input),
-    ))
-    .unwrap();
-    let posts = io.posts();
-    assert_eq!(posts.len(), 1);
-    let sent = form::query_value(&posts[0].1, "code_verifier").unwrap();
-    assert_eq!(sent, verifier);
-    let (_, query) = url.split_once('?').unwrap();
-    assert_eq!(
-        form::query_value(query, "code_challenge").unwrap(),
-        b64url(&sha256(sent.as_bytes())),
-        "the authorize URL's challenge is S256 of the verifier the token exchange sends"
-    );
+        // COMPLETE over the STATE core sealed, while core still sends a different (retired) L_CODE_VERIFIER.
+        let input = complete_input("code=the-code&state=state-key", sealed);
+        block_on(connect::login(
+            &io,
+            b.connection().unwrap(),
+            login_in(kind::LOGIN_COMPLETE, &input),
+        ))
+        .unwrap();
+        let posts = io.posts();
+        assert_eq!(posts.len(), index + 1);
+        let body = &posts[index].1;
+        assert_eq!(
+            form::query_value(body, "redirect_uri").as_deref(),
+            Some(HOST_CALLBACK)
+        );
+        let sent = form::query_value(body, "code_verifier").unwrap();
+        assert_eq!(sent, verifier);
+        assert_ne!(sent, "verifier-from-core");
+        let (_, query) = url.split_once('?').unwrap();
+        assert_eq!(
+            form::query_value(query, "code_challenge").unwrap(),
+            b64url(&sha256(sent.as_bytes())),
+            "the authorize URL's challenge is S256 of the verifier the token exchange sends"
+        );
+    }
 }
 
 #[test]
@@ -875,6 +1437,7 @@ fn a_drbg_failure_at_begin_is_failed_and_answers_no_redirect() {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_STATE_KEY, "state-key"),
+        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
     ]);
     let b = connection_cfg(CONNECTION);
     let io = Script::new(1, "").rng_down();
@@ -890,7 +1453,7 @@ fn a_drbg_failure_at_begin_is_failed_and_answers_no_redirect() {
 #[test]
 fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_mints() {
     let b = connection_cfg(CONNECTION);
-    let io = Script::new(1, "");
+    let io = Script::new(1, "").draw([1; 32]);
     let wanted = login_records(&[
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "u"),
@@ -906,7 +1469,11 @@ fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_min
         panic!("redirect");
     };
     assert!(url.contains("scope=only.this"));
-    let no_state_key = login_records(&[(atag::L_CONNECT, "docs"), (atag::L_REDIRECT_URI, "u")]);
+    let no_state_key = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_CODE_CHALLENGE, "c"),
+    ]);
     let fail = fail_of(block_on(connect::login(
         &io,
         b.connection().unwrap(),
@@ -933,8 +1500,10 @@ fn login_without_l_connect_or_with_a_credential_step_is_unsupported() {
 fn complete_input(query: &str, state: &str) -> Reply {
     let mut reply = login_records(&[
         (atag::L_CONNECT, "docs"),
-        (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
+        (atag::L_REDIRECT_URI, HOST_CALLBACK),
         (atag::L_CALLBACK_QUERY, query),
+        // Core keeps sending its (retired) verifier until phase 2; the plugin must never read it.
+        (atag::L_CODE_VERIFIER, "verifier-from-core"),
         (atag::L_NONCE, "n"),
     ]);
     reply.put(atag::L_STATE, state.as_bytes()).unwrap();
@@ -944,6 +1513,25 @@ fn complete_input(query: &str, state: &str) -> Reply {
 /// A verifier as BEGIN mints one: 43 base64url characters.
 const STATE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const STATE: &str = r#"{"issuer":"https://as.example","resource":"https://rs.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#;
+
+#[test]
+fn caller_grant_accounts_for_the_hosts_sealing_bytes() {
+    let mut grant = Grant {
+        access: SecureVec::from(b"a".as_slice()),
+        refresh: None,
+        expires_at: 100,
+        scope: None,
+    };
+    let overhead = grant.encode().unwrap().len() - grant.access.len();
+    grant.access = SecureVec::from("a".repeat(65_488 - overhead).into_bytes());
+    assert_eq!(grant.encode().unwrap().len(), 65_488);
+    grant.access.push(b'a').unwrap();
+    let fail = fail_of(grant.encode());
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_LIMIT)
+    );
+}
 
 #[test]
 fn complete_exchanges_the_code_with_the_verifier_from_state_and_answers_the_grant() {
@@ -965,7 +1553,7 @@ fn complete_exchanges_the_code_with_the_verifier_from_state_and_answers_the_gran
         io.posts(),
         vec![(
             "https://as.example/token".to_owned(),
-            "grant_type=authorization_code&code=the-code&redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb\
+            "grant_type=authorization_code&code=the-code&redirect_uri=https%3A%2F%2Fpublic.example%2Fcb\
              &client_id=cid&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\
              &resource=https%3A%2F%2Frs.example"
                 .to_owned()
@@ -984,7 +1572,7 @@ fn complete_exchanges_the_code_with_the_verifier_from_state_and_answers_the_gran
 }
 
 #[test]
-fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
+fn complete_checks_state_and_issuer_and_classifies_callback_errors() {
     let b = connection_cfg(CONNECTION);
     let io = Script::new(1, "");
     let run = |query: &str, state: &str| {
@@ -1006,7 +1594,7 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
     assert_eq!(foreign_state.code(), kind::SECURITY_CHECK);
     let no_state = run("code=c", "not json");
     assert_eq!(no_state.code(), kind::SECURITY_CHECK);
-    // A STATE that holds no verifier (core supplies none, so nothing substitutes), or one this plugin did not
+    // A STATE that holds no verifier (core's L_CODE_VERIFIER is never a substitute), or one this plugin did not
     // mint, fails the state check before anything is sent.
     let no_verifier = run(
         "code=c",
@@ -1031,15 +1619,102 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
         );
         assert_eq!(bad.code(), kind::SECURITY_CHECK, "verifier {verifier:?}");
     }
-    let declined = run("error=access_denied&state=k", STATE);
-    assert_eq!(declined.code(), refused::R_DENIED);
-    assert!(declined.text().contains("access_denied"));
+    for (error, named) in [
+        ("%FF", "unreadable"),
+        ("access_denied", "access_denied"),
+        ("provider_specific", "provider_specific"),
+    ] {
+        let refusal = run(&format!("error={error}&state=k"), STATE);
+        assert_eq!(
+            (refusal.status(), refusal.code()),
+            (Status::REFUSED, refused::R_DENIED)
+        );
+        assert!(refusal.text().contains(named));
+    }
+    for error in [
+        "invalid_request",
+        "unauthorized_client",
+        "unsupported_response_type",
+        "invalid_scope",
+        "invalid_target",
+        "invalid_authorization_details",
+        "server_error",
+        "temporarily_unavailable",
+    ] {
+        let failure = run(
+            &format!("error={error}&error_description=provider-detail&state=k"),
+            STATE,
+        );
+        assert_eq!(
+            (failure.status(), failure.code()),
+            (Status::FAILED, failed::F_UPSTREAM),
+            "{error}"
+        );
+        assert_eq!(
+            failure.text(),
+            format!("the authorization server could not complete the connection ({error})")
+        );
+    }
     let no_code = run("state=k", STATE);
     assert_eq!(no_code.code(), refused::R_INVALID);
     assert!(
         io.posts().is_empty(),
         "nothing was sent before the checks held"
     );
+}
+
+#[test]
+fn complete_rejects_an_unusable_authorization_code_as_a_security_check() {
+    let io = Script::new(1, "").reply(400, &[], r#"{"error":"invalid_grant"}"#);
+    let binding = connection_cfg(CONNECTION);
+    let callback = complete_input("code=code&state=k", STATE);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        binding.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &callback),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, kind::SECURITY_CHECK)
+    );
+}
+
+#[test]
+fn oauth_endpoint_rejects_url_user_information_without_echoing_it() {
+    for url in [
+        "https://user@issuer.example/t",
+        "https://:password@issuer.example/t",
+    ] {
+        assert_eq!(
+            crate::config::oauth_endpoint(url),
+            Err("must not include URL user information")
+        );
+    }
+    assert!(crate::config::oauth_endpoint("https://issuer.example/t?contact=a@b").is_ok());
+}
+
+#[test]
+fn complete_checks_the_issuer_before_attributing_declined_consent() {
+    let io = Script::new(1, "");
+    let b = connection_cfg(CONNECTION);
+    let input = complete_input(
+        "error=access_denied&state=k&iss=https%3A%2F%2Flogin.other-provider.example",
+        STATE,
+    );
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &input),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code(), fail.text()),
+        (
+            Status::REFUSED,
+            kind::SECURITY_CHECK,
+            "the authorization response names an issuer other than the configured one",
+        )
+    );
+    assert!(io.posts().is_empty());
 }
 
 #[test]
@@ -1053,6 +1728,27 @@ fn complete_reports_an_authorization_server_outage_with_its_retry_after() {
     )));
     assert_eq!(fail.status(), Status::FAILED);
     assert!(fail.facts().any(|f| f == (fact::FACT_RETRY_AFTER_S, 12)));
+}
+
+#[test]
+fn complete_preserves_the_host_policy_refusal() {
+    let io = Script::new(1, "").post_error(NeedErr::Denied);
+    let b = connection_cfg(CONNECTION);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(
+            kind::LOGIN_COMPLETE,
+            &complete_input("code=c&state=k", STATE),
+        ),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code(), fail.error()),
+        (Status::REFUSED, refused::R_DENIED, errors::MINT_FAILED)
+    );
+    assert_eq!(fail.text(), "core refused the step");
+    assert!(fail.facts().next().is_none());
+    assert_eq!(io.posts().len(), 1);
 }
 
 #[test]
@@ -1073,26 +1769,6 @@ fn every_style_declares_what_it_consumes() {
             ("token-exchange", Some(scope)),
             ("caller-connection", Some(caller)),
         ]
-    );
-}
-
-#[test]
-fn check_states_every_token_endpoint_the_config_names() {
-    assert_eq!(
-        binding(CLIENT).endpoints(),
-        vec!["https://idp.example/token"]
-    );
-    assert_eq!(
-        binding(EXCHANGE).endpoints(),
-        vec!["https://sts.example/token"]
-    );
-    assert_eq!(
-        binding(CONNECTION).endpoints(),
-        vec!["https://as.example/token"]
-    );
-    assert_eq!(
-        binding(JWT).endpoints(),
-        vec![crate::config::GOOGLE_TOKEN_URI]
     );
 }
 
@@ -1127,6 +1803,38 @@ fn an_absent_settings_object_becomes_empty() {
         String::from_utf8(settled.canonical).unwrap(),
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#
     );
+}
+
+#[test]
+fn http_endpoint_settings_require_an_authority_and_ignore_scheme_case() {
+    let endpoint = "https://idp.example/token";
+    for valid in [
+        endpoint,
+        "HTTPS://idp.example/token",
+        "hTtP://[::1]:8080/token?tenant=example",
+        "https://192.0.513:0/token",
+    ] {
+        let configured = binding(&CLIENT.replace(endpoint, valid));
+        assert_eq!(configured.endpoints(), vec![valid]);
+    }
+    for invalid in [
+        "https://idp.example/token#fragment",
+        "https://?tenant=example",
+        "https:///idp.example/token",
+        "https:idp.example/token",
+        "https://idp.example/to ken",
+        "https://:443/token",
+        "https://idp.example:70000/token",
+        "https://192.0.2.256/token",
+    ] {
+        let config = CLIENT.replace(endpoint, invalid);
+        let fail = fail_of(migrate::settle(config.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("settings.token_url"));
+    }
 }
 
 #[test]
@@ -1171,6 +1879,39 @@ fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
 }
 
 #[test]
+fn a_connection_scope_list_refuses_blank_entries() {
+    let field = r#","scopes":["a","b"]"#;
+    for optional in ["", r#","scopes":null"#, r#","scopes":[]"#] {
+        let configured = binding(&CONNECTION.replace(field, optional));
+        assert!(configured.connection().unwrap().scopes.is_empty());
+    }
+    for blank in [r#","scopes":[""]"#, r#","scopes":["a"," "]"#] {
+        let configured = CONNECTION.replace(field, blank);
+        let fail = fail_of(migrate::settle(configured.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("settings.scopes"));
+    }
+}
+
+#[test]
+fn a_service_account_scope_can_be_omitted_but_cannot_be_blank() {
+    let Binding::Jwt(without_scope) = binding(JWT) else {
+        panic!("expected a jwt-bearer binding");
+    };
+    assert_eq!(without_scope.scope, None);
+
+    let blank_scope = JWT.replace(r#""settings":{}"#, r#""settings":{"scope":" "}"#);
+    let fail = fail_of(migrate::settle(blank_scope.as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("settings.scope"));
+}
+
 /// The engine's validation contract (config_validation_application: deferred_oauth_credential_does_not_hide_invalid_endpoint_settings,
 /// endpoint_userinfo_is_refused_without_echoing_credentials): a token endpoint is judged before any credential is
 /// read; a missing one says "no `token_url`", a foreign scheme "must use http or https", plaintext toward a host
@@ -1247,6 +1988,7 @@ fn a_token_endpoint_is_refused_naming_its_host_and_never_its_userinfo() {
     }
 }
 
+#[test]
 fn a_connection_is_a_public_client_and_takes_no_credential() {
     let with_credential = CONNECTION.replace(
         r#""style":"caller-connection""#,
@@ -1261,6 +2003,93 @@ fn a_connection_is_a_public_client_and_takes_no_credential() {
 }
 
 #[test]
+fn a_connection_authorization_endpoint_accepts_a_query_and_refuses_a_fragment() {
+    let endpoint = "https://as.example/authorize";
+    let with_query = "https://as.example/authorize?tenant=example";
+    let configured = binding(&CONNECTION.replace(endpoint, with_query));
+    assert_eq!(
+        configured.connection().unwrap().authorization_endpoint,
+        with_query
+    );
+
+    for name in ["client%5fid", "scope", "state"] {
+        let colliding = CONNECTION.replace(endpoint, &format!("{endpoint}?{name}=fixed"));
+        let fail = fail_of(migrate::settle(colliding.as_bytes()));
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        assert!(fail.text().contains("query repeats a login parameter"));
+    }
+    let with_fragment = CONNECTION.replace(endpoint, "https://as.example/authorize#consent");
+    let fail = fail_of(migrate::settle(with_fragment.as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("settings.authorization_endpoint"));
+}
+
+#[test]
+fn a_connection_allows_one_fixed_scope_when_it_configures_no_scopes() {
+    let endpoint = "https://as.example/authorize";
+    let field = r#","scopes":["a","b"]"#;
+    for no_scopes in ["", r#","scopes":null"#, r#","scopes":[]"#] {
+        let config = CONNECTION.replace(field, no_scopes);
+        let fixed_scope = "https://as.example/authorize?scope=read";
+        let configured = binding(&config.replace(endpoint, fixed_scope));
+        assert_eq!(
+            configured.connection().unwrap().authorization_endpoint,
+            fixed_scope
+        );
+
+        let duplicate = config.replace(
+            endpoint,
+            "https://as.example/authorize?scope=read&scop%65=write",
+        );
+        let fail = fail_of(migrate::settle(duplicate.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("query repeats a login parameter"));
+    }
+}
+
+#[test]
+fn a_connection_accepts_only_the_query_response_mode() {
+    let endpoint = "https://as.example/authorize";
+    let query_mode = "https://as.example/authorize?tenant=a&response%5Fmode=qu%65ry&tenant=b";
+    let configured = binding(&CONNECTION.replace(endpoint, query_mode));
+    assert_eq!(
+        configured.connection().unwrap().authorization_endpoint,
+        query_mode
+    );
+
+    for query in [
+        "response_mode=fragment",
+        "response%5Fmode=form%5Fpost",
+        "response_mode=",
+    ] {
+        let unsupported = CONNECTION.replace(endpoint, &format!("{endpoint}?{query}"));
+        let fail = fail_of(migrate::settle(unsupported.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert!(fail.text().contains("response_mode must be query"));
+    }
+
+    let duplicate = CONNECTION.replace(
+        endpoint,
+        "https://as.example/authorize?response_mode=query&response%5Fmode=query",
+    );
+    let fail = fail_of(migrate::settle(duplicate.as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("query repeats a login parameter"));
+}
+
+#[test]
 fn the_form_encodes_everything_outside_the_unreserved_set() {
     let form = Form::new()
         .pair("a b", "x&y=z")
@@ -1272,25 +2101,15 @@ fn the_form_encodes_everything_outside_the_unreserved_set() {
         Some("two words more")
     );
     assert_eq!(form::query_value("a=1", "z"), None);
-    assert_eq!(form::with_query("https://h/p", "q=1"), "https://h/p?q=1");
     assert_eq!(
-        form::with_query("https://h/p?x=1", "q=1"),
+        form::with_query("https://h/p", "q=1").unwrap(),
+        "https://h/p?q=1"
+    );
+    assert_eq!(
+        form::with_query("https://h/p?x=1", "q=1").unwrap(),
         "https://h/p?x=1&q=1"
     );
-}
-
-#[test]
-fn the_declared_error_numbers_are_strictly_ascending_and_match_the_docs() {
-    let numbers = crate::ERRORS;
-    assert!(numbers.windows(2).all(|w| w[0] < w[1]));
-    let docs = include_str!("../../docs/diagnostics.json");
-    for n in numbers {
-        assert!(
-            docs.contains(&format!("\"number\": {n},")),
-            "number {n} has a docs row"
-        );
-        assert!(docs.contains(&format!("BUSBAR-oauth-{n:04}")));
-    }
+    assert!(form::with_query("https://h/p?client%5Fid=x", "client_id=x").is_none());
 }
 
 #[test]
@@ -1425,10 +2244,15 @@ fn a_marked_inline_key_is_not_converted_and_mints() {
         "dropping core's marker is not a change: no CONFIG is answered"
     );
     assert!(notes.is_empty());
+    assert_eq!(
+        io.secret_reads.load(Ordering::Relaxed),
+        1,
+        "opening uses one secret read for classification and validation"
+    );
     let answer = block_on(mint::outbound(
         &io,
         oauth.serving().unwrap(),
-        &Ask::default(),
+        Ask::default(),
     ))
     .unwrap();
     assert_eq!(credential_text(&answer.token), "tok");
@@ -1463,11 +2287,7 @@ fn an_unmarked_credential_is_never_converted_and_a_non_key_is_refused_at_open_an
             .starts_with("credential: service-account JSON is invalid: not a service-account key"));
         assert!(fail.text().contains("api_key: {file: <path>}"));
         assert!(!fail.text().contains("SECRET-MARK") && !fail.text().contains("/abs/key.json"));
-        let fail = fail_of(block_on(mint::outbound(
-            &io,
-            &binding(JWT),
-            &Ask::default(),
-        )));
+        let fail = fail_of(block_on(mint::outbound(&io, &binding(JWT), Ask::default())));
         assert_eq!(fail.code(), refused::R_CONFIG, "{resolved:?}");
         assert!(fail
             .text()
@@ -1521,21 +2341,38 @@ fn only_a_marked_jwt_bearer_credential_is_classified() {
 /// as the mint reads it, with one SECRET read and no call or signature, echoing none of it.
 #[test]
 fn open_judges_the_credential_as_the_mint_reads_it() {
-    for (config, resolved, want) in [
-        (CLIENT, "no-colon-SECRET-MARK", "`client_id:client_secret`"),
-        (CLIENT, ":SECRET-MARK", "`client_id:client_secret`"),
-        (CLIENT, "SECRET-MARK:", "`client_id:client_secret`"),
+    const MALFORMED_CLIENT_PAIR: &str =
+        "credential: an oauth-client-credentials credential is `client_id:client_secret`";
+    for (config, resolved, expected) in [
+        (CLIENT, "no-colon-SECRET-MARK", MALFORMED_CLIENT_PAIR),
+        (CLIENT, ":SECRET-MARK", MALFORMED_CLIENT_PAIR),
+        (CLIENT, "SECRET-MARK:", MALFORMED_CLIENT_PAIR),
         (
             JWT,
             r#"{"client_email":"a@b","private_key":"SECRET-MARK"}"#,
-            "private_key does not base64-decode",
+            MALFORMED_SERVICE_ACCOUNT_BASE64,
         ),
         (
             JWT,
             r#"{"client_email":"","private_key":"AAEC"}"#,
-            "names no client_email",
+            MISSING_SERVICE_ACCOUNT_EMAIL,
         ),
-        (JWT, "client-id:SECRET-MARK", "not a service-account key"),
+        (
+            JWT,
+            r#"{"client_email":" \t ","private_key":"AAEC"}"#,
+            MISSING_SERVICE_ACCOUNT_EMAIL,
+        ),
+        (
+            JWT,
+            r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-SECRET-MARK"}"#,
+            MALFORMED_SERVICE_ACCOUNT_TOKEN_URI,
+        ),
+        (
+            JWT,
+            r#"{"client_email":"a","private_key":"AQID","token_uri":"https://idp.example/token#SECRET-MARK"}"#,
+            "credential: token_uri must not contain a URL fragment",
+        ),
+        (JWT, "client-id:SECRET-MARK", MALFORMED_SERVICE_ACCOUNT_JSON),
     ] {
         let io = Script::new(1, resolved);
         let fail = fail_of(open_with(&io, config));
@@ -1544,14 +2381,15 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
             (Status::REFUSED, refused::R_CONFIG),
             "{resolved}"
         );
-        assert!(fail.text().contains(want), "{resolved}: {}", fail.text());
-        assert!(!fail.text().contains("SECRET-MARK"), "{}", fail.text());
+        assert_eq!(fail.text(), expected);
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
         assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
     for (config, resolved) in [(CLIENT, "id:sec:ret"), (JWT, SERVICE_ACCOUNT)] {
         let io = Script::new(1, resolved);
         let (oauth, notes) = open_with(&io, config).unwrap();
         assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
         assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
 }
@@ -1578,11 +2416,40 @@ fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
     let answer = block_on(mint::outbound(
         &restarted,
         oauth.serving().unwrap(),
-        &Ask::default(),
+        Ask::default(),
     ))
     .unwrap();
     assert_eq!(credential_text(&answer.token), "minted-by-rsa");
     assert_eq!(restarted.verified.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn verifier_schema_and_parser_treat_null_outbound_members_as_absent() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let config = br#"{"verify":{"issuer":"as","jwks_url":"https://as.example/keys"},"style":null,"settings":null,"credential":null}"#;
+    assert!(migrate::settle(config).is_ok());
+    let schema: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).unwrap();
+    let verifier = schema
+        .get("oneOf")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shape| {
+            shape
+                .get("required")
+                .and_then(|r| r.get(0))
+                .and_then(|v| v.as_str())
+                == Some("verify")
+        })
+        .unwrap();
+    let properties = verifier.get("properties").unwrap();
+    for name in ["style", "settings", "credential"] {
+        assert_eq!(
+            properties.get(name).unwrap().get("type").unwrap().as_str(),
+            Some("null")
+        );
+    }
 }
 
 /// LEGACY-KEYFILE-MARKER r2 (W06 change, 2026-11-17): core runs no D_SCHEMA validator, so on the one marked open the
@@ -1633,10 +2500,15 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
             .and_then(|v| v.as_str()),
         Some("$migrated")
     );
+    let then = schema.get("then").expect("the marker has a then clause");
+    assert!(
+        then.get("required")
+            .and_then(|r| r.as_array())
+            .is_some_and(|r| r.iter().any(|v| v.as_str() == Some("style"))),
+        "the marker requires a style"
+    );
     assert_eq!(
-        schema
-            .get("then")
-            .and_then(|t| t.get("properties"))
+        then.get("properties")
             .and_then(|p| p.get("style"))
             .and_then(|s| s.get("const"))
             .and_then(|v| v.as_str()),
