@@ -7,7 +7,7 @@
 //! ticket, no waiter, no schedule, no backoff and no timing constant: core owns the credential cache, its
 //! single-flight, its refresh-ahead margin, the failure window, the rate floor and the hold cap.
 //!
-//! `oauth-connection` presents the caller's own grant (O_CALLER_GRANT) when its remaining validity is at least
+//! `caller-connection` presents the caller's own grant (O_CALLER_GRANT) when its remaining validity is at least
 //! `F_MIN_VALID_S` (core's margin, a fact core states), and otherwise refreshes it (one FETCH) and answers the new
 //! grant as `GRANT_UPDATE`.
 

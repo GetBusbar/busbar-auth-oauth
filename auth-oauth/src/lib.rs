@@ -9,9 +9,9 @@
 //! * `jwt-bearer` (RFC 7523, the Google service-account profile): the credential is the service-account JSON; the
 //!   host signs the RS256 assertion (`Host::sign`), the plugin never holds a signing primitive of its own.
 //! * `oauth-client-credentials` (RFC 6749 §4.4): the credential is `client_id:client_secret`.
-//! * `oauth-token-exchange` (RFC 8693): the credential is busbar's own subject token; the per-call down-scope comes
+//! * `token-exchange` (RFC 8693): the credential is busbar's own subject token; the per-call down-scope comes
 //!   as O_SCOPE (`STYLE_SCOPE`).
-//! * `oauth-connection` (§8.3 caller connections): a public PKCE client. `login` with L_CONNECT runs the
+//! * `caller-connection` (§8.3 caller connections): a public PKCE client. `login` with L_CONNECT runs the
 //!   authorization-code flow with a PKCE pair it mints itself (host `random` and `digest`; the verifier rides in
 //!   the STATE core seals) and answers the caller's GRANT; `outbound` presents the
 //!   caller's grant (O_CALLER_GRANT, `STYLE_CALLER`), refreshing it when its remaining validity is below
@@ -271,7 +271,7 @@ impl Auth for OAuth {
         };
         let Some(conn) = conn else {
             return Err(unsupported(
-                "login is served only by an oauth-connection instance",
+                "login is served only by an caller-connection instance",
             ));
         };
         let answer = connect::login(&HostIo::new(h), conn, step_in).await?;

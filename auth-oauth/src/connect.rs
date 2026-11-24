@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `oauth-connection`
+//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `caller-connection`
 //! instance, a public PKCE client.
 //!
 //! BEGIN mints the PKCE pair (RFC 7636): 32 bytes from the host DRBG (`random`) are the `code_verifier`, base64url
@@ -235,7 +235,7 @@ impl LoginAnswer {
     }
 }
 
-/// One login step of an `oauth-connection` instance.
+/// One login step of an `caller-connection` instance.
 pub(crate) async fn login<I: Io>(
     io: &I,
     conn: &Connection,
