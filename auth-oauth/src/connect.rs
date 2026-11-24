@@ -394,6 +394,7 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
                 | "unsupported_response_type"
                 | "invalid_scope"
                 | "invalid_target"
+                | "invalid_authorization_details"
                 | "server_error"
                 | "temporarily_unavailable"
         ) {
