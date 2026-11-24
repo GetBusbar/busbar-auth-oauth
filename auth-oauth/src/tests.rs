@@ -858,20 +858,47 @@ fn a_legacy_bare_private_key_body_opens_and_passes_the_decoded_bytes_to_the_sign
     assert_eq!(io.signed.lock().unwrap()[0].0, [0, 1, 2, 3]);
 }
 
+const MALFORMED_SERVICE_ACCOUNT_JSON: &str = "credential: service-account JSON is invalid: not a service-account key (\
+    the jwt-bearer credential is the service-account JSON with client_email and private_key; a 1.5.5 key-file \
+    name is not read as a path: name the file with an explicit file reference, api_key: {file: <path>})";
+const MALFORMED_SERVICE_ACCOUNT_BASE64: &str =
+    "credential: the service-account private_key does not base64-decode (a stray character, a \
+    truncated body or a URL-safe `-` or `_` where `+` or `/` belong)";
+const MISSING_SERVICE_ACCOUNT_EMAIL: &str =
+    "credential: the service-account JSON names no client_email";
+const MALFORMED_SERVICE_ACCOUNT_TOKEN_URI: &str =
+    "credential: token_uri must be an http or https URL";
+
 #[test]
 fn a_malformed_service_account_is_refused_without_echoing_the_key() {
-    for credential in [
-        r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-token-endpoint"}"#,
-        "not json",
-        r#"{"client_email":"","private_key":"x"}"#,
-        r#"{"client_email":"a","private_key":"-----BEGIN PRIVATE KEY-----\n@@@@\n-----END PRIVATE KEY-----"}"#,
-        r#"{"client_email":"a","private_key":""}"#,
+    for (credential, expected) in [
+        (
+            r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-token-endpoint"}"#,
+            MALFORMED_SERVICE_ACCOUNT_TOKEN_URI,
+        ),
+        ("not json", MALFORMED_SERVICE_ACCOUNT_JSON),
+        (
+            r#"{"client_email":"","private_key":"x"}"#,
+            MISSING_SERVICE_ACCOUNT_EMAIL,
+        ),
+        (
+            r#"{"client_email":"a","private_key":"-----BEGIN PRIVATE KEY-----\n@@@@\n-----END PRIVATE KEY-----"}"#,
+            MALFORMED_SERVICE_ACCOUNT_BASE64,
+        ),
+        (
+            r#"{"client_email":"a","private_key":""}"#,
+            "credential: the service-account private_key has no base64 key body",
+        ),
     ] {
         let io = Script::new(1, credential);
         let fail = fail_of(mint_with(&io, JWT, &Ask::default()));
-        assert_eq!(fail.code(), refused::R_CONFIG, "{credential}");
-        assert!(!fail.text().contains("@@@@"));
-        assert!(io.posts().is_empty());
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG)
+        );
+        assert_eq!(fail.text(), expected);
+        assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
+        assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
 }
 
@@ -2238,36 +2265,38 @@ fn only_a_marked_jwt_bearer_credential_is_classified() {
 /// as the mint reads it, with one SECRET read and no call or signature, echoing none of it.
 #[test]
 fn open_judges_the_credential_as_the_mint_reads_it() {
-    for (config, resolved, want) in [
-        (CLIENT, "no-colon-SECRET-MARK", "`client_id:client_secret`"),
-        (CLIENT, ":SECRET-MARK", "`client_id:client_secret`"),
-        (CLIENT, "SECRET-MARK:", "`client_id:client_secret`"),
+    const MALFORMED_CLIENT_PAIR: &str =
+        "credential: an oauth-client-credentials credential is `client_id:client_secret`";
+    for (config, resolved, expected) in [
+        (CLIENT, "no-colon-SECRET-MARK", MALFORMED_CLIENT_PAIR),
+        (CLIENT, ":SECRET-MARK", MALFORMED_CLIENT_PAIR),
+        (CLIENT, "SECRET-MARK:", MALFORMED_CLIENT_PAIR),
         (
             JWT,
             r#"{"client_email":"a@b","private_key":"SECRET-MARK"}"#,
-            "private_key does not base64-decode",
+            MALFORMED_SERVICE_ACCOUNT_BASE64,
         ),
         (
             JWT,
             r#"{"client_email":"","private_key":"AAEC"}"#,
-            "names no client_email",
+            MISSING_SERVICE_ACCOUNT_EMAIL,
         ),
         (
             JWT,
             r#"{"client_email":" \t ","private_key":"AAEC"}"#,
-            "names no client_email",
+            MISSING_SERVICE_ACCOUNT_EMAIL,
         ),
         (
             JWT,
             r#"{"client_email":"a","private_key":"AQID","token_uri":"relative-SECRET-MARK"}"#,
-            "token_uri must be an http or https URL",
+            MALFORMED_SERVICE_ACCOUNT_TOKEN_URI,
         ),
         (
             JWT,
             r#"{"client_email":"a","private_key":"AQID","token_uri":"https://idp.example/token#SECRET-MARK"}"#,
-            "token_uri must not contain a URL fragment",
+            "credential: token_uri must not contain a URL fragment",
         ),
-        (JWT, "client-id:SECRET-MARK", "not a service-account key"),
+        (JWT, "client-id:SECRET-MARK", MALFORMED_SERVICE_ACCOUNT_JSON),
     ] {
         let io = Script::new(1, resolved);
         let fail = fail_of(open_with(&io, config));
@@ -2276,8 +2305,7 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
             (Status::REFUSED, refused::R_CONFIG),
             "{resolved}"
         );
-        assert!(fail.text().contains(want), "{resolved}: {}", fail.text());
-        assert!(!fail.text().contains("SECRET-MARK"), "{}", fail.text());
+        assert_eq!(fail.text(), expected);
         assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
         assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
