@@ -163,7 +163,7 @@ fn the_locked_sdk_matches_the_declared_runtime() {
     let runtime = include_str!("../../.busbar-ref")
         .split_whitespace()
         .next()
-        .expect("the runtime pin includes its revision");
+        .expect("the runtime selector includes a tag or revision");
     let abi = include_str!("../../Cargo.lock")
         .split("[[package]]")
         .find(|entry| {
@@ -177,9 +177,31 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .find_map(|line| line.strip_prefix(r#"source = ""#))
         .and_then(|value| value.strip_suffix('"'))
         .expect("the locked plugin ABI records its source");
-    assert_eq!(
-        source.rsplit_once('#').map(|(_, commit)| commit),
-        Some(runtime),
-        "the dropped-in image and its declared host need a matching wire contract"
-    );
+    let locked = source
+        .rsplit_once('#')
+        .expect("the locked ABI names its commit")
+        .1;
+    let sdk = include_str!("../../Cargo.toml")
+        .lines()
+        .find(|line| line.starts_with("busbar-plugin-abi = "))
+        .and_then(|line| line.split_once(r#"rev = ""#))
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .expect("the workspace pins its ABI to a concrete revision")
+        .0;
+    assert_eq!(locked, sdk, "the lock must use the declared SDK revision");
+    let resolved_host = std::env::var("BUSBAR_CORE_DEV_SHA")
+        .ok()
+        .filter(|sha| !sha.is_empty());
+    if runtime != "candidate" {
+        assert_eq!(
+            locked, runtime,
+            "the lock must match the declared host revision"
+        );
+    }
+    if let Some(host) = resolved_host {
+        assert_eq!(
+            locked, host,
+            "the dropped-in image and its selected host need a matching wire contract"
+        );
+    }
 }
