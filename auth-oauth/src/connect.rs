@@ -23,6 +23,8 @@
 //! that are not this object are REFUSED SECURITY_CHECK at COMPLETE. The encoded STATE and its decode arena are held
 //! in the shared guarded byte owner, wiped on drop.
 
+use std::io::{self, Write};
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use busbar_plugin_abi::auth::{self as kind, tag as atag};
@@ -69,11 +71,30 @@ struct Wire<'a> {
     scope: Option<&'a str>,
 }
 
-/// The published host stores one 64 KiB record per caller grant, including its 16-byte IV and 32-byte MAC.
+/// The serialized JSON byte limit within the published host's 64 KiB record, after its 16-byte IV and 32-byte MAC.
 const MAX_STORED_GRANT: usize = 64 * 1024 - 16 - 32;
 
+/// Write serialized grant fragments directly into guarded storage within the host's limit.
+struct GrantWriter(SecureVec);
+
+impl Write for GrantWriter {
+    fn write(&mut self, fragment: &[u8]) -> io::Result<usize> {
+        let remaining = MAX_STORED_GRANT
+            .checked_sub(self.0.len())
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        if fragment.len() > remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.write(fragment)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 impl Grant {
-    /// The grant core stores. Reject a result that cannot fit its sealed record before reporting success.
+    /// Encode the grant within the JSON byte limit of the host's sealed record.
     pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
         let wire = WireRef {
             access: credential_text(&self.access),
@@ -81,20 +102,18 @@ impl Grant {
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
         };
-        let mut encoded = SecureVec::new();
-        sonic_rs::to_writer_io(&mut encoded, &wire).map_err(|_| {
-            Fail::failed_because(
-                busbar_plugin_abi::fail::failed::F_INTERNAL,
-                "the grant could not be encoded",
-            )
+        let mut writer = GrantWriter(SecureVec::new());
+        sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
+            if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                Fail::failed_because(
+                    failed::F_LIMIT,
+                    "the OAuth connection grant exceeds the host's sealed record limit",
+                )
+            } else {
+                internal("the grant could not be encoded")
+            }
         })?;
-        if encoded.len() > MAX_STORED_GRANT {
-            return Err(Fail::failed_because(
-                failed::F_LIMIT,
-                "the OAuth connection grant exceeds the host's sealed record limit",
-            ));
-        }
-        Ok(encoded)
+        Ok(writer.0)
     }
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
@@ -441,4 +460,19 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         scope: token.scope,
     };
     Ok(LoginAnswer::Grant(grant.encode()?))
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::{io, GrantWriter, SecureVec, MAX_STORED_GRANT};
+
+    #[test]
+    fn grant_writer_rejects_an_escape_before_writing_it() {
+        let start = MAX_STORED_GRANT - 2;
+        let mut writer = GrantWriter(SecureVec::zeroed(start));
+        let error = sonic_rs::to_writer_io(&mut writer, "\"").unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
+        // The opening quote fits, then the two-byte escape exceeds the remaining byte.
+        assert_eq!(&writer.0[start..], b"\"");
+    }
 }
