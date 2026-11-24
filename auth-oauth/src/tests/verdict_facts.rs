@@ -113,9 +113,218 @@ fn key_set(signer: &Signer) -> JwkSet {
     JwkSet::parse(body.as_bytes()).unwrap()
 }
 
+#[test]
+fn encryption_only_jwks_parses_as_an_empty_signing_set() {
+    let body = br#"{"keys":[{
+        "kty":"EC","crv":"P-256","kid":"enc-1","use":"enc","alg":"ECDH-ES",
+        "x":"-ll9VU6oRaPb8bACjOEVKzOSXyJhCLbROdvsLIFHJcY",
+        "y":"N5zXav9y8ReaefM6sqckx9lK6Oy0W5sOGKbOBuj5W30"
+    }]}"#;
+    let set = JwkSet::parse(body).unwrap();
+    assert!(set.keys.is_empty());
+    assert_eq!(set.skipped, 1);
+    assert!(set.contains_kid("enc-1"));
+    assert!(!set.contains_kid("unknown"));
+}
+
+const RSA_MODULUS: &str = concat!(
+    "rkRzxM3wwHpbRBE2RgH9QK132L29Mg8wk2J3x2B-",
+    "wPwxufInwPYMlKCeY715RfngfI8Zh9tLeDPSIJgmDGY-weJeq5aES18pP0fJo8sMWQkbGEY3a",
+    "Vkas8A5STXsOv20cp9VMTd6N0myfdjP6WuXey3LgxlGbP4CMVRK41EGO9a_sK0hqQzueV1MLv",
+    "CRaBryHo7QDp1kLt8yfpbgq_HiYRBQHZF-vhNznOdzPjPKZ-",
+    "72fVOYoSpqmsp7r2F34CdKgIZLl2sDpYTSqZoNBgRBF6Pqle5PGDUjYyJWSDsBMXZVCbeOkuV",
+    "sCJ4aZbEFDAJpn_O_RcCmSgXRpEN82hxWrw",
+);
+
+#[test]
+fn rsa_oaep_jwks_preserves_encryption_key_identifiers() {
+    for (alg, kid) in [("RSA-OAEP-384", "oaep-384"), ("RSA-OAEP-512", "oaep-512")] {
+        let body = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"{alg}","kid":"{kid}","n":"{RSA_MODULUS}","e":"AQAB"}}]}}"#
+        );
+        let set = JwkSet::parse(body.as_bytes()).unwrap_or_else(|why| panic!("{alg}: {why}"));
+        assert!(set.keys.is_empty(), "{alg}");
+        assert_eq!(set.skipped, 1, "{alg}");
+        assert!(set.contains_kid(kid), "{alg}");
+    }
+}
+
+#[test]
+fn encryption_algorithm_alone_identifies_an_encryption_key() {
+    let body = format!(
+        r#"{{"keys":[{{"kty":"RSA","alg":"RSA-OAEP-256","kid":"enc","n":"{RSA_MODULUS}","e":"AQAB"}}]}}"#
+    );
+    let set = JwkSet::parse(body.as_bytes()).unwrap();
+    assert!(set.keys.is_empty());
+    assert!(set.contains_kid("enc"));
+}
+
+#[test]
+fn rsa_public_key_requires_an_odd_exponent_in_range() {
+    for exponent in ["AA", "AQ", "Ag", RSA_MODULUS] {
+        let body = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"enc","n":"{RSA_MODULUS}","e":"{exponent}"}}]}}"#
+        );
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn rsa_public_jwk_refuses_private_member_names() {
+    let public = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"}}"#);
+    let jwk = sonic_rs::from_str(&public).unwrap();
+    assert!(crate::jwks::public_key(&jwk).is_ok());
+
+    for name in ["p", "q", "dp", "dq", "qi", "oth"] {
+        let entry = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB","{name}":null}}"#);
+        let jwk = sonic_rs::from_str(&entry).unwrap();
+        assert_eq!(
+            crate::jwks::public_key(&jwk).unwrap_err(),
+            "the key carries private or symmetric material",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn malformed_signing_operations_do_not_make_keyless_selection_ambiguous() {
+    let fields = format!(r#""kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB""#);
+    for operations in [
+        r#"["verify","verify"]"#,
+        r#"["verify",null]"#,
+        r#"["verify","encrypt"]"#,
+        "null",
+    ] {
+        let body = format!(
+            r#"{{"keys":[{{{fields},"key_ops":["verify"]}},{{{fields},"use":"sig","key_ops":{operations}}}]}}"#
+        );
+        let set = JwkSet::parse(body.as_bytes()).unwrap();
+        assert_eq!(set.keys.len(), 1);
+        assert_eq!(set.skipped, 1);
+    }
+}
+
+#[test]
+fn signing_jwks_skips_keys_with_unusable_algorithm_metadata() {
+    let (x, y) = Signer::new().xy();
+    let entry = |alg| {
+        format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}","use":"sig","alg":"{alg}"}}"#)
+    };
+    for alg in ["RS256", "unsupported"] {
+        let body = format!(r#"{{"keys":[{}]}}"#, entry(alg));
+        assert_eq!(
+            JwkSet::parse(body.as_bytes()).unwrap_err(),
+            "the key set holds no usable signing key",
+            "{alg}"
+        );
+    }
+    let body = format!(
+        r#"{{"keys":[{},{},{}]}}"#,
+        entry("ES256"),
+        entry("RS256"),
+        entry("unsupported")
+    );
+    let set = JwkSet::parse(body.as_bytes()).unwrap();
+    assert_eq!(set.keys.len(), 1);
+    assert_eq!(set.skipped, 2);
+}
+
+#[test]
+fn signing_key_declarations_limit_verification_for_embedded_keys() {
+    use crate::jwks::{signing_key, Alg};
+
+    for (declaration, verifies) in [
+        ("", true),
+        (r#","alg":"RS256","use":"sig","key_ops":["verify"]"#, true),
+        (r#","alg":"PS256""#, false),
+        (r#","alg":false"#, false),
+        (r#","use":"enc""#, false),
+        (r#","key_ops":["wrapKey"]"#, false),
+    ] {
+        let entry = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"{declaration}}}"#);
+        let key = sonic_rs::from_str(&entry).unwrap();
+        assert_eq!(
+            signing_key(&key).is_ok_and(|(key, _)| key.fits(Alg::Rs256)),
+            verifies,
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn jwt_payload_encoding_defaults_to_true_and_requires_a_boolean_true_override() {
+    for (header, encoded) in [
+        ("{}", true),
+        (r#"{"b64":true}"#, true),
+        (r#"{"b64":false}"#, false),
+        (r#"{"b64":"true"}"#, false),
+        (r#"{"b64":null}"#, false),
+    ] {
+        let compact = format!("{}.e30.", b64url(header.as_bytes()));
+        assert_eq!(
+            crate::jwks::Jws::parse(&compact).unwrap().encoded_payload(),
+            encoded,
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn malformed_encryption_jwks_entries_remain_unusable() {
+    assert_eq!(
+        JwkSet::parse(br#"{"keys":["#).unwrap_err(),
+        "the key set is not a JSON document"
+    );
+    assert_eq!(
+        JwkSet::parse(br#"{"keys":[{"kty":"EC","crv":"P-256","use":"enc","alg":"ECDH-ES"}]}"#)
+            .unwrap_err(),
+        "the key set holds no usable signing key"
+    );
+}
+
+#[test]
+fn jose_objects_require_unique_names_even_for_unknown_members() {
+    let object = r#"{"extension":1,"extension":2}"#;
+    for (header, payload) in [(object, "{}"), ("{}", object)] {
+        let compact = format!(
+            "{}.{}.AA",
+            b64url(header.as_bytes()),
+            b64url(payload.as_bytes())
+        );
+        assert!(!crate::jwks::Jws::parse(&compact)
+            .unwrap()
+            .has_unique_members());
+    }
+    let signer = Signer::new();
+    let resource = verifier(&signer);
+    for (issuer, owned) in [(ISSUER, true), ("foreign", false)] {
+        let token = signer.jws(object, &format!(r#"{{"iss":"{issuer}"}}"#));
+        let verdict = judge(&resource, &[("authorization", format!("Bearer {token}"))]);
+        if owned {
+            assert!(refused_bad(verdict).contains("repeats"));
+        } else {
+            assert!(matches!(verdict, Verdict::NotMine(_)));
+        }
+    }
+    assert!(JwkSet::parse(br#"{"keys":[],"keys":[]}"#).is_err());
+    let fields = format!(r#""kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB""#);
+    let bad = format!(r#"{{{fields},"kid":"first","kid":"second"}}"#);
+    let key = sonic_rs::from_str(&bad).unwrap();
+    assert!(crate::jwks::public_key(&key).is_err());
+    let only = format!(r#"{{"keys":[{bad}]}}"#);
+    assert!(JwkSet::parse(only.as_bytes()).is_err());
+    let mixed = format!(r#"{{"keys":[{bad},{{{fields},"kid":"ok"}}]}}"#);
+    let set = JwkSet::parse(mixed.as_bytes()).unwrap();
+    assert_eq!(set.keys.len(), 1);
+    assert_eq!(set.skipped, 1);
+    assert!(set.contains_kid("ok"));
+}
+
 /// A verifier opened from its config, holding `signer`'s key set.
 fn verifier(signer: &Signer) -> Resource {
-    let Instance::Verify(cfg) = migrate::settle(VERIFIER.as_bytes()).unwrap().instance else {
+    let Instance::Verify(cfg) =
+        Instance::parse(migrate::settle(VERIFIER.as_bytes()).unwrap().bag()).unwrap()
+    else {
         panic!("a {{verify}} bag opens a verifier");
     };
     let resource = Resource::new(cfg);
@@ -151,6 +360,16 @@ fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
 }
 
 /// A GET of `https://rs.example/api/items` carrying `headers`.
+fn request<'r>(headers: &'r [Pair<'r>]) -> Request<'r> {
+    Request {
+        method: "GET",
+        authority: "rs.example",
+        path: "/api/items",
+        headers,
+        now_s: NOW,
+    }
+}
+
 fn judge_result(resource: &Resource, headers: &[(&str, String)]) -> Result<Verdict, Fail> {
     let headers: Vec<_> = headers
         .iter()
@@ -159,14 +378,7 @@ fn judge_result(resource: &Resource, headers: &[(&str, String)]) -> Result<Verdi
             value: Bytes::new(value.as_bytes()),
         })
         .collect();
-    let request = Request {
-        method: "GET",
-        authority: "rs.example",
-        path: "/api/items",
-        headers: &headers,
-        now_s: NOW,
-    };
-    resource.judge(&TestCrypto, &request)
+    resource.judge(&TestCrypto, &request(&headers))
 }
 
 fn judge(resource: &Resource, headers: &[(&str, String)]) -> Verdict {
@@ -180,7 +392,7 @@ fn live(verdict: Verdict) -> Live {
     }
 }
 
-fn refused_bad(verdict: Verdict) -> &'static str {
+fn refused_bad(verdict: Verdict) -> String {
     match verdict {
         Verdict::Refused { code, why } => {
             assert_eq!(code, kind::BAD_CREDENTIAL, "{why}");
@@ -249,7 +461,7 @@ fn a_bound_token_with_a_valid_proof_answers_vf_bound() {
     assert_eq!(
         replays,
         vec![(
-            access::MAX_PROOF_AGE_S,
+            access::MAX_PROOF_AGE_S + 1,
             format!("dpop/{}/p-1", client.thumbprint())
         )]
     );
@@ -419,6 +631,29 @@ fn an_unbound_token_under_dpop_and_an_unverifiable_confirmation_are_refused() {
 }
 
 #[test]
+fn a_token_without_a_key_id_is_refused_when_multiple_held_keys_fit() {
+    let issuer = Signer::new();
+    let resource = verifier(&issuer);
+    let token = issuer.jws(
+        r#"{"typ":"at+jwt","alg":"ES256"}"#,
+        &format!(
+            r#"{{"iss":"{ISSUER}","sub":"user-1","client_id":"client-1","aud":"{AUDIENCE}","exp":{},"iat":{},"jti":"t-1","scope":"read write"}}"#,
+            NOW + 600,
+            NOW - 10
+        ),
+    );
+    let headers = [("authorization", format!("Bearer {token}"))];
+    assert!(matches!(judge(&resource, &headers), Verdict::Live(_)));
+
+    let mut keys = key_set(&issuer);
+    let mut second_key = key_set(&Signer::new()).keys.pop().unwrap();
+    second_key.kid = Some("as-2".to_owned());
+    keys.keys.push(second_key);
+    resource.hold_keys(keys);
+    refused_bad(judge(&resource, &headers));
+}
+
+#[test]
 fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_refused() {
     let (issuer, stranger) = (Signer::new(), Signer::new());
     let resource = verifier(&issuer);
@@ -437,6 +672,19 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
             &[("authorization", format!("Bearer {credential}"))],
         );
         assert!(matches!(verdict, Verdict::NotMine(_)), "{verdict:?}");
+    }
+    for (claimed, local) in [(ISSUER, true), ("foreign", false)] {
+        let head = b64url(br#"{"typ":"at+jwt","alg":"ES256"}"#);
+        let claims = b64url(format!(r#"{{"iss":"{claimed}"}}"#).as_bytes());
+        let verdict = judge(
+            &resource,
+            &[("authorization", format!("Bearer {head}.{claims}.!"))],
+        );
+        if local {
+            assert!(refused_bad(verdict).contains("signature"));
+        } else {
+            assert!(matches!(verdict, Verdict::NotMine(_)));
+        }
     }
     assert!(matches!(judge(&resource, &[]), Verdict::NotMine(_)));
     // This issuer, a key id the held set does not name: core refreshes once and asks again.
@@ -489,23 +737,23 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
 }
 
 #[test]
-fn a_verifier_with_no_key_set_yet_fails_and_never_admits() {
+fn a_verifier_with_no_key_set_yet_requests_a_refresh_before_admitting() {
     let issuer = Signer::new();
-    let Instance::Verify(cfg) = migrate::settle(VERIFIER.as_bytes()).unwrap().instance else {
+    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
         panic!("a verifier");
     };
     let resource = Resource::new(cfg);
     let token = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
-    let fail = fail_of(judge_result(
-        &resource,
-        &[("authorization", format!("Bearer {token}"))],
-    ));
-    assert_eq!(fail.status(), Status::FAILED);
+    let headers = [("authorization", format!("Bearer {token}"))];
+    assert_eq!(judge(&resource, &headers), Verdict::KeysStale);
+
+    resource.hold_keys(key_set(&issuer));
+    assert!(matches!(judge(&resource, &headers), Verdict::Live(_)));
 }
 
 #[test]
 fn the_verifier_config_is_its_own_shape() {
-    let Instance::Verify(cfg) = migrate::settle(VERIFIER.as_bytes()).unwrap().instance else {
+    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
         panic!("a verifier");
     };
     assert_eq!(
@@ -513,13 +761,13 @@ fn the_verifier_config_is_its_own_shape() {
         AccessCfg {
             issuer: ISSUER.to_owned(),
             jwks_url: "https://as.example/jwks".to_owned(),
-            jwks_ttl_secs: crate::config::DEFAULT_JWKS_TTL_SECS,
-            max_response: crate::config::DEFAULT_MAX_RESPONSE,
+            jwks_ttl_secs: 3_600,
+            max_response: 256 * 1024,
         }
     );
     // The settled bag is unchanged: a verifier names no settings, so none is filled in.
     let settled = migrate::settle(VERIFIER.as_bytes()).unwrap();
-    assert!(settled.canonical.is_none());
+    assert!(!settled.changed);
     for bad in [
         r#"{"style":"oauth-client-credentials","verify":{"issuer":"i","jwks_url":"https://as.example/k"}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k"},"settings":{}}"#,

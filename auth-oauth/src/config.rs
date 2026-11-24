@@ -19,6 +19,7 @@ use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::need::SecretHandle;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 /// The default `max_response_bytes`: the cap on a token response body when the settings state none.
 pub(crate) const DEFAULT_MAX_RESPONSE: u64 = 262_144;
@@ -55,8 +56,8 @@ impl Style {
         match self {
             Style::JwtBearer => "jwt-bearer",
             Style::ClientCredentials => "oauth-client-credentials",
-            Style::TokenExchange => "oauth-token-exchange",
-            Style::Connection => "oauth-connection",
+            Style::TokenExchange => "token-exchange",
+            Style::Connection => "caller-connection",
         }
     }
 
@@ -185,27 +186,30 @@ pub(crate) struct Settings {
 
 impl Settings {
     /// Every key the settings state, by name (a null counts as not stated: it was read as None).
-    pub(crate) fn stated(&self) -> impl Iterator<Item = &'static str> + use<> {
-        [
-            ("token_url", self.token_url.is_some()),
-            ("token_uri", self.token_uri.is_some()),
-            ("scope", self.scope.is_some()),
-            ("subject", self.subject.is_some()),
-            ("resource", self.resource.is_some()),
-            ("subject_token_type", self.subject_token_type.is_some()),
-            ("max_response_bytes", self.max_response_bytes.is_some()),
-            ("issuer", self.issuer.is_some()),
-            ("client_id", self.client_id.is_some()),
-            ("redirect_uri", self.redirect_uri.is_some()),
-            (
-                "authorization_endpoint",
-                self.authorization_endpoint.is_some(),
-            ),
-            ("token_endpoint", self.token_endpoint.is_some()),
-            ("scopes", self.scopes.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(key, present)| present.then_some(key))
+    pub(crate) fn stated(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        let mut note = |name: &'static str, present: bool| {
+            if present {
+                keys.push(name);
+            }
+        };
+        note("token_url", self.token_url.is_some());
+        note("token_uri", self.token_uri.is_some());
+        note("scope", self.scope.is_some());
+        note("subject", self.subject.is_some());
+        note("resource", self.resource.is_some());
+        note("subject_token_type", self.subject_token_type.is_some());
+        note("max_response_bytes", self.max_response_bytes.is_some());
+        note("issuer", self.issuer.is_some());
+        note("client_id", self.client_id.is_some());
+        note("redirect_uri", self.redirect_uri.is_some());
+        note(
+            "authorization_endpoint",
+            self.authorization_endpoint.is_some(),
+        );
+        note("token_endpoint", self.token_endpoint.is_some());
+        note("scopes", self.scopes.is_some());
+        keys
     }
 
     /// The key removed (a 1.5.5 shared key a style does not read).
@@ -262,9 +266,8 @@ pub(crate) struct VerifySettings {
     pub max_response_bytes: Option<u64>,
 }
 
-/// The default `jwks_ttl_secs`: how long a fetched key set serves before `refresh` fetches it again. One hour, the
-/// fleet's key-set lifetime (auth-oidc's `jwks_ttl_secs` default). A key the set does not name is KEYS_STALE and
-/// core refreshes then, whatever this says.
+/// The default interval a successful key-set refresh reports to the host. An unknown named key can trigger
+/// an earlier host refresh.
 pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3_600;
 
 /// The validated access-token verifier: the one authorization server whose tokens it judges and where its keys are.
@@ -274,7 +277,7 @@ pub(crate) struct AccessCfg {
     pub issuer: String,
     /// The authorization server's key set (RFC 8414 `jwks_uri`).
     pub jwks_url: String,
-    /// When `refresh` runs again on its own.
+    /// Suggested interval until the next key-set refresh.
     pub jwks_ttl_secs: u64,
     /// The cap on the key-set body.
     pub max_response: u64,
@@ -297,17 +300,21 @@ impl AccessCfg {
         }
         let issuer = required_in("verify", &verify.issuer, "issuer")?.to_owned();
         let jwks_url = required_in("verify", &verify.jwks_url, "jwks_url")?;
-        if !is_http_url(jwks_url) {
-            return Err(config_refusal(
-                "verify.jwks_url: must be an http or https URL",
-            ));
-        }
+        http_endpoint(jwks_url).map_err(|why| config_refusal(format!("verify.jwks_url: {why}")))?;
         let jwks_ttl_secs = match verify.jwks_ttl_secs {
             None => DEFAULT_JWKS_TTL_SECS,
             Some(0) => return Err(config_refusal("verify.jwks_ttl_secs: must be at least 1")),
             Some(n) => n,
         };
-        let max_response = max_response_bytes("verify", verify.max_response_bytes)?;
+        let max_response = match verify.max_response_bytes {
+            None => DEFAULT_MAX_RESPONSE,
+            Some(n) if MAX_RESPONSE_RANGE.contains(&n) => n,
+            Some(_) => {
+                return Err(config_refusal(
+                    "verify.max_response_bytes: must be from 1024 to 1048576",
+                ));
+            }
+        };
         Ok(AccessCfg {
             issuer,
             jwks_url: jwks_url.to_owned(),
@@ -326,6 +333,12 @@ pub(crate) enum Instance {
 }
 
 impl Instance {
+    /// Parses a settled bag (see `migrate::settle`).
+    pub(crate) fn parse(bag: &[u8]) -> Result<Instance, Fail> {
+        let bag: Bag = sonic_rs::from_slice(bag).map_err(|_| config_refusal(SHAPES))?;
+        Instance::from_bag(&bag)
+    }
+
     pub(crate) fn from_bag(bag: &Bag) -> Result<Instance, Fail> {
         if bag.verify.is_some() {
             Ok(Instance::Verify(AccessCfg::from_bag(bag)?))
@@ -334,30 +347,24 @@ impl Instance {
         }
     }
 
-    /// The URL the config fetches, with its egress class: the token endpoint of a binding
-    /// ([`Binding::endpoint`], the class of a dial to an upstream data source) and a verifier's key set (a public
+    /// Every URL the config names, with the egress class of its dial: the token endpoints of a binding
+    /// ([`Binding::endpoints`], the class of a dial to an upstream data source) and a verifier's key set (a public
     /// document of the authorization server, the open-web class).
-    pub(crate) fn endpoint(&self) -> (&str, u32) {
+    pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
         use busbar_plugin_abi::need::egress;
         match self {
-            Instance::Outbound(binding) => (binding.endpoint(), egress::PROVIDER),
-            Instance::Verify(cfg) => (&cfg.jwks_url, egress::OPEN_WEB),
+            Instance::Outbound(binding) => binding
+                .endpoints()
+                .into_iter()
+                .map(|url| (url, egress::PROVIDER))
+                .collect(),
+            Instance::Verify(cfg) => vec![(cfg.jwks_url.as_str(), egress::OPEN_WEB)],
         }
     }
 }
 
-fn max_response_bytes(member: &str, value: Option<u64>) -> Result<u64, Fail> {
-    let limit = value.unwrap_or(DEFAULT_MAX_RESPONSE);
-    if MAX_RESPONSE_RANGE.contains(&limit) {
-        Ok(limit)
-    } else {
-        Err(config_refusal(format!(
-            "{member}.max_response_bytes: must be from {} to {}",
-            MAX_RESPONSE_RANGE.start(),
-            MAX_RESPONSE_RANGE.end()
-        )))
-    }
-}
+/// The refusal of a bag in neither shape.
+pub(crate) const SHAPES: &str = "config: expected {style, credential, settings} or {verify}";
 
 fn required_in<'a>(member: &str, value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     match value.as_deref() {
@@ -373,37 +380,126 @@ pub(crate) fn config_refusal(text: impl Into<std::borrow::Cow<'static, str>>) ->
 
 /// The words of every style, for the refusal of an unknown one.
 fn words() -> String {
-    Style::ALL.map(Style::word).join(", ")
+    Style::ALL
+        .iter()
+        .map(|s| s.word())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-/// Whether `url` is a usable `http(s)` URL: a scheme, then something.
-fn is_http_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    matches!(rest, Some(r) if !r.is_empty() && !r.starts_with('/') && !r.chars().any(char::is_whitespace))
+/// Check the HTTP(S) scheme and authority without rewriting the endpoint the host will read.
+fn http_endpoint(url: &str) -> Result<(), &'static str> {
+    const INVALID: &str = "must be an http or https URL";
+    let (scheme, rest) = url.split_once("://").ok_or(INVALID)?;
+    // The URL parser can recover a host from extra slashes. Require the configured authority explicitly.
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || rest
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+    {
+        return Err(INVALID);
+    }
+    let parsed = Url::parse(url).map_err(|_| INVALID)?;
+    if parsed.host_str().is_none() {
+        return Err(INVALID);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not include URL user information");
+    }
+    Ok(())
+}
+
+/// RFC 6749 sections 3.1 and 3.2 prohibit fragments on authorization and token endpoints.
+pub(crate) fn oauth_endpoint(url: &str) -> Result<(), &'static str> {
+    if url.contains('#') {
+        return Err("must not contain a URL fragment");
+    }
+    http_endpoint(url)
 }
 
 fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
-    required_in("settings", value, key)
-}
-
-fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
-    let url = required(value, key)?;
-    if is_http_url(url) {
-        Ok(url)
-    } else {
-        Err(config_refusal(format!(
-            "settings.{key}: must be an http or https URL"
-        )))
+    match value.as_deref() {
+        Some(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(config_refusal(format!("settings.{key}: required"))),
     }
 }
 
-fn nonblank(value: &Option<String>) -> Option<String> {
-    value
+/// Judge a configured endpoint before a credential is read. Diagnostics may name a parsed host,
+/// but never include user information or the rest of the URL.
+fn validate_endpoint_setting(url: &str, key: &str) -> Result<(), Fail> {
+    let refuse = |why: &str| config_refusal(format!("settings.{key}: {why}"));
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| refuse("must use http or https"))?;
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let named = || {
+        Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(|host| format!(" (host {host})")))
+            .unwrap_or_default()
+    };
+    if authority.contains('@') {
+        return Err(refuse(&format!("must not carry userinfo{}", named())));
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(refuse(&format!("must use http or https{}", named())));
+    }
+    oauth_endpoint(url).map_err(refuse)?;
+    if scheme.eq_ignore_ascii_case("http") {
+        // Require a spelled-out loopback literal or localhost, as the host's plaintext policy does.
+        let host = if let Some(ipv6) = authority.strip_prefix('[') {
+            ipv6.split(']').next().unwrap_or_default()
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        if !is_loopback(host) {
+            return Err(refuse(&format!(
+                "must use https{}: plaintext http is allowed only toward loopback",
+                named()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `host` (as written in a URL, brackets removed) is loopback: `localhost` or a loopback address literal
+/// (127.0.0.0/8, `::1`, an IPv4-mapped loopback).
+fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
+    let url = value
         .as_deref()
-        .filter(|v| !v.trim().is_empty())
-        .map(str::to_owned)
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| {
+            config_refusal(format!(
+                "settings.{key}: required: the binding has no `{key}` (the endpoint it dials)"
+            ))
+        })?;
+    validate_endpoint_setting(url, key)?;
+    Ok(url)
+}
+
+fn optional_nonblank(value: &Option<String>, key: &str) -> Result<Option<String>, Fail> {
+    match value {
+        Some(v) if v.trim().is_empty() => {
+            Err(config_refusal(format!("settings.{key}: must not be blank")))
+        }
+        _ => Ok(value.clone()),
+    }
 }
 
 /// The validated binding: the style, its credential handle and its settings.
@@ -412,9 +508,9 @@ pub(crate) enum Binding {
     Jwt(Jwt),
     /// `oauth-client-credentials`.
     Client(Client),
-    /// `oauth-token-exchange`.
+    /// `token-exchange`.
     Exchange(Exchange),
-    /// `oauth-connection`.
+    /// `caller-connection`.
     Connection(Connection),
 }
 
@@ -436,7 +532,7 @@ pub(crate) struct Client {
     pub max_response: u64,
 }
 
-/// `oauth-token-exchange` settings.
+/// `token-exchange` settings.
 pub(crate) struct Exchange {
     pub credential: SecretHandle,
     pub token_url: String,
@@ -445,14 +541,14 @@ pub(crate) struct Exchange {
     pub max_response: u64,
 }
 
-/// `oauth-connection` settings: one upstream authorization server a caller consents to.
+/// `caller-connection` settings: one upstream authorization server a caller consents to.
 pub(crate) struct Connection {
     pub issuer: String,
     pub resource: String,
     pub client_id: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    pub scope: Option<String>,
+    pub scopes: Vec<String>,
     pub max_response: u64,
 }
 
@@ -464,8 +560,7 @@ impl Binding {
             .ok_or_else(|| config_refusal(format!("style: required; one of {}", words())))?;
         let style = Style::from_word(word)
             .ok_or_else(|| config_refusal(format!("style: unknown; one of {}", words())))?;
-        let defaults = Settings::default();
-        let settings = bag.settings.as_ref().unwrap_or(&defaults);
+        let settings = bag.settings.clone().unwrap_or_default();
         for key in settings.stated() {
             if !style.reads().contains(&key) {
                 return Err(config_refusal(format!(
@@ -474,7 +569,15 @@ impl Binding {
                 )));
             }
         }
-        let max_response = max_response_bytes("settings", settings.max_response_bytes)?;
+        let max_response = match settings.max_response_bytes {
+            None => DEFAULT_MAX_RESPONSE,
+            Some(n) if MAX_RESPONSE_RANGE.contains(&n) => n,
+            Some(_) => {
+                return Err(config_refusal(
+                    "settings.max_response_bytes: must be from 1024 to 1048576",
+                ));
+            }
+        };
         let credential = || match bag.credential {
             Some(c) => Ok(SecretHandle(c.secret)),
             None => Err(config_refusal(format!(
@@ -484,39 +587,37 @@ impl Binding {
         };
         if style == Style::Connection && bag.credential.is_some() {
             return Err(config_refusal(
-                "credential: the oauth-connection style is a public client and takes none",
+                "credential: the caller-connection style is a public client and takes none",
             ));
         }
         Ok(match style {
             Style::JwtBearer => {
-                let token_uri = match nonblank(&settings.token_uri) {
-                    Some(u) if is_http_url(&u) => Some(u),
-                    Some(_) => {
-                        return Err(config_refusal(
-                            "settings.token_uri: must be an http or https URL",
-                        ));
-                    }
-                    None => None,
-                };
+                let token_uri = optional_nonblank(&settings.token_uri, "token_uri")?;
+                if let Some(url) = &token_uri {
+                    validate_endpoint_setting(url, "token_uri")?;
+                }
                 Binding::Jwt(Jwt {
                     credential: credential()?,
                     token_uri,
-                    scope: nonblank(&settings.scope),
-                    subject: nonblank(&settings.subject),
+                    scope: optional_nonblank(&settings.scope, "scope")?,
+                    subject: optional_nonblank(&settings.subject, "subject")?,
                     max_response,
                 })
             }
             Style::ClientCredentials => Binding::Client(Client {
                 credential: credential()?,
                 token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
-                scope: nonblank(&settings.scope),
+                scope: optional_nonblank(&settings.scope, "scope")?,
                 max_response,
             }),
             Style::TokenExchange => Binding::Exchange(Exchange {
                 credential: credential()?,
                 token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
                 resource: required(&settings.resource, "resource")?.to_owned(),
-                subject_token_type: nonblank(&settings.subject_token_type),
+                subject_token_type: optional_nonblank(
+                    &settings.subject_token_type,
+                    "subject_token_type",
+                )?,
                 max_response,
             }),
             Style::Connection => {
@@ -526,33 +627,62 @@ impl Binding {
                 // Required of the operator, never read here: each login carries the redirect URI core serves
                 // (L_REDIRECT_URI).
                 required(&settings.redirect_uri, "redirect_uri")?;
+                let authorization_endpoint =
+                    url_of(&settings.authorization_endpoint, "authorization_endpoint")?;
+                if let Some((_, query)) = authorization_endpoint.split_once('?') {
+                    let mut scope_seen = settings
+                        .scopes
+                        .as_ref()
+                        .is_some_and(|scopes| !scopes.is_empty());
+                    let mut response_mode_seen = false;
+                    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                        match name.as_ref() {
+                            "scope" if !scope_seen => scope_seen = true,
+                            "response_mode" if value != "query" => {
+                                return Err(config_refusal(
+                                    "settings.authorization_endpoint: response_mode must be query",
+                                ));
+                            }
+                            "response_mode" if !response_mode_seen => response_mode_seen = true,
+                            "response_type"
+                            | "client_id"
+                            | "redirect_uri"
+                            | "state"
+                            | "code_challenge"
+                            | "code_challenge_method"
+                            | "resource"
+                            | "scope"
+                            | "response_mode" => {
+                                return Err(config_refusal(
+                                    "settings.authorization_endpoint: \
+                                     query repeats a login parameter",
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Binding::Connection(Connection {
                     issuer,
                     resource,
                     client_id,
-                    authorization_endpoint: url_of(
-                        &settings.authorization_endpoint,
-                        "authorization_endpoint",
-                    )?
-                    .to_owned(),
+                    authorization_endpoint: authorization_endpoint.to_owned(),
                     token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
-                    scope: settings.scopes.as_ref().and_then(|scopes| {
-                        let mut joined = String::new();
-                        for scope in scopes.iter().filter(|s| !s.trim().is_empty()) {
-                            if !joined.is_empty() {
-                                joined.push(' ');
-                            }
-                            joined.push_str(scope);
+                    scopes: match settings.scopes {
+                        Some(scopes) if scopes.iter().any(|scope| scope.trim().is_empty()) => {
+                            return Err(config_refusal(
+                                "settings.scopes: entries must not be blank",
+                            ));
                         }
-                        (!joined.is_empty()).then_some(joined)
-                    }),
+                        scopes => scopes.unwrap_or_default(),
+                    },
                     max_response,
                 })
             }
         })
     }
 
-    /// The connection settings, when this is an `oauth-connection` instance.
+    /// The connection settings, when this is an `caller-connection` instance.
     pub(crate) fn connection(&self) -> Option<&Connection> {
         match self {
             Binding::Connection(c) => Some(c),
@@ -563,12 +693,12 @@ impl Binding {
     /// Every token endpoint the config names (TRANSPORT-SECURITY-POLICY section 5): the URLs `check` states as
     /// FETCH endpoints. A jwt-bearer binding that names none dials its service account's own `token_uri`; the
     /// Google default is stated for it.
-    pub(crate) fn endpoint(&self) -> &str {
+    pub(crate) fn endpoints(&self) -> Vec<&str> {
         match self {
-            Binding::Jwt(j) => j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI),
-            Binding::Client(c) => &c.token_url,
-            Binding::Exchange(e) => &e.token_url,
-            Binding::Connection(c) => &c.token_endpoint,
+            Binding::Jwt(j) => vec![j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI)],
+            Binding::Client(c) => vec![c.token_url.as_str()],
+            Binding::Exchange(e) => vec![e.token_url.as_str()],
+            Binding::Connection(c) => vec![c.token_endpoint.as_str()],
         }
     }
 }

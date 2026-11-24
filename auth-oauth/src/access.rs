@@ -21,6 +21,7 @@
 //! under `DPoP` (RFC 9449 section 7.1) and a confirmation this plugin cannot verify (any `cnf` member but `jkt`) are
 //! refused: absence of VF_BOUND is never how a bound token is turned away.
 
+use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -112,13 +113,12 @@ impl<'r> Request<'r> {
         }
     }
 
-    /// Every value of header `name`, as header text (visible ASCII, space or tab); a value holding any other byte
-    /// is no text and is skipped.
-    fn values(&self, name: &'static str) -> impl Iterator<Item = &'r str> + '_ {
+    /// Every field value of header `name` before text decoding.
+    fn raw_values(&self, name: &'static str) -> impl Iterator<Item = &'r [u8]> + '_ {
         self.headers
             .iter()
             .filter(move |pair| pair.name.get().eq_ignore_ascii_case(name))
-            .filter_map(|pair| header_text(pair.value.get()))
+            .map(|pair| pair.value.get())
     }
 }
 
@@ -151,7 +151,7 @@ enum Presented<'r> {
 
 fn presented<'r>(req: &Request<'r>) -> Presented<'r> {
     let mut found = None;
-    for value in req.values(AUTHORIZATION) {
+    for value in req.raw_values(AUTHORIZATION).filter_map(header_text) {
         let Some((scheme, token)) = value.split_once(' ') else {
             continue;
         };
@@ -224,20 +224,20 @@ impl Live {
 pub(crate) enum Verdict {
     Live(Live),
     /// Not this issuer's token, and the words a debug line gives it.
-    NotMine(&'static str),
+    NotMine(Cow<'static, str>),
     /// This issuer's token, and it fails: the refusal code and the words a log line gives it (never a token).
     Refused {
         code: u32,
-        why: &'static str,
+        why: String,
     },
-    /// The token names a key the held set does not.
+    /// The host should refresh the issuer's key set before trying again.
     KeysStale,
 }
 
-fn bad(why: &'static str) -> Verdict {
+fn bad(why: impl Into<String>) -> Verdict {
     Verdict::Refused {
         code: kind::BAD_CREDENTIAL,
-        why,
+        why: why.into(),
     }
 }
 
@@ -272,7 +272,12 @@ impl Resource {
 
     /// Hold `set` as the key set.
     pub(crate) fn hold_keys(&self, set: JwkSet) {
-        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(set));
+        let set = Arc::new(set);
+        let displaced = {
+            let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+            keys.replace(set)
+        };
+        drop(displaced);
     }
 
     fn keys(&self) -> Option<Arc<JwkSet>> {
@@ -309,8 +314,8 @@ impl Resource {
     /// Judge `req`.
     ///
     /// # Errors
-    /// FAILED `F_UNAVAILABLE` when no key set has been fetched yet (an outage, never a verdict on the token), and
-    /// the host's crypto failure.
+    /// FAILED `F_UNAVAILABLE` when no key set has been fetched and the token does not name a key.
+    /// Host crypto failures are propagated.
     pub(crate) fn judge<C: Crypto + ?Sized>(
         &self,
         crypto: &C,
@@ -318,7 +323,9 @@ impl Resource {
     ) -> Result<Verdict, Fail> {
         let (scheme, token) = match presented(req) {
             Presented::None => {
-                return Ok(Verdict::NotMine("no Bearer or DPoP credential presented"))
+                return Ok(Verdict::NotMine(Cow::Borrowed(
+                    "no Bearer or DPoP credential presented",
+                )))
             }
             Presented::Several => {
                 return Ok(bad("more than one Bearer or DPoP credential presented"))
@@ -326,19 +333,18 @@ impl Resource {
             Presented::One(scheme, token) => (scheme, token),
         };
         let Some(jws) = Jws::parse(token) else {
-            return Ok(Verdict::NotMine(
+            return Ok(Verdict::NotMine(Cow::Borrowed(
                 "the credential is not a JWT: not this issuer's token",
-            ));
+            )));
         };
-        if jws.claim_str("iss") != Some(self.cfg.issuer.as_str()) {
-            return Ok(Verdict::NotMine("the token does not name this issuer"));
+        if !jws.names_issuer(&self.cfg.issuer) {
+            return Ok(Verdict::NotMine(Cow::Borrowed(
+                "the token does not name this issuer",
+            )));
         }
-        let Some(keys) = self.keys() else {
-            return Err(Fail::failed_because(
-                failed::F_UNAVAILABLE,
-                "the issuer's key set has not been fetched yet; the token cannot be judged",
-            ));
-        };
+        if !jws.has_unique_members() {
+            return Ok(bad("the token repeats a header or claim name"));
+        }
         if !at_jwt(jws.header_str("typ")) {
             return Ok(bad("the token's typ is not at+jwt (RFC 9068 section 4)"));
         }
@@ -347,22 +353,41 @@ impl Resource {
                 "the token names critical header parameters this verifier does not read",
             ));
         }
+        if !jws.encoded_payload() {
+            return Ok(bad("the token's b64 must be true when present"));
+        }
         let Some(alg) = jws.header_str("alg").and_then(Alg::from_name) else {
             return Ok(bad(
                 "the token's algorithm is not an asymmetric one this verifier reads",
             ));
         };
-        if !jws.signature_fits(alg) {
-            return Ok(bad("the token's signature is not the algorithm's length"));
-        }
+        let Some(signature) = jws.signature_for(alg) else {
+            return Ok(bad(
+                "the token’s signature has an invalid encoding or length",
+            ));
+        };
         let kid = jws.header_str("kid");
+        if kid.is_none_or(str::is_empty) && jws.header.get("kid").is_some() {
+            return Ok(bad("the token's kid must be a nonempty string"));
+        }
+        let Some(keys) = self.keys() else {
+            if kid.is_some() {
+                return Ok(Verdict::KeysStale);
+            }
+            return Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the issuer's key set has not been fetched yet; the token cannot be judged",
+            ));
+        };
         let mut candidates = keys.candidates(kid, alg);
         let Some(first) = candidates.next() else {
-            return Ok(Verdict::KeysStale);
+            if kid.is_some_and(|id| !keys.contains_kid(id)) {
+                return Ok(Verdict::KeysStale);
+            }
+            return Ok(bad("no key of the issuer's set matches the token"));
         };
-        // Without a key id, exactly one key must fit before any signature is tried.
         if kid.is_none() && candidates.next().is_some() {
-            return Ok(Verdict::KeysStale);
+            return Ok(bad("the token names no key and more than one key fits"));
         }
         let mut valid = false;
         for key in std::iter::once(first).chain(candidates) {
@@ -370,7 +395,7 @@ impl Resource {
                 alg.sig(),
                 key.material.key(),
                 jws.signing_input.as_bytes(),
-                &jws.signature,
+                &signature,
             ))? {
                 valid = true;
                 break;
@@ -386,15 +411,11 @@ impl Resource {
         if now >= exp {
             return Ok(Verdict::Refused {
                 code: kind::EXPIRED,
-                why: "the token has expired",
+                why: String::from("the token has expired"),
             });
         }
-        if jws.payload.get("nbf").is_some() {
-            match jws.claim_u64("nbf") {
-                Some(nbf) if nbf <= now.saturating_add(CLOCK_SKEW_S) => {}
-                Some(_) => return Ok(bad("the token is not valid yet (nbf)")),
-                None => return Ok(bad("the token's nbf is not an integer")),
-            }
+        if let Err(why) = check_not_before(jws.payload.get("nbf"), now) {
+            return Ok(bad(why));
         }
         let Some(subject) = jws.claim_str("sub").filter(|s| !s.is_empty()) else {
             return Ok(bad("the token names no subject"));
@@ -438,8 +459,8 @@ impl Resource {
         token: &str,
         jkt: &str,
     ) -> Result<Result<Replay, &'static str>, Fail> {
-        let mut proofs = req.values(DPOP);
-        let Some(text) = proofs.next() else {
+        let mut proofs = req.raw_values(DPOP);
+        let Some(value) = proofs.next() else {
             return Ok(Err(
                 "a sender-constrained token was presented without a DPoP proof",
             ));
@@ -447,12 +468,18 @@ impl Resource {
         if proofs.next().is_some() {
             return Ok(Err("more than one DPoP proof presented"));
         }
-        if text.len() > MAX_PROOF_BYTES {
+        if value.len() > MAX_PROOF_BYTES {
             return Ok(Err("the DPoP proof is longer than a proof is read"));
         }
+        let Some(text) = header_text(value) else {
+            return Ok(Err("the DPoP proof is not valid header text"));
+        };
         let Some(proof) = Jws::parse(text) else {
             return Ok(Err("the DPoP proof is not a JWS"));
         };
+        if !proof.has_unique_members() {
+            return Ok(Err("the DPoP proof repeats a header or claim name"));
+        }
         if !proof
             .header_str("typ")
             .is_some_and(|t| t.eq_ignore_ascii_case("dpop+jwt"))
@@ -462,24 +489,32 @@ impl Resource {
         if proof.header.get("crit").is_some() {
             return Ok(Err("the DPoP proof names critical header parameters"));
         }
+        if !proof.encoded_payload() {
+            return Ok(Err("the DPoP proof's b64 must be true when present"));
+        }
         let Some(alg) = proof.header_str("alg").and_then(Alg::from_name) else {
             return Ok(Err("the DPoP proof's algorithm is not an asymmetric one"));
         };
         let Some(jwk) = proof.header.get("jwk") else {
             return Ok(Err("the DPoP proof carries no jwk"));
         };
-        let (material, thumb_input) = match jwks::public_key(jwk) {
+        let (key, thumb_input) = match jwks::signing_key(jwk) {
             Ok(found) => found,
             Err(why) => return Ok(Err(why)),
         };
-        if !material.fits(alg) || !proof.signature_fits(alg) {
+        if !key.fits(alg) {
             return Ok(Err("the DPoP proof's key does not fit its algorithm"));
         }
+        let Some(signature) = proof.signature_for(alg) else {
+            return Ok(Err(
+                "the DPoP proof signature has an invalid encoding or length",
+            ));
+        };
         if !checked(crypto.verify(
             alg.sig(),
-            material.key(),
+            key.material.key(),
             proof.signing_input.as_bytes(),
-            &proof.signature,
+            &signature,
         ))? {
             return Ok(Err("the DPoP proof's signature does not verify"));
         }
@@ -496,42 +531,62 @@ impl Resource {
         let Some(iat) = proof.claim_u64("iat") else {
             return Ok(Err("the DPoP proof states no integer iat"));
         };
-        let until = iat.saturating_add(MAX_PROOF_AGE_S);
-        if now > until || iat > now.saturating_add(CLOCK_SKEW_S) {
+        let Some(ttl_s) = proof_ttl(iat, now) else {
             return Ok(Err("the DPoP proof's iat is outside the window"));
-        }
+        };
         let Some(jti) = proof
             .claim_str("jti")
             .filter(|j| (1..=MAX_JTI_BYTES).contains(&j.len()))
         else {
             return Ok(Err("the DPoP proof's jti is missing, empty or too long"));
         };
-        let token_hash = crypto.sha256(token.as_bytes()).map_err(Fail::from)?;
-        if !digest_matches(token_hash, proof.claim_str("ath")) {
+        let ath = URL_SAFE_NO_PAD.encode(crypto.sha256(token.as_bytes()).map_err(Fail::from)?);
+        if proof.claim_str("ath") != Some(ath.as_str()) {
             return Ok(Err("the DPoP proof's ath is not this token's hash"));
         }
-        let key_hash = crypto
-            .sha256(thumb_input.canonical().as_bytes())
-            .map_err(Fail::from)?;
-        if !digest_matches(key_hash, Some(jkt)) {
+        let thumbprint =
+            URL_SAFE_NO_PAD.encode(crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?);
+        if thumbprint != jkt {
             return Ok(Err(
                 "the DPoP proof's key is not the key the token is bound to",
             ));
         }
         Ok(Ok(Replay {
-            ttl_s: until.saturating_sub(now).max(1),
-            key: format!("dpop/{jkt}/{jti}"),
+            ttl_s,
+            key: format!("dpop/{thumbprint}/{jti}"),
         }))
     }
 }
 
-/// Match the exact unpadded base64url representation of a SHA-256 digest.
-fn digest_matches(digest: [u8; 32], claim: Option<&str>) -> bool {
-    let mut encoded = [0_u8; (32_usize * 8).div_ceil(6)];
-    URL_SAFE_NO_PAD
-        .encode_slice(digest, &mut encoded)
-        .expect("buffer fits the base64url SHA-256 digest");
-    claim.is_some_and(|text| text.as_bytes() == encoded.as_slice())
+/// Whole-second not-before dates before the Unix epoch precede every host clock reading.
+fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
+    let Some(nbf) = nbf else {
+        return Ok(());
+    };
+    if let Some(date) = nbf.as_u64() {
+        if date > now.saturating_add(CLOCK_SKEW_S) {
+            return Err("the token is not valid yet (nbf)");
+        }
+        return Ok(());
+    }
+    if nbf.as_raw_number().is_some_and(|number| {
+        number
+            .as_str()
+            .strip_prefix('-')
+            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        return Ok(());
+    }
+    Err("the token's nbf is not an integer")
+}
+
+/// A proof is valid through its last permitted second. The replay store expires a claim at now + TTL.
+fn proof_ttl(iat: u64, now: u64) -> Option<u64> {
+    let until = iat.saturating_add(MAX_PROOF_AGE_S);
+    if now > until || iat > now.saturating_add(CLOCK_SKEW_S) {
+        return None;
+    }
+    Some(until.saturating_sub(now).saturating_add(1))
 }
 
 /// RFC 9068 section 4: `typ` is `at+jwt` or `application/at+jwt` (media types compare without case).
@@ -546,31 +601,39 @@ fn at_jwt(typ: Option<&str>) -> bool {
     bare.eq_ignore_ascii_case("at+jwt")
 }
 
-/// The token's `aud` as the one audience to state: a string, or an array of exactly one string, as written; an
-/// array of several states none (core then admits it on no audience-bound route).
+/// The token's `aud` as the one audience to state: a string, or an array of exactly one string, as written.
+/// An array of multiple nonempty strings states none (core then admits it on no audience-bound route).
 ///
 /// # Errors
 /// RFC 9068 section 2.2 makes `aud` required: absent, empty or not strings is a refusal.
 fn audience_of(aud: Option<&Value>) -> Result<Option<String>, &'static str> {
+    let empty_audience = "the token names an empty audience";
     let Some(aud) = aud else {
         return Err("the token names no audience");
     };
     let one = if let Some(text) = aud.as_str() {
         Some(text)
     } else if let Some(list) = aud.as_array() {
-        if list.iter().any(|entry| !entry.is_str()) {
-            return Err("the token's aud holds a value that is not a string");
-        }
+        let invalid_entry = "the token's aud holds a value that is not a string";
         match list.as_slice() {
             [] => return Err("the token names no audience"),
-            [only] => only.as_str(),
-            _ => None,
+            [only] => Some(only.as_str().ok_or(invalid_entry)?),
+            entries => {
+                let mut has_empty = false;
+                for entry in entries {
+                    has_empty |= entry.as_str().ok_or(invalid_entry)?.is_empty();
+                }
+                if has_empty {
+                    return Err(empty_audience);
+                }
+                None
+            }
         }
     } else {
         return Err("the token's aud is not a string or a list of strings");
     };
     match one {
-        Some("") => Err("the token names an empty audience"),
+        Some("") => Err(empty_audience),
         Some(text) if text.len() <= VF_AUDIENCE_MAX => Ok(Some(text.to_owned())),
         _ => Ok(None),
     }
@@ -608,9 +671,99 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
         None => (rest, "/"),
     };
     let want_path = if path.is_empty() { "/" } else { path };
-    let normalized_host = host.strip_suffix(":443").unwrap_or(host);
-    let normalized_authority = authority.strip_suffix(":443").unwrap_or(authority);
+    let host_without_default_port = host.strip_suffix(":443").unwrap_or(host);
+    let authority_without_default_port = authority.strip_suffix(":443").unwrap_or(authority);
     !host.is_empty()
-        && normalized_host.eq_ignore_ascii_case(normalized_authority)
+        && host_without_default_port.eq_ignore_ascii_case(authority_without_default_port)
         && htu_path == want_path
+}
+
+#[cfg(test)]
+mod tests {
+    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+
+    use super::{audience_of, check_not_before, proof_ttl, Request, CLOCK_SKEW_S, MAX_PROOF_AGE_S};
+
+    #[test]
+    fn not_before_accepts_whole_pre_epoch_dates_and_observes_clock_skew() {
+        let now = 100;
+        assert!(check_not_before(None, now).is_ok());
+        for (date, valid) in [
+            ("-9223372036854775809", true),
+            ("-1", true),
+            ("0", true),
+            ("160", true),
+            ("161", false),
+            ("18446744073709551615", false),
+            ("-0.5", false),
+            (r#""-1""#, false),
+            ("null", false),
+        ] {
+            let nbf = sonic_rs::from_str(date).unwrap();
+            assert_eq!(check_not_before(Some(&nbf), now).is_ok(), valid, "{date}");
+        }
+    }
+
+    #[test]
+    fn replay_ttl_includes_the_last_second_of_proof_validity() {
+        let issued = 1_000;
+        let last = issued + MAX_PROOF_AGE_S;
+        assert_eq!(proof_ttl(issued, issued), Some(MAX_PROOF_AGE_S + 1));
+        assert_eq!(proof_ttl(issued, last), Some(1));
+        assert_eq!(proof_ttl(issued, last + 1), None);
+        assert_eq!(
+            proof_ttl(issued + CLOCK_SKEW_S, issued),
+            Some(MAX_PROOF_AGE_S + CLOCK_SKEW_S + 1)
+        );
+        assert_eq!(proof_ttl(issued + CLOCK_SKEW_S + 1, issued), None);
+        assert_eq!(proof_ttl(u64::MAX, u64::MAX), Some(1));
+    }
+
+    #[test]
+    fn audience_parser_requires_nonempty_array_members() {
+        for (text, expected) in [
+            (
+                r#"["catalog",""]"#,
+                Err("the token names an empty audience"),
+            ),
+            (
+                r#"["","catalog"]"#,
+                Err("the token names an empty audience"),
+            ),
+            (
+                r#"["",7]"#,
+                Err("the token's aud holds a value that is not a string"),
+            ),
+            (r#"["catalog","warehouse"]"#, Ok(None)),
+        ] {
+            let aud: sonic_rs::Value = sonic_rs::from_str(text).unwrap();
+            assert_eq!(audience_of(Some(&aud)), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn header_count_includes_fields_that_cannot_be_read_as_text() {
+        let headers = [
+            Pair {
+                name: Str::new("x-example"),
+                value: Bytes::new(b"first"),
+            },
+            Pair {
+                name: Str::new("x-example"),
+                value: Bytes::new(b"second\xff"),
+            },
+            Pair {
+                name: Str::new("x-other"),
+                value: Bytes::new(b"unrelated"),
+            },
+        ];
+        let req = Request {
+            method: "",
+            authority: "",
+            path: "",
+            headers: &headers,
+            now_s: 0,
+        };
+        assert_eq!(req.raw_values("x-example").count(), 2);
+    }
 }

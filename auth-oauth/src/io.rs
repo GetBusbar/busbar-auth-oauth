@@ -5,7 +5,7 @@
 //! by handle and one FETCH. The production [`HostIo`] maps each onto the one host service or Need step it is (IF
 //! §5.1, §6.3); the unit tests drive the same mint and login code through a scripted double, so the token-endpoint
 //! behaviour is tested without an ABI host. `random` and `digest` serve the login's PKCE pair, which this plugin
-//! mints itself (E01 phase 2): core mints only the state key and the nonce. The plugin holds no DRBG and no hash of
+//! mints itself (E01 phase 2). Core supplies the state key and nonce. The plugin holds no DRBG and no hash of
 //! its own.
 
 use core::future::Future;
@@ -86,10 +86,11 @@ impl HostIo {
     }
 }
 
-/// The request headers of every token call.
+/// The request headers of every token call. FETCH passes encoded response bodies through unchanged.
 const FORM_HEADERS: &[(&str, &[u8])] = &[
     ("content-type", b"application/x-www-form-urlencoded"),
     ("accept", b"application/json"),
+    ("accept-encoding", b"identity"),
 ];
 
 impl Io for HostIo {
@@ -145,14 +146,17 @@ impl Io for HostIo {
 }
 
 /// The request headers of a key-set fetch.
-const JSON_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/json")];
+const JWKS_HEADERS: &[(&str, &[u8])] = &[
+    ("accept", b"application/jwk-set+json, application/json"),
+    ("accept-encoding", b"identity"),
+];
 
 impl KeysIo for HostIo {
     async fn get(&self, url: &str, max_body: u64) -> Result<TokenReply, NeedErr> {
         let fetch = Fetch {
             method: "GET",
             url,
-            headers: JSON_HEADERS,
+            headers: JWKS_HEADERS,
             body: &[],
             max_body,
             trust: TrustHandle::NONE,

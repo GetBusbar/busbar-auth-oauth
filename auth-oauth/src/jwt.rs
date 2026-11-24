@@ -15,10 +15,8 @@ use base64::Engine as _;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::io::Write;
 
-use crate::config::{config_refusal, Jwt, GOOGLE_TOKEN_URI};
+use crate::config::{config_refusal, oauth_endpoint, Jwt, GOOGLE_TOKEN_URI};
 use crate::io::Io;
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
@@ -54,39 +52,49 @@ struct Claims<'a> {
 
 /// What a mint needs of the service account: the assertion's audience, the endpoint to dial and the signed form
 /// value.
-pub(crate) struct Assertion<'a> {
+pub(crate) struct Assertion {
     /// The token endpoint to POST to: the binding's `token_uri`, else the service account's own.
-    pub endpoint: Cow<'a, str>,
+    pub endpoint: String,
     pub signed: SecureVec,
 }
 
-/// Judge a `jwt-bearer` credential as a mint reads it, signing nothing: `open` refuses a credential no mint could
-/// sign with, as 1.5.5 refused it at `--validate` and at boot.
+/// Check service-account fields and decode the key bytes at open. The host checks their RSA key structure
+/// when signing a mint.
 ///
 /// # Errors
 /// [`account`]'s refusals.
-pub(crate) fn vet(credential: &[u8]) -> Result<(), Fail> {
+pub(crate) fn vet(cfg: &Jwt, credential: &[u8]) -> Result<(), Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
-    account(credential, &mut decoded).map(drop)
+    account(cfg, credential, &mut decoded).map(drop)
 }
 
 /// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
 ///
 /// # Errors
-/// REFUSED `R_CONFIG` for a credential that is not a service-account JSON, that names no `client_email`, or whose
-/// key is not a PKCS#8 PEM, by class only (never echoing any of it).
+/// REFUSED `R_CONFIG` for invalid service-account JSON, a blank `client_email`, an invalid `token_uri`,
+/// or an invalid key encoding. The refusal gives the error class only.
 fn account<'a>(
+    cfg: &Jwt,
     credential: &'a [u8],
     decoded: &'a mut SecureVec,
 ) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
     let sa: ServiceAccount<'a> = sonic_rs::from_slice_borrowed(credential, decoded)
         .map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
-    if sa.client_email.is_empty() {
+    if sa.client_email.trim().is_empty() {
         return Err(config_refusal(
             "credential: the service-account JSON names no client_email",
         ));
     }
-    let der = pem_to_pkcs8_der(sa.private_key)?;
+    if let Some(audience) = sa.token_uri {
+        if audience.trim().is_empty() {
+            return Err(config_refusal("credential: token_uri must not be blank"));
+        }
+        if cfg.token_uri.is_none() {
+            oauth_endpoint(audience)
+                .map_err(|why| config_refusal(format!("credential: token_uri {why}")))?;
+        }
+    }
+    let der = decode_pkcs8_key(sa.private_key)?;
     Ok((sa, der))
 }
 
@@ -99,16 +107,16 @@ const NOT_A_SERVICE_ACCOUNT: &str = "credential: service-account JSON is invalid
 /// The signed assertion for `now` under the service account in `credential`.
 ///
 /// # Errors
-/// REFUSED `R_CONFIG` for a credential that is not a service-account JSON or whose key is not a PKCS#8 PEM
-/// (never echoing any of it); whatever the host's `sign` refuses.
-pub(crate) fn assertion<'a, I: Io>(
+/// [`account`]'s refusals, `R_CONFIG` if the assertion cannot be encoded or its expiry overflows,
+/// and any host signing failure.
+pub(crate) fn assertion<I: Io>(
     io: &I,
-    cfg: &'a Jwt,
+    cfg: &Jwt,
     credential: &[u8],
     now: u64,
-) -> Result<Assertion<'a>, Fail> {
+) -> Result<Assertion, Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
-    let (sa, der) = account(credential, &mut decoded)?;
+    let (sa, der) = account(cfg, credential, &mut decoded)?;
     let audience = sa.token_uri.unwrap_or(GOOGLE_TOKEN_URI);
     let exp = now.checked_add(ASSERTION_LIFETIME_S).ok_or_else(|| {
         config_refusal("the assertion's expiry overflows the clock; no assertion is signed")
@@ -129,29 +137,41 @@ pub(crate) fn assertion<'a, I: Io>(
     append_base64(&mut signed, HEADER)?;
     signed.push(b'.').expect("assertion allocation");
     append_base64(&mut signed, &body)?;
-    let signature = io.sign_rs256(&der, &signed)?;
+    // Adopt the signer's original allocation so the raw grant signature is wiped after encoding.
+    let signature = SecureVec::from(io.sign_rs256(&der, &signed)?);
     signed.push(b'.').expect("assertion allocation");
     append_base64(&mut signed, &signature)?;
-    let endpoint = match (cfg.token_uri.as_deref(), sa.token_uri) {
-        (Some(uri), _) => Cow::Borrowed(uri),
-        (None, Some(uri)) => Cow::Owned(uri.to_owned()),
-        (None, None) => Cow::Borrowed(GOOGLE_TOKEN_URI),
-    };
-    Ok(Assertion { endpoint, signed })
+    Ok(Assertion {
+        endpoint: cfg.token_uri.clone().unwrap_or_else(|| audience.to_owned()),
+        signed,
+    })
 }
 
-/// A PKCS#8 PEM's body as DER: the armor lines and whitespace stripped, the rest base64-decoded. The decode failure
-/// is reported by class, never by the decoder's own text (which names a byte of the key).
-fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, Fail> {
+/// Decode a PKCS#8 PEM or the bare base64 DER accepted by 1.5.5. The host validates the decoded key.
+fn decode_pkcs8_key(key: &str) -> Result<SecureVec, Fail> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    const BAD_ARMOR: &str =
+        "credential: the service-account private_key must use matching PRIVATE KEY PEM boundaries";
+    let mut lines = key.trim().lines();
+    if lines.clone().next().map(str::trim) == Some(BEGIN) {
+        let _ = lines.next();
+        if lines.next_back().map(str::trim) != Some(END) {
+            return Err(config_refusal(BAD_ARMOR));
+        }
+    }
     let mut body = SecureVec::new();
-    for line in pem.lines().filter(|l| !l.starts_with("-----")) {
-        for part in line.split_whitespace() {
-            body.extend_from_slice(part.as_bytes());
+    for line in lines {
+        if line.trim_start().starts_with("-----") {
+            return Err(config_refusal(BAD_ARMOR));
+        }
+        for (offset, c) in line.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+            body.extend_from_slice(&line.as_bytes()[offset..offset + c.len_utf8()]);
         }
     }
     if body.is_empty() {
         return Err(config_refusal(
-            "credential: the service-account private_key is not a PEM key",
+            "credential: the service-account private_key has no base64 key body",
         ));
     }
     let mut der = SecureVec::zeroed(body.len());
@@ -167,11 +187,13 @@ fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, Fail> {
     }
 }
 
-/// Stream an assertion segment into its guarded owner without an encoded String temporary.
+/// Encode the segment directly into guarded scratch, then append it to the guarded assertion.
 fn append_base64(out: &mut SecureVec, bytes: &[u8]) -> Result<(), Fail> {
-    let mut encoder = base64::write::EncoderWriter::new(out, &URL_SAFE_NO_PAD);
-    encoder
-        .write_all(bytes)
-        .and_then(|()| encoder.finish().map(|_| ()))
-        .map_err(|_| config_refusal("the assertion's claims could not be written"))
+    let failed = || config_refusal("the assertion segment could not be encoded");
+    let size = base64::encoded_len(bytes.len(), false).ok_or_else(failed)?;
+    let mut encoded = SecureVec::zeroed(size);
+    let written = URL_SAFE_NO_PAD
+        .encode_slice(bytes, &mut encoded)
+        .map_err(|_| failed())?;
+    out.extend(&encoded[..written]).map_err(|_| failed())
 }

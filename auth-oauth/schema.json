@@ -20,7 +20,7 @@
     },
     "style": {
       "type": "string",
-      "enum": ["jwt-bearer", "oauth-client-credentials", "oauth-token-exchange", "oauth-connection"]
+      "enum": ["jwt-bearer", "oauth-client-credentials", "token-exchange", "caller-connection"]
     },
     "credential": {
       "type": "object",

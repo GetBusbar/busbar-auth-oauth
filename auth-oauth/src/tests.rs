@@ -27,6 +27,7 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
+mod host;
 mod verdict_facts;
 
 /// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
@@ -186,12 +187,9 @@ fn b64url(bytes: &[u8]) -> String {
 }
 
 fn binding(config: &str) -> Binding {
-    let crate::config::Instance::Outbound(binding) =
-        migrate::settle(config.as_bytes()).unwrap().instance
-    else {
-        panic!("expected an outbound binding");
-    };
-    binding
+    let bag: crate::config::Bag =
+        sonic_rs::from_slice(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap();
+    Binding::from_bag(&bag).unwrap()
 }
 
 fn fail_of<T>(r: Result<T, Fail>) -> Fail {
@@ -219,10 +217,10 @@ fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
 
 const CLIENT: &str = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
     "settings":{"token_url":"https://idp.example/token","scope":"read write"}}"#;
-const EXCHANGE: &str = r#"{"style":"oauth-token-exchange","credential":{"$secret":1},
+const EXCHANGE: &str = r#"{"style":"token-exchange","credential":{"$secret":1},
     "settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
 const JWT: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#;
-const CONNECTION: &str = r#"{"style":"oauth-connection","settings":{
+const CONNECTION: &str = r#"{"style":"caller-connection","settings":{
     "issuer":"https://as.example","resource":"https://rs.example","client_id":"cid",
     "redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize",
     "token_endpoint":"https://as.example/token","scopes":["a","b"]}}"#;
@@ -803,16 +801,14 @@ fn connection_cfg(config: &str) -> Binding {
     binding(config)
 }
 
-/// BEGIN's code_challenge is S256 of the verifier it drew from the host and sealed in STATE, never core's (retired)
-/// L_CODE_CHALLENGE; COMPLETE over that STATE sends exactly that verifier, never core's (retired) L_CODE_VERIFIER,
-/// so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
+/// BEGIN.s code_challenge is S256 of the verifier it drew from the host and sealed in STATE (core sends no PKCE input);
+/// COMPLETE over that STATE sends exactly that verifier, so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
 #[test]
 fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state() {
     let begin = login_records(&[
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_STATE_KEY, "state-key"),
-        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
         (atag::L_NONCE, "nonce"),
     ]);
     let b = connection_cfg(CONNECTION);
@@ -835,7 +831,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
     let verifier = b64url(&drawn);
     assert_eq!(verifier.len(), 43);
     let challenge = b64url(&sha256(verifier.as_bytes()));
-    assert_ne!(challenge, "challenge-from-core");
     assert_eq!(
         url,
         format!(
@@ -845,7 +840,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
              &resource=https%3A%2F%2Frs.example"
         )
     );
-    assert!(!url.contains("challenge-from-core"));
     let sealed = std::str::from_utf8(&state).unwrap().to_owned();
     assert_eq!(
         sealed,
@@ -855,7 +849,7 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
     );
     assert!(io.posts().is_empty(), "BEGIN calls no endpoint");
 
-    // COMPLETE over the STATE core sealed, while core still sends a different (retired) L_CODE_VERIFIER.
+    // COMPLETE over the STATE core sealed; core supplies no verifier, so the only one sent is the one in STATE.
     let input = complete_input("code=the-code&state=state-key", &sealed);
     block_on(connect::login(
         &io,
@@ -867,7 +861,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
     assert_eq!(posts.len(), 1);
     let sent = form::query_value(&posts[0].1, "code_verifier").unwrap();
     assert_eq!(sent, verifier);
-    assert_ne!(sent, "verifier-from-core");
     let (_, query) = url.split_once('?').unwrap();
     assert_eq!(
         form::query_value(query, "code_challenge").unwrap(),
@@ -882,7 +875,6 @@ fn a_drbg_failure_at_begin_is_failed_and_answers_no_redirect() {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_STATE_KEY, "state-key"),
-        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
     ]);
     let b = connection_cfg(CONNECTION);
     let io = Script::new(1, "").rng_down();
@@ -914,11 +906,7 @@ fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_min
         panic!("redirect");
     };
     assert!(url.contains("scope=only.this"));
-    let no_state_key = login_records(&[
-        (atag::L_CONNECT, "docs"),
-        (atag::L_REDIRECT_URI, "u"),
-        (atag::L_CODE_CHALLENGE, "c"),
-    ]);
+    let no_state_key = login_records(&[(atag::L_CONNECT, "docs"), (atag::L_REDIRECT_URI, "u")]);
     let fail = fail_of(block_on(connect::login(
         &io,
         b.connection().unwrap(),
@@ -947,8 +935,6 @@ fn complete_input(query: &str, state: &str) -> Reply {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_CALLBACK_QUERY, query),
-        // Core keeps sending its (retired) verifier until phase 2; the plugin must never read it.
-        (atag::L_CODE_VERIFIER, "verifier-from-core"),
         (atag::L_NONCE, "n"),
     ]);
     reply.put(atag::L_STATE, state.as_bytes()).unwrap();
@@ -1020,7 +1006,7 @@ fn complete_refuses_a_foreign_issuer_a_foreign_state_and_a_declined_consent() {
     assert_eq!(foreign_state.code(), kind::SECURITY_CHECK);
     let no_state = run("code=c", "not json");
     assert_eq!(no_state.code(), kind::SECURITY_CHECK);
-    // A STATE that holds no verifier (core's L_CODE_VERIFIER is never a substitute), or one this plugin did not
+    // A STATE that holds no verifier (core supplies none, so nothing substitutes), or one this plugin did not
     // mint, fails the state check before anything is sent.
     let no_verifier = run(
         "code=c",
@@ -1076,54 +1062,69 @@ fn every_style_declares_what_it_consumes() {
         .map(|s| (s.word(), s.flags_item()))
         .collect();
     let mut scope = kind::STYLE_SCOPE.to_le_bytes().to_vec();
-    scope.extend_from_slice(b"oauth-token-exchange");
+    scope.extend_from_slice(b"token-exchange");
     let mut caller = kind::STYLE_CALLER.to_le_bytes().to_vec();
-    caller.extend_from_slice(b"oauth-connection");
+    caller.extend_from_slice(b"caller-connection");
     assert_eq!(
         flags,
         vec![
             ("jwt-bearer", None),
             ("oauth-client-credentials", None),
-            ("oauth-token-exchange", Some(scope)),
-            ("oauth-connection", Some(caller)),
+            ("token-exchange", Some(scope)),
+            ("caller-connection", Some(caller)),
         ]
     );
 }
 
 #[test]
 fn check_states_every_token_endpoint_the_config_names() {
-    assert_eq!(binding(CLIENT).endpoint(), "https://idp.example/token");
-    assert_eq!(binding(EXCHANGE).endpoint(), "https://sts.example/token");
-    assert_eq!(binding(CONNECTION).endpoint(), "https://as.example/token");
-    assert_eq!(binding(JWT).endpoint(), crate::config::GOOGLE_TOKEN_URI);
+    assert_eq!(
+        binding(CLIENT).endpoints(),
+        vec!["https://idp.example/token"]
+    );
+    assert_eq!(
+        binding(EXCHANGE).endpoints(),
+        vec!["https://sts.example/token"]
+    );
+    assert_eq!(
+        binding(CONNECTION).endpoints(),
+        vec!["https://as.example/token"]
+    );
+    assert_eq!(
+        binding(JWT).endpoints(),
+        vec![crate::config::GOOGLE_TOKEN_URI]
+    );
 }
 
 #[test]
 fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each() {
-    let bag = r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{
+    let bag = r#"{"style":"token-exchange","credential":{"$secret":2},"settings":{
         "token_url":"https://sts.example/t","resource":"r","scope":"s","subject":"x","token_uri":null}}"#;
     let settled = migrate::settle(bag.as_bytes()).unwrap();
+    assert!(settled.changed);
     assert_eq!(
         settled.notes,
         vec![
-            "settings.scope: not used by the oauth-token-exchange style; dropped",
-            "settings.subject: not used by the oauth-token-exchange style; dropped",
+            "settings.scope: not used by the token-exchange style; dropped",
+            "settings.subject: not used by the token-exchange style; dropped",
         ]
     );
     assert_eq!(
-        std::str::from_utf8(settled.canonical.as_ref().unwrap()).unwrap(),
-        r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
+        String::from_utf8(settled.canonical.clone()).unwrap(),
+        r#"{"style":"token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
     );
     // The canonical bag is a fixed point: nothing more is converted.
-    let again = migrate::settle(settled.canonical.as_ref().unwrap()).unwrap();
-    assert!(again.canonical.is_none() && again.notes.is_empty());
+    let again = migrate::settle(&settled.canonical).unwrap();
+    assert!(!again.changed && again.notes.is_empty());
+    assert_eq!(again.canonical, settled.canonical);
 }
 
 #[test]
 fn an_absent_settings_object_becomes_empty() {
     let settled = migrate::settle(br#"{"style":"jwt-bearer","credential":{"$secret":1}}"#).unwrap();
+    assert!(settled.changed);
     assert_eq!(
-        String::from_utf8(settled.canonical.unwrap()).unwrap(),
+        String::from_utf8(settled.canonical).unwrap(),
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#
     );
 }
@@ -1170,10 +1171,86 @@ fn a_bag_in_no_known_shape_is_refused_naming_the_field_and_no_value() {
 }
 
 #[test]
+/// The engine's validation contract (config_validation_application: deferred_oauth_credential_does_not_hide_invalid_endpoint_settings,
+/// endpoint_userinfo_is_refused_without_echoing_credentials): a token endpoint is judged before any credential is
+/// read; a missing one says "no `token_url`", a foreign scheme "must use http or https", plaintext toward a host
+/// that is not loopback "must use https", and userinfo is refused; each refusal names the host and never the
+/// userinfo. Plaintext http toward loopback stays admitted here (core's acceptance judges that dial).
+#[test]
+fn a_token_endpoint_is_refused_naming_its_host_and_never_its_userinfo() {
+    let bag = |url: &str| {
+        format!(
+            r#"{{"style":"oauth-client-credentials","credential":{{"$secret":1}},"settings":{{"token_url":"{url}"}}}}"#
+        )
+    };
+    let missing = fail_of(migrate::settle(
+        br#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{}}"#,
+    ));
+    assert!(
+        missing.text().contains("no `token_url`"),
+        "{}",
+        missing.text()
+    );
+    for (url, words, host) in [
+        (
+            "http://login.example.com/token",
+            "must use https",
+            "login.example.com",
+        ),
+        ("http://10.0.0.5:9/token", "must use https", "10.0.0.5"),
+        (
+            "foreign://login.example.com/token",
+            "must use http or https",
+            "login.example.com",
+        ),
+        (
+            "ftp://svcuser:hunter2@login.example.com/token",
+            "userinfo",
+            "login.example.com",
+        ),
+        (
+            "https://svcuser:hunter2@login.example.com/token",
+            "userinfo",
+            "login.example.com",
+        ),
+        (
+            "http://svcuser:hunter2@login.example.com/token",
+            "userinfo",
+            "login.example.com",
+        ),
+        (
+            "https://svcuser:hunter2@169.254.169.254/token",
+            "userinfo",
+            "169.254.169.254",
+        ),
+    ] {
+        let fail = fail_of(migrate::settle(bag(url).as_bytes()));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{url}");
+        let text = fail.text();
+        assert!(
+            text.contains("token_url") && text.contains(words),
+            "{url}: {text}"
+        );
+        assert!(text.contains(host), "{url}: {text}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("svcuser"),
+            "{url}: {text}"
+        );
+    }
+    for url in [
+        "https://login.example.com/token",
+        "http://127.0.0.1:8080/token",
+        "http://localhost/token",
+        "http://[::1]:9/token",
+    ] {
+        assert!(migrate::settle(bag(url).as_bytes()).is_ok(), "{url}");
+    }
+}
+
 fn a_connection_is_a_public_client_and_takes_no_credential() {
     let with_credential = CONNECTION.replace(
-        r#""style":"oauth-connection""#,
-        r#""style":"oauth-connection","credential":{"$secret":1}"#,
+        r#""style":"caller-connection""#,
+        r#""style":"caller-connection","credential":{"$secret":1}"#,
     );
     let fail = fail_of(migrate::settle(with_credential.as_bytes()));
     assert_eq!(fail.code(), refused::R_CONFIG);
