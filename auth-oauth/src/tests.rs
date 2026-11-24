@@ -1579,6 +1579,7 @@ fn complete_checks_state_and_issuer_and_classifies_callback_errors() {
         "unsupported_response_type",
         "invalid_scope",
         "invalid_target",
+        "invalid_authorization_details",
         "server_error",
         "temporarily_unavailable",
     ] {
