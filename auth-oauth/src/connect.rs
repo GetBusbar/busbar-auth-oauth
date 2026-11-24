@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `oauth-connection`
+//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `caller-connection`
 //! instance, a public PKCE client.
 //!
 //! BEGIN mints the PKCE pair (RFC 7636): 32 bytes from the host DRBG (`random`) are the `code_verifier`, base64url
@@ -15,7 +15,7 @@
 //! to core.
 //!
 //! Core mints the state key and the nonce and keeps STATE in a sealed server-side row, so the verifier never
-//! reaches the user agent (E01 phase 2). Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired) are never read.
+//! reaches the user agent. Core sends no PKCE of its own; this plugin mints the pair.
 //!
 //! **STATE layout.** One JSON object with exactly the named members `issuer`, `resource` and `verifier` (all
 //! strings; `verifier` is the 43-character base64url code_verifier). JSON members are self-delimiting and named, so
@@ -229,8 +229,7 @@ impl LoginIn {
                     complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
                 }
                 atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
-                // Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, still sent until phase 2) fall here:
-                // this plugin mints its own PKCE pair and never reads them.
+                // Any other item falls here: this plugin mints its own PKCE pair.
                 _ => {}
             }
         }
@@ -265,7 +264,7 @@ impl LoginAnswer {
     }
 }
 
-/// One login step of an `oauth-connection` instance.
+/// One login step of an `caller-connection` instance.
 pub(crate) async fn login<I: Io>(
     io: &I,
     conn: &Connection,
