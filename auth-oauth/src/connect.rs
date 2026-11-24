@@ -135,21 +135,6 @@ impl Grant {
     }
 }
 
-#[cfg(test)]
-mod grant_tests {
-    use super::{io, GrantWriter, SecureVec, MAX_STORED_GRANT};
-
-    #[test]
-    fn grant_writer_rejects_an_escape_before_writing_it() {
-        let start = MAX_STORED_GRANT - 2;
-        let mut writer = GrantWriter(SecureVec::zeroed(start));
-        let error = sonic_rs::to_writer_io(&mut writer, "\"").unwrap_err();
-        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
-        // The opening quote fits, then the two-byte escape exceeds the remaining byte.
-        assert_eq!(&writer.0[start..], b"\"");
-    }
-}
-
 /// The random bytes one code_verifier draws (RFC 7636 section 4.1: 32 octets).
 const VERIFIER_BYTES: usize = 32;
 /// The code_verifier's length: base64url without padding of [`VERIFIER_BYTES`].
@@ -474,4 +459,19 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         scope: token.scope,
     };
     Ok(LoginAnswer::Grant(grant.encode()?))
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::{io, GrantWriter, SecureVec, MAX_STORED_GRANT};
+
+    #[test]
+    fn grant_writer_rejects_an_escape_before_writing_it() {
+        let start = MAX_STORED_GRANT - 2;
+        let mut writer = GrantWriter(SecureVec::zeroed(start));
+        let error = sonic_rs::to_writer_io(&mut writer, "\"").unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
+        // The opening quote fits, then the two-byte escape exceeds the remaining byte.
+        assert_eq!(&writer.0[start..], b"\"");
+    }
 }
