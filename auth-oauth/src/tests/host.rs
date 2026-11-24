@@ -81,7 +81,6 @@ fn complete_login(state: &[u8]) -> LoginIn<'_> {
         callback_query: "code=test-code&state=test-state",
         state,
         redirect_uri: REDIRECT_URI,
-        code_verifier: "retired-core-verifier",
         nonce: "test-nonce",
         connect: Some("docs"),
     }
@@ -105,7 +104,6 @@ fn the_host_decodes_the_redirect_and_grant_for_a_connection() {
         return_to: "/",
         redirect_uri: REDIRECT_URI,
         state_key: "test-state",
-        code_challenge: "retired-core-challenge",
         nonce: "test-nonce",
         connect: Some("docs"),
         scope: None,
