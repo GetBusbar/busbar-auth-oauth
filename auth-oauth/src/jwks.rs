@@ -354,8 +354,16 @@ pub(crate) fn signing_key(entry: &Value) -> Result<(Jwk, String), &'static str> 
         }
     }
     let (material, thumb_input) = public_key(entry)?;
-    if matches!(&material, Material::Rsa { n, .. } if n.len() > RSA_MAX_SIGNING_MODULUS_BYTES) {
-        return Err("the RSA modulus is longer than 8192 bits");
+    if let Material::Rsa { n, e } = &material {
+        if n.len() > RSA_MAX_SIGNING_MODULUS_BYTES {
+            return Err("the RSA modulus is longer than 8192 bits");
+        }
+        // aws-lc-sys 0.47.0 limits verification exponents to 33 bits in
+        // is_public_component_of_rsa_key_good. A minimally encoded five-byte exponent
+        // fits only when its first byte is 1.
+        if e.len() > 5 || (e.len() == 5 && e.first() != Some(&1)) {
+            return Err("the RSA public exponent is longer than 33 bits");
+        }
     }
     let alg = member(entry, "alg")?
         .map(|name| {
