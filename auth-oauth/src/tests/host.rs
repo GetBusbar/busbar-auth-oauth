@@ -15,7 +15,7 @@ use super::{Grant, CONNECTION, STATE};
 use crate::PLUGIN;
 
 const CLIENT: &[u8] = br#"{"style":"oauth-client-credentials","credential":{"env":"CLIENT"},"settings":{"token_url":"https://idp.example/token"}}"#;
-const EXCHANGE: &[u8] = br#"{"style":"oauth-token-exchange","credential":{"env":"SUBJECT"},"settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
+const EXCHANGE: &[u8] = br#"{"style":"token-exchange","credential":{"env":"SUBJECT"},"settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
 const JWT: &[u8] =
     br#"{"style":"jwt-bearer","credential":{"env":"SERVICE_ACCOUNT"},"settings":{}}"#;
 const VERIFY: &[u8] =
