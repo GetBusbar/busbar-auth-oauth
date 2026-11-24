@@ -16,7 +16,9 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{config_refusal, oauth_endpoint, Jwt, GOOGLE_TOKEN_URI};
+use crate::config::{
+    config_refusal, oauth_endpoint, plaintext_off_loopback, Jwt, GOOGLE_TOKEN_URI,
+};
 use crate::io::Io;
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
@@ -92,6 +94,12 @@ fn account<'a>(
         if cfg.token_uri.is_none() {
             oauth_endpoint(audience)
                 .map_err(|why| config_refusal(format!("credential: token_uri {why}")))?;
+            // The credential's own token_uri is the endpoint dialed: the settings endpoints' plaintext rule.
+            if plaintext_off_loopback(audience) {
+                return Err(config_refusal(
+                    "credential: token_uri must use https: plaintext http is allowed only toward loopback",
+                ));
+            }
         }
     }
     let der = decode_pkcs8_key(sa.private_key)?;

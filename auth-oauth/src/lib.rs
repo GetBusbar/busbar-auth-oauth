@@ -30,8 +30,9 @@
 //! the write-back loads the file. An unmarked credential is never classified or rewritten.
 //!
 //! **Transport security (TRANSPORT-SECURITY-POLICY §5).** `check` declares every token endpoint the config names
-//! (FETCH, egress PROVIDER) and a verifier's key set (FETCH, egress OPEN_WEB); the plugin has no plaintext, loopback
-//! or private-address rule of its own.
+//! (FETCH, egress PROVIDER) and a verifier's key set (FETCH, egress OPEN_WEB). A configured token endpoint (and a
+//! service account's own `token_uri`) is refused at config when it carries userinfo or is plaintext `http` toward a
+//! host other than loopback, as the host's plaintext policy refuses it; the private-address rule is the host's.
 //!
 //! **Access-token verification (`access`).** An instance configured `{verify: {issuer, jwks_url, ...}}` judges the
 //! OAuth access tokens of one external authorization server (RFC 9068) in `verify`, their DPoP sender constraint
@@ -81,7 +82,7 @@ pub const ERRORS: &[u16] = &[
 pub mod errors {
     /// A token endpoint returned a token containing bytes outside visible ASCII (was core's 4014).
     pub const TOKEN_NOT_A_HEADER_VALUE: u16 = 1;
-    /// A token endpoint returned a 2xx response with an empty `access_token` (was core's 4015).
+    /// A token endpoint returned a 2xx response whose `access_token` is missing, empty or not a string (was core's 4015).
     pub const EMPTY_ACCESS_TOKEN: u16 = 2;
     /// A token mint failed: the endpoint was unreachable or answered an error (was core's 4016).
     pub const MINT_FAILED: u16 = 3;
@@ -265,7 +266,7 @@ impl Auth for OAuth {
         };
         let Some(conn) = conn else {
             return Err(unsupported(
-                "login is served only by an caller-connection instance",
+                "login is served only by a caller-connection instance",
             ));
         };
         let answer = connect::login(&HostIo::new(h), conn, step_in).await?;

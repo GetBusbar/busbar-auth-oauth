@@ -11,7 +11,7 @@ First-party signed kind:auth plugin cdylib: the oauth auth, packaged as a droppa
 
 ## What it is for
 
-`busbar-auth-oauth` provides three outbound OAuth styles through the `oauth` auth module. It mints from the operator's credential and presents the resulting bearer; it does not forward a caller's credential.
+`busbar-auth-oauth` provides four outbound OAuth styles through the `oauth` auth module. Three mint from the operator's credential and present the resulting bearer; `caller-connection` presents the token each caller obtained by connecting through a PKCE authorization-code login (`login`), refreshing it with its refresh token. No style forwards the credential a caller presented to Busbar.
 
 ## Config
 
@@ -20,6 +20,7 @@ First-party signed kind:auth plugin cdylib: the oauth auth, packaged as a droppa
 | `jwt-bearer` | Service-account JSON containing `client_email` and a PKCS#8 RSA `private_key` | `token_uri?`, `scope?`, `subject?`, `max_response_bytes?` |
 | `oauth-client-credentials` | `client_id:client_secret` | `token_url`, `scope?`, `max_response_bytes?` |
 | `token-exchange` | Busbar's subject token | `token_url`, `resource`, `subject_token_type?`, `max_response_bytes?` |
+| `caller-connection` | None (a public PKCE client) | `issuer`, `resource`, `client_id`, `redirect_uri`, `authorization_endpoint`, `token_endpoint`, `scopes?`, `max_response_bytes?` |
 
 `jwt-bearer` uses the Google service-account profile of RFC 7523: RS256 with `iss`, `aud`, `iat`, `exp` and a `scope` claim. The default scope is `https://www.googleapis.com/auth/cloud-platform`. It includes `sub` only when `subject` is configured. The host resolves key files through `api_key: {file: <path>}`; the plugin receives JSON and opens no file. A host-judged `token_uri` selects the dial target; the credential's own `token_uri` remains the assertion audience.
 
@@ -37,7 +38,7 @@ A token whose `cnf` names a `jkt` (RFC 9449 DPoP) is accepted only under the `DP
 
 ## Token endpoint egress
 
-Both token endpoint needs are in the `provider` egress class, the class of a dial to an upstream data source. A token endpoint on a private, loopback, link-local or other non-public address is refused by the host connector unless `advanced.allow_destinations` names it (an in-cluster identity provider, for example); once named, it mints, over `http` as well as `https`. A public endpoint needs no entry.
+Both token endpoint needs are in the `provider` egress class, the class of a dial to an upstream data source. A token endpoint on a private, loopback, link-local or other non-public address is refused by the host connector unless `advanced.allow_destinations` names it (an in-cluster identity provider, for example); once named, it mints over `https`. Plaintext `http` is refused at config for any token endpoint (a service account's own `token_uri` included) whose host is not `localhost` or a loopback address literal, and a URL carrying userinfo is refused. A public endpoint needs no entry.
 
 ## Differences from 1.5.5
 

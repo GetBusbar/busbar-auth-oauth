@@ -149,16 +149,20 @@ enum Presented<'r> {
     Several,
 }
 
+/// Every `Bearer` or `DPoP` line counts toward [`Presented::Several`], one whose token is not header text
+/// included; such a token is no credential this verifier reads, so alone it is [`Presented::None`].
 fn presented<'r>(req: &Request<'r>) -> Presented<'r> {
     let mut found = None;
-    for value in req.raw_values(AUTHORIZATION).filter_map(header_text) {
-        let Some((scheme, token)) = value.split_once(' ') else {
+    let mut lines = 0_usize;
+    for value in req.raw_values(AUTHORIZATION) {
+        let Some(space) = value.iter().position(|&b| b == b' ') else {
             continue;
         };
-        let token = token.trim_start_matches(' ');
-        let scheme = if scheme.eq_ignore_ascii_case("bearer") {
+        let (scheme, token) = (&value[..space], &value[space + 1..]);
+        let token = &token[token.iter().take_while(|&&b| b == b' ').count()..];
+        let scheme = if scheme.eq_ignore_ascii_case(b"bearer") {
             Scheme::Bearer
-        } else if scheme.eq_ignore_ascii_case("dpop") {
+        } else if scheme.eq_ignore_ascii_case(b"dpop") {
             Scheme::Dpop
         } else {
             continue;
@@ -166,9 +170,11 @@ fn presented<'r>(req: &Request<'r>) -> Presented<'r> {
         if token.is_empty() {
             continue;
         }
-        if found.replace((scheme, token)).is_some() {
+        lines += 1;
+        if lines > 1 {
             return Presented::Several;
         }
+        found = header_text(token).map(|token| (scheme, token));
     }
     found.map_or(Presented::None, |(s, t)| Presented::One(s, t))
 }
