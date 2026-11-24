@@ -10,7 +10,7 @@
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
 # (crate `busbar-auth-oauth-plugin`). Its one busbar dependency is busbar-plugin-abi; busbar-plugin-test is its one
 # busbar dev-dependency (the safe test host; MIN-3 closure). All Git dependencies on
-# GetBusbar/busbar use the revision recorded in `.busbar-ref`.
+# GetBusbar/busbar use a concrete revision. CI updates it when resolving the tag in `.busbar-ref`.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -19,7 +19,7 @@
 # `deps.toml` row in busbar first. Heal seeds resolution from busbar's lock at the pin; this
 # plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
 # These table-source revisions record generated dependency provenance independently of the
-# runtime SDK revision in `.busbar-ref`; repinning the SDK does not regenerate these tables.
+# runtime SDK revision selected by `.busbar-ref`; repinning the SDK does not regenerate these tables.
 [workspace]
 resolver = "2"
 members = [
@@ -60,7 +60,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-abi is the only busbar dependency, busbar-plugin-test
-# the only busbar dev-dependency. The SDK and runtime use the same revision from `.busbar-ref`.
+# the only busbar dev-dependency. CI resolves the runtime selector in `.busbar-ref` and updates the SDK revision.
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
@@ -170,7 +170,7 @@ ulid = "1"
 # [patch] takes effect only at the consuming workspace root: these rows are core's
 # [patch.crates-io] rows at the pin in `.busbar-ref` that this workspace's graph reaches.
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from the pinned GetBusbar/busbar Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).

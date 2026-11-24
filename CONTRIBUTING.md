@@ -14,8 +14,9 @@ Thanks for your interest in improving `busbar-auth-oauth`.
 
 This Cargo workspace has two crates. `auth-oauth/` implements the plugin, and
 `auth-oauth-plugin/` packages it as a droppable `kind: auth` plugin. The workspace
-pins its Busbar SDK dependencies to the host revision in `.busbar-ref`. Cargo records
-the same revision in `Cargo.lock`. A dropped-in plugin must carry the mechanism and
+pins its Busbar SDK dependencies to a concrete revision in `Cargo.toml` and
+`Cargo.lock`. The `candidate` selector in `.busbar-ref` tells CI which engine tag
+to resolve when updating that pin. A dropped-in plugin must carry the mechanism and
 auth fingerprints expected by that host.
 
 `busbar-release plugin heal` renders fleet configuration using the fleet template

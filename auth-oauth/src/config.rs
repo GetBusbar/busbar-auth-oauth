@@ -426,9 +426,70 @@ fn required<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     }
 }
 
+/// Judge a configured endpoint before a credential is read. Diagnostics may name a parsed host,
+/// but never include user information or the rest of the URL.
+fn validate_endpoint_setting(url: &str, key: &str) -> Result<(), Fail> {
+    let refuse = |why: &str| config_refusal(format!("settings.{key}: {why}"));
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| refuse("must use http or https"))?;
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let named = || {
+        Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(|host| format!(" (host {host})")))
+            .unwrap_or_default()
+    };
+    if authority.contains('@') {
+        return Err(refuse(&format!("must not carry userinfo{}", named())));
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(refuse(&format!("must use http or https{}", named())));
+    }
+    oauth_endpoint(url).map_err(refuse)?;
+    if scheme.eq_ignore_ascii_case("http") {
+        // Require a spelled-out loopback literal or localhost, as the host's plaintext policy does.
+        let host = if let Some(ipv6) = authority.strip_prefix('[') {
+            ipv6.split(']').next().unwrap_or_default()
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        if !is_loopback(host) {
+            return Err(refuse(&format!(
+                "must use https{}: plaintext http is allowed only toward loopback",
+                named()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `host` (as written in a URL, brackets removed) is loopback: `localhost` or a loopback address literal
+/// (127.0.0.0/8, `::1`, an IPv4-mapped loopback).
+fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
 fn url_of<'a>(value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
-    let url = required(value, key)?;
-    oauth_endpoint(url).map_err(|why| config_refusal(format!("settings.{key}: {why}")))?;
+    let url = value
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| {
+            config_refusal(format!(
+                "settings.{key}: required: the binding has no `{key}` (the endpoint it dials)"
+            ))
+        })?;
+    validate_endpoint_setting(url, key)?;
     Ok(url)
 }
 
@@ -533,8 +594,7 @@ impl Binding {
             Style::JwtBearer => {
                 let token_uri = optional_nonblank(&settings.token_uri, "token_uri")?;
                 if let Some(url) = &token_uri {
-                    oauth_endpoint(url)
-                        .map_err(|why| config_refusal(format!("settings.token_uri: {why}")))?;
+                    validate_endpoint_setting(url, "token_uri")?;
                 }
                 Binding::Jwt(Jwt {
                     credential: credential()?,

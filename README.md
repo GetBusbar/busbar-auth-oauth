@@ -44,7 +44,7 @@ The plugin’s `verify` ABI supports external DPoP (RFC 9449). For a token whose
 
 ## Token endpoint egress
 
-Token requests declare the `provider` egress class. The host checks the destination and applies the selected route’s permissions. A provider’s `allow_private: true` applies only to its own configured origin. The host ignores the legacy global `advanced.allow_destinations` list and always refuses cloud metadata and link-local destinations. The verifier fetches its public key set in the `open-web` class, which requires HTTPS.
+Configured token and authorization endpoints require HTTPS, with HTTP allowed for loopback only. Token requests declare the `provider` egress class. The host checks the destination and applies the selected route’s permissions. A provider’s `allow_private: true` applies only to its own configured origin. The host ignores the legacy global `advanced.allow_destinations` list and always refuses cloud metadata and link-local destinations. The verifier fetches its public key set in the `open-web` class, which requires HTTPS.
 
 ## Differences from 1.5.5
 
@@ -54,7 +54,7 @@ Token requests declare the `provider` egress class. The host checks the destinat
 
 ## Build
 
-The locked SDK matches the development host revision in `.busbar-ref`. At that revision the development loader admits images with matching wire fingerprints. Release-engine admission requires a promoted contract, and that revision has no promoted auth contract.
+The `candidate` tag in `.busbar-ref` selects the host. CI resolves it and updates the SDK revision. The checked-in SDK pin is recorded in `Cargo.toml` and `Cargo.lock`. At that pin the development loader admits images with matching wire fingerprints. Release-engine admission requires a promoted contract, and that revision has no promoted auth contract.
 
 ```bash
 cargo build --release --locked -p busbar-auth-oauth-plugin --features dropped-in
