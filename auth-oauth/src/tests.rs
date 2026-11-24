@@ -216,10 +216,10 @@ fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
 
 const CLIENT: &str = r#"{"style":"oauth-client-credentials","credential":{"$secret":1},
     "settings":{"token_url":"https://idp.example/token","scope":"read write"}}"#;
-const EXCHANGE: &str = r#"{"style":"oauth-token-exchange","credential":{"$secret":1},
+const EXCHANGE: &str = r#"{"style":"token-exchange","credential":{"$secret":1},
     "settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
 const JWT: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#;
-const CONNECTION: &str = r#"{"style":"oauth-connection","settings":{
+const CONNECTION: &str = r#"{"style":"caller-connection","settings":{
     "issuer":"https://as.example","resource":"https://rs.example","client_id":"cid",
     "redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize",
     "token_endpoint":"https://as.example/token","scopes":["a","b"]}}"#;
@@ -1061,16 +1061,16 @@ fn every_style_declares_what_it_consumes() {
         .map(|s| (s.word(), s.flags_item()))
         .collect();
     let mut scope = kind::STYLE_SCOPE.to_le_bytes().to_vec();
-    scope.extend_from_slice(b"oauth-token-exchange");
+    scope.extend_from_slice(b"token-exchange");
     let mut caller = kind::STYLE_CALLER.to_le_bytes().to_vec();
-    caller.extend_from_slice(b"oauth-connection");
+    caller.extend_from_slice(b"caller-connection");
     assert_eq!(
         flags,
         vec![
             ("jwt-bearer", None),
             ("oauth-client-credentials", None),
-            ("oauth-token-exchange", Some(scope)),
-            ("oauth-connection", Some(caller)),
+            ("token-exchange", Some(scope)),
+            ("caller-connection", Some(caller)),
         ]
     );
 }
@@ -1097,20 +1097,20 @@ fn check_states_every_token_endpoint_the_config_names() {
 
 #[test]
 fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each() {
-    let bag = r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{
+    let bag = r#"{"style":"token-exchange","credential":{"$secret":2},"settings":{
         "token_url":"https://sts.example/t","resource":"r","scope":"s","subject":"x","token_uri":null}}"#;
     let settled = migrate::settle(bag.as_bytes()).unwrap();
     assert!(settled.changed);
     assert_eq!(
         settled.notes,
         vec![
-            "settings.scope: not used by the oauth-token-exchange style; dropped",
-            "settings.subject: not used by the oauth-token-exchange style; dropped",
+            "settings.scope: not used by the token-exchange style; dropped",
+            "settings.subject: not used by the token-exchange style; dropped",
         ]
     );
     assert_eq!(
         String::from_utf8(settled.canonical.clone()).unwrap(),
-        r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
+        r#"{"style":"token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
     );
     // The canonical bag is a fixed point: nothing more is converted.
     let again = migrate::settle(&settled.canonical).unwrap();
@@ -1248,8 +1248,8 @@ fn a_token_endpoint_is_refused_naming_its_host_and_never_its_userinfo() {
 
 fn a_connection_is_a_public_client_and_takes_no_credential() {
     let with_credential = CONNECTION.replace(
-        r#""style":"oauth-connection""#,
-        r#""style":"oauth-connection","credential":{"$secret":1}"#,
+        r#""style":"caller-connection""#,
+        r#""style":"caller-connection","credential":{"$secret":1}"#,
     );
     let fail = fail_of(migrate::settle(with_credential.as_bytes()));
     assert_eq!(fail.code(), refused::R_CONFIG);

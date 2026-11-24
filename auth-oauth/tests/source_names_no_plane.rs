@@ -89,7 +89,7 @@ fn banned_words(text: &str) -> Vec<(usize, String)> {
 #[test]
 fn the_scan_finds_a_plane_word_and_passes_a_neutral_one() {
     assert_eq!(
-        banned_words("/// `oauth-connection` settings: today's `McpOAuthCfg`, field for field."),
+        banned_words("/// `caller-connection` settings: today's `McpOAuthCfg`, field for field."),
         vec![(1, "mcpoauthcfg".to_owned())]
     );
     assert_eq!(
