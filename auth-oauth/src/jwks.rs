@@ -49,20 +49,6 @@ impl Alg {
         })
     }
 
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Alg::Rs256 => "RS256",
-            Alg::Rs384 => "RS384",
-            Alg::Rs512 => "RS512",
-            Alg::Ps256 => "PS256",
-            Alg::Ps384 => "PS384",
-            Alg::Ps512 => "PS512",
-            Alg::Es256 => "ES256",
-            Alg::Es384 => "ES384",
-            Alg::EdDsa => "EdDSA",
-        }
-    }
-
     /// The host's verify algorithm.
     pub(crate) const fn sig(self) -> Sig {
         match self {
@@ -155,6 +141,35 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
     Ok((text, bytes))
 }
 
+/// The RFC 7638 members of a public key. A key-set refresh needs only the decoded material.
+pub(crate) enum ThumbprintInput<'a> {
+    Rsa {
+        n: &'a str,
+        e: &'a str,
+    },
+    Ec {
+        crv: &'a str,
+        x: &'a str,
+        y: &'a str,
+    },
+    Ed25519 {
+        x: &'a str,
+    },
+}
+
+impl ThumbprintInput<'_> {
+    /// Canonical JSON to hash for a DPoP proof: required members only, sorted by name.
+    pub(crate) fn canonical(&self) -> String {
+        match self {
+            Self::Rsa { n, e } => format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#),
+            Self::Ec { crv, x, y } => {
+                format!(r#"{{"crv":"{crv}","kty":"EC","x":"{x}","y":"{y}"}}"#)
+            }
+            Self::Ed25519 { x } => format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#),
+        }
+    }
+}
+
 /// The public key a JWK object holds, and its RFC 7638 thumbprint input (the required members, in lexicographic
 /// order, no whitespace).
 ///
@@ -162,7 +177,7 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
 /// Text naming why the object is not a usable public key (never echoing it): a private key (`d`), a symmetric key,
 /// an unknown key type or curve, a member that is missing or not base64url, a coordinate of the wrong length, an RSA
 /// modulus under 2048 bits.
-pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str> {
+pub(crate) fn public_key(jwk: &Value) -> Result<(Material, ThumbprintInput<'_>), &'static str> {
     if !jwk.is_object() {
         return Err("the key is not a JSON object");
     }
@@ -178,7 +193,10 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
             if significant < RSA_MIN_MODULUS_BYTES {
                 return Err("the RSA modulus is shorter than 2048 bits");
             }
-            let input = format!(r#"{{"e":"{e_text}","kty":"RSA","n":"{n_text}"}}"#);
+            let input = ThumbprintInput::Rsa {
+                n: n_text,
+                e: e_text,
+            };
             Ok((Material::Rsa { n, e }, input))
         }
         "EC" => {
@@ -198,7 +216,11 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
             point.push(0x04);
             point.extend_from_slice(&x);
             point.extend_from_slice(&y);
-            let input = format!(r#"{{"crv":"{crv}","kty":"EC","x":"{x_text}","y":"{y_text}"}}"#);
+            let input = ThumbprintInput::Ec {
+                crv,
+                x: x_text,
+                y: y_text,
+            };
             let material = if width == 32 {
                 Material::P256(point)
             } else {
@@ -214,11 +236,19 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
             if x.len() != 32 {
                 return Err("an Ed25519 key is not 32 bytes");
             }
-            let input = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x_text}"}}"#);
+            let input = ThumbprintInput::Ed25519 { x: x_text };
             Ok((Material::Ed25519(x), input))
         }
         _ => Err("the key type is not RSA, EC or OKP"),
     }
+}
+
+/// A missing JWK algorithm permits every fitting algorithm. An unknown name permits none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAlgorithm {
+    Unspecified,
+    Named(Alg),
+    Unsupported,
 }
 
 /// One usable signing key of a key set.
@@ -227,14 +257,15 @@ pub(crate) struct Jwk {
     /// Matched against a JWS header's `kid`.
     pub kid: Option<String>,
     /// The one algorithm the key is for (RFC 7517 section 4.4), when it names one.
-    pub alg: Option<String>,
+    alg: KeyAlgorithm,
     pub material: Material,
 }
 
 impl Jwk {
     /// Whether this key may verify a JWS signed with `alg`: its own `alg` absent or equal, and its type fitting.
     fn fits(&self, alg: Alg) -> bool {
-        self.alg.as_deref().is_none_or(|a| a == alg.name()) && self.material.fits(alg)
+        (self.alg == KeyAlgorithm::Unspecified || self.alg == KeyAlgorithm::Named(alg))
+            && self.material.fits(alg)
     }
 }
 
@@ -297,7 +328,12 @@ fn signing_key(entry: &Value) -> Option<Jwk> {
     let (material, _) = public_key(entry).ok()?;
     Some(Jwk {
         kid: member(entry, "kid").ok()?.map(str::to_owned),
-        alg: member(entry, "alg").ok()?.map(str::to_owned),
+        alg: match member(entry, "alg").ok()? {
+            None => KeyAlgorithm::Unspecified,
+            Some(name) => {
+                Alg::from_name(name).map_or(KeyAlgorithm::Unsupported, KeyAlgorithm::Named)
+            }
+        },
         material,
     })
 }

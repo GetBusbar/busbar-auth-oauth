@@ -506,22 +506,32 @@ impl Resource {
         else {
             return Ok(Err("the DPoP proof's jti is missing, empty or too long"));
         };
-        let ath = URL_SAFE_NO_PAD.encode(crypto.sha256(token.as_bytes()).map_err(Fail::from)?);
-        if proof.claim_str("ath") != Some(ath.as_str()) {
+        let token_hash = crypto.sha256(token.as_bytes()).map_err(Fail::from)?;
+        if !digest_matches(token_hash, proof.claim_str("ath")) {
             return Ok(Err("the DPoP proof's ath is not this token's hash"));
         }
-        let thumbprint =
-            URL_SAFE_NO_PAD.encode(crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?);
-        if thumbprint != jkt {
+        let key_hash = crypto
+            .sha256(thumb_input.canonical().as_bytes())
+            .map_err(Fail::from)?;
+        if !digest_matches(key_hash, Some(jkt)) {
             return Ok(Err(
                 "the DPoP proof's key is not the key the token is bound to",
             ));
         }
         Ok(Ok(Replay {
             ttl_s: until.saturating_sub(now).max(1),
-            key: format!("dpop/{thumbprint}/{jti}"),
+            key: format!("dpop/{jkt}/{jti}"),
         }))
     }
+}
+
+/// Match the exact unpadded base64url representation of a SHA-256 digest.
+fn digest_matches(digest: [u8; 32], claim: Option<&str>) -> bool {
+    let mut encoded = [0_u8; (32_usize * 8).div_ceil(6)];
+    URL_SAFE_NO_PAD
+        .encode_slice(digest, &mut encoded)
+        .expect("buffer fits the base64url SHA-256 digest");
+    claim.is_some_and(|text| text.as_bytes() == encoded.as_slice())
 }
 
 /// RFC 9068 section 4: `typ` is `at+jwt` or `application/at+jwt` (media types compare without case).
