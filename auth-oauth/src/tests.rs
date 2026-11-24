@@ -61,7 +61,7 @@ fn rsa_jwk_modulus_requires_odd_minimally_encoded_bytes() {
 }
 
 #[test]
-fn rsa_signing_jwk_modulus_is_limited_to_the_host_verifier_width() {
+fn rsa_signing_jwk_components_are_limited_to_the_host_verifier_widths() {
     use crate::jwks::{public_key, signing_key, Alg, JwkSet};
 
     // An 8192-bit public modulus and another with just one additional bit.
@@ -71,24 +71,43 @@ fn rsa_signing_jwk_modulus_is_limited_to_the_host_verifier_width() {
     modulus[0] = 1;
     modulus.push(1);
     let oversized_n = b64url(&modulus);
-    let supported =
-        format!(r#"{{"kty":"RSA","use":"sig","kid":"supported","n":"{supported_n}","e":"AQAB"}}"#);
-    let oversized =
-        format!(r#"{{"kty":"RSA","use":"sig","kid":"oversized","n":"{oversized_n}","e":"AQAB"}}"#);
+    // The largest 33-bit exponent and the smallest odd 34-bit exponent.
+    let supported_e = b64url(&[1, 0xff, 0xff, 0xff, 0xff]);
+    let oversized_e = b64url(&[2, 0, 0, 0, 1]);
+    let supported = format!(
+        r#"{{"kty":"RSA","use":"sig","kid":"supported","n":"{supported_n}","e":"{supported_e}"}}"#
+    );
+    let oversized_modulus = format!(
+        r#"{{"kty":"RSA","use":"sig","kid":"oversized-modulus","n":"{oversized_n}","e":"AQAB"}}"#
+    );
+    let oversized_exponent = format!(
+        r#"{{"kty":"RSA","use":"sig","kid":"oversized-exponent","n":"{supported_n}","e":"{oversized_e}"}}"#
+    );
     assert!(signing_key(&sonic_rs::from_str(&supported).unwrap()).is_ok());
-    let oversized_key = sonic_rs::from_str(&oversized).unwrap();
-    assert!(public_key(&oversized_key).is_ok());
-    assert!(signing_key(&oversized_key).is_err());
+    for (jwk, reason) in [
+        (
+            &oversized_modulus,
+            "the RSA modulus is longer than 8192 bits",
+        ),
+        (
+            &oversized_exponent,
+            "the RSA public exponent is longer than 33 bits",
+        ),
+    ] {
+        let key = sonic_rs::from_str(jwk).unwrap();
+        assert!(public_key(&key).is_ok());
+        assert_eq!(signing_key(&key).unwrap_err(), reason);
+    }
 
-    let mixed = format!(r#"{{"keys":[{oversized},{supported}]}}"#);
+    let mixed = format!(r#"{{"keys":[{oversized_modulus},{oversized_exponent},{supported}]}}"#);
     let set = JwkSet::parse(mixed.as_bytes()).unwrap();
     let mut candidates = set.candidates(None, Alg::Rs256);
     assert_eq!(candidates.next().unwrap().kid.as_deref(), Some("supported"));
     assert!(candidates.next().is_none());
-    assert_eq!(set.skipped, 1);
+    assert_eq!(set.skipped, 2);
 
     let encryption = format!(
-        r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"RSA-OAEP","kid":"encryption","n":"{oversized_n}","e":"AQAB"}}]}}"#
+        r#"{{"keys":[{{"kty":"RSA","use":"enc","alg":"RSA-OAEP","kid":"encryption","n":"{oversized_n}","e":"{oversized_e}"}}]}}"#
     );
     let set = JwkSet::parse(encryption.as_bytes()).unwrap();
     assert!(set.keys.is_empty());
