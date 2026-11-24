@@ -7,11 +7,11 @@
 //! holds no data of its own, so there is no data marker to refuse as newer.
 //!
 //! The shapes handled:
-//! - an absent or `null` `settings` becomes `{}`;
+//! - an absent or `null` outbound `settings` becomes `{}`;
 //! - a 1.5.5 shared key (`token_url`, `token_uri`, `scope`, `subject`: a 1.5.5 binding carried them whatever its
 //!   style) that the binding's style does not read is dropped, with one report line per key
-//!   (an `oauth-client-credentials` binding reads `token_url` and `scope`; a `jwt-bearer` binding takes
-//!   `scope` and `subject`; every other style ignores them as it always did);
+//!   (`oauth-client-credentials` reads `token_url` and `scope`, `jwt-bearer` reads `token_uri`, `scope` and
+//!   `subject`, and `token-exchange` reads `token_url`);
 //! - a key that is `null` is the same as absent.
 //!
 //! A flat bag with no `style` (the 1.x instance settings, whose style arrived with each `open_outbound`) names no
@@ -22,18 +22,18 @@
 //! `trim_start()`s to `{`, and otherwise as the name of a key file. The plugin cannot see a reference's form (core
 //! hands it `{"$secret": n}`), so it never guesses: core's config migration writes `"$migrated": {"legacy":
 //! ["/credential"]}` into the bag on the one migrating open, and only a slot that marker names is classified.
-//! [`key_file`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the explicit file
-//! reference `{"file": <name>}`; the canonical bag, never carrying the marker, goes back through `Open::settled`,
-//! core writes it back and restarts, and the restarted boot reads the key through the file secret. An unmarked
-//! credential is never classified and never rewritten: a value that is not a service-account key is the mint's
-//! refusal. The plugin reads no file.
+//! [`prepare_credential`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the
+//! explicit file reference `{"file": <name>}`. The canonical bag carries no marker and goes back through
+//! `Open::settled`. Core writes it back and restarts, and the restarted boot reads the key through the file secret.
+//! Open validates an unmarked service-account credential in its original form. The plugin reads no file.
 
 use busbar_plugin_abi::fail::Fail;
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
-use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style};
+use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style, SHAPES};
 use crate::io::Io;
+use crate::{jwt, mint};
 
 /// The report line of a converted 1.5.5 key-file credential. It never names the path.
 pub(crate) const KEY_FILE_NOTE: &str = "credential: a 1.5.5 key-file path became a file reference";
@@ -49,22 +49,28 @@ const CREDENTIAL_SLOT: &str = "/credential";
 pub(crate) struct Settled {
     /// One report line per conversion step taken (never a value).
     pub notes: Vec<String>,
-    /// The validated instance, consumed by open or inspected by check.
-    pub instance: Instance,
-    /// The canonical JSON to return when a conversion took place.
-    pub canonical: Option<Vec<u8>>,
-    /// Only a marked legacy open may need to rewrite the credential after resolving it.
-    legacy: Option<Box<Bag>>,
+    /// Whether the bag was converted: the canonical bag then goes back through `Open::settled`.
+    pub changed: bool,
+    /// The canonical bag, JSON. It never carries core's `$migrated` marker.
+    pub canonical: Vec<u8>,
+    /// Whether core's marker named the credential slot as still carrying its 1.5.5 value.
+    pub legacy_credential: bool,
+}
+
+impl Settled {
+    /// The canonical bag.
+    pub(crate) fn bag(&self) -> &[u8] {
+        &self.canonical
+    }
 }
 
 /// `config` in any shape this plugin has taken, as the current one.
 ///
 /// # Errors
-/// `R_CONFIG`, naming the field and never echoing a value, for a bag in no known shape, one that fails the
+/// `R_CONFIG`, naming the shape or field without echoing a value, for a bag in no known shape, one that fails the
 /// style's own checks, or a `$migrated` marker this plugin cannot honour.
 pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
-    let mut bag: Bag = sonic_rs::from_slice(config)
-        .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
+    let mut bag: Bag = sonic_rs::from_slice(config).map_err(|_| config_refusal(SHAPES))?;
     let mut notes = Vec::new();
     let mut changed = false;
     // Core's marker is a fact about this open, never part of the canonical bag: it is dropped here. Dropping it is
@@ -87,20 +93,18 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
     }
     // The checks the style (or the verifier) makes of its settings run on the converted bag, so a refusal names what
     // is left.
-    let instance = Instance::from_bag(&bag)?;
+    Instance::from_bag(&bag)?;
     let legacy_credential = match &marker {
         Some(marker) => legacy_slots(marker, style)?,
         None => false,
     };
-    let canonical = changed
-        .then(|| sonic_rs::to_vec(&bag))
-        .transpose()
+    let canonical = sonic_rs::to_vec(&bag)
         .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
     Ok(Settled {
         notes,
-        instance,
+        changed,
         canonical,
-        legacy: legacy_credential.then(|| Box::new(bag)),
+        legacy_credential,
     })
 }
 
@@ -174,7 +178,7 @@ pub(crate) fn classify(resolved: &[u8]) -> Result<KeyText<'_>, Fail> {
     match core::str::from_utf8(text) {
         Ok(text) if text.trim_start().starts_with('{') => Ok(KeyText::Inline),
         Ok(text) => Ok(KeyText::KeyFile(text)),
-        // An inline JSON that is not UTF-8 is the mint's refusal, as before.
+        // Preserve the inline classification so open reports a malformed service account.
         Err(_) if text.trim_ascii_start().starts_with(b"{") => Ok(KeyText::Inline),
         Err(_) => Err(config_refusal(
             "credential: not UTF-8 text, so neither a service-account key nor a key-file path",
@@ -196,34 +200,54 @@ struct FileRef<'a> {
     file: &'a str,
 }
 
-/// `open`'s 1.5.5 key-file step for the binding in `settled`. Only when core's marker named the
-/// credential (a `jwt-bearer` binding, on its migrating open) is the credential resolved once (the SECRET Need)
-/// and classified: a key-file name converts the canonical bag and the answer is `true` (the instance must not mint
-/// until a restart loads the file reference). An inline key, and every unmarked credential, is left as it is
-/// (`false`); nothing resolved is kept.
+impl Settled {
+    /// The canonical bag's credential replaced with `{"file": path}` (the same bytes), marked changed, with one
+    /// report line that never names the path.
+    fn convert_key_file(&mut self, path: &str) -> Result<(), Fail> {
+        let bag: Bag = sonic_rs::from_slice(&self.canonical)
+            .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
+        let converted = FileBag {
+            style: bag.style.as_deref().unwrap_or_default(),
+            credential: FileRef { file: path },
+            settings: &bag.settings,
+        };
+        self.canonical = sonic_rs::to_vec(&converted)
+            .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
+        self.changed = true;
+        self.notes.push(KEY_FILE_NOTE.to_owned());
+        Ok(())
+    }
+}
+
+/// Judge the credential of `binding` during open. For a marked `jwt-bearer` credential, use one secret read to
+/// classify the original bytes and validate an inline key. A marked key-file name converts the canonical bag and
+/// returns `true` so the instance waits for a restart to load the file reference. All other bindings follow the
+/// ordinary open validation. Nothing resolved is kept.
 ///
 /// # Errors
-/// The SECRET Need's own failure; [`classify`]'s refusals.
-pub(crate) async fn key_file<I: Io>(io: &I, settled: &mut Settled) -> Result<bool, Fail> {
-    let (Some(bag), Instance::Outbound(Binding::Jwt(jwt))) = (&settled.legacy, &settled.instance)
-    else {
-        return Ok(false);
-    };
-    let resolved = io.secret(jwt.credential).await.map_err(Fail::from)?;
-    match classify(&resolved)? {
-        KeyText::Inline => Ok(false),
-        KeyText::KeyFile(path) => {
-            let converted = FileBag {
-                style: bag.style.as_deref().unwrap_or_default(),
-                credential: FileRef { file: path },
-                settings: &bag.settings,
-            };
-            settled.canonical =
-                Some(sonic_rs::to_vec(&converted).map_err(|_| {
-                    config_refusal("config: the converted bag could not be written")
-                })?);
-            settled.notes.push(KEY_FILE_NOTE.to_owned());
-            Ok(true)
+/// The SECRET Need's own failure or a credential classification, conversion, or validation failure.
+pub(crate) async fn prepare_credential<I: Io>(
+    io: &I,
+    binding: &Binding,
+    settled: &mut Settled,
+) -> Result<bool, Fail> {
+    match binding {
+        Binding::Jwt(cfg) if settled.legacy_credential => {
+            let resolved = io.secret(cfg.credential).await.map_err(Fail::from)?;
+            match classify(&resolved)? {
+                KeyText::Inline => {
+                    jwt::vet(cfg, &resolved)?;
+                    Ok(false)
+                }
+                KeyText::KeyFile(path) => {
+                    settled.convert_key_file(path)?;
+                    Ok(true)
+                }
+            }
+        }
+        _ => {
+            mint::vet(io, binding).await?;
+            Ok(false)
         }
     }
 }

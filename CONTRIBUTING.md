@@ -12,37 +12,47 @@ Thanks for your interest in improving `busbar-auth-oauth`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `auth-oauth/` holds the plugin's logic and `auth-oauth-plugin/` is the thin `cdylib` that packages it as a droppable `kind: auth` plugin. busbar itself is a git dependency
-pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
-are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
-`template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
-and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
-at the pin); change them there, not here.
+This Cargo workspace has two crates. `auth-oauth/` implements the plugin, and
+`auth-oauth-plugin/` packages it as a droppable `kind: auth` plugin. The workspace
+pins its Busbar SDK dependencies to a concrete revision in `Cargo.toml` and
+`Cargo.lock`. The `candidate` selector in `.busbar-ref` tells CI which engine tag
+to resolve when updating that pin. A dropped-in plugin must carry the mechanism and
+auth fingerprints expected by that host.
+
+`busbar-release plugin heal` renders fleet configuration using the fleet template
+(`example-private/busbar-release/template/`), Busbar's plugin registry, and Busbar's
+dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`).
+Make fleet configuration changes in those sources.
+[Busbar plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 
 ## This repo tests itself against busbar
 
-Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+CI runs formatting, strict Clippy, dependency checks, and this repository's Rust
+tests. The SDK auth and migration suites exercise the linked `PLUGIN` through
+the safe test host. `.busbar-ref` identifies the intended published runtime.
+Shared CI selects the development artifact for `BUSBAR_CORE_DEV_SHA` when that
+variable is set. Otherwise, it uses the published development artifact for the
+pinned revision, falling back to the latest published development artifact when
+the pinned artifact is unavailable. The `busbar.core.sha` property in the JUnit
+report records the core revision selected for the run.
 
-Keep product assertions in this repository. Exercise both actual loading paths and retain negative
-cases that distinguish a refused input or failed operation from success. There is no shared kind
-script or generated host adapter. Configure any real service backends and existing test-only
-features in this repository's registry entry; test-image features do not change production builds.
+When updating the runtime pin, take the matching fleet dependency rows, allowed Git
+sources, and lockfile together. The plugin and its host use the same wire contract.
 
-The plugin keeps its own `Cargo.lock`. Heal seeds its resolution from busbar's lock at the pin;
-this does not make the two complete dependency graphs or every resolved version identical.
+Keep product assertions in this repository. Retain cases that check the plugin's
+response to refused inputs and failed operations. Declare any required service
+backends or test-only features in this repository's registry entry.
 
 ## Before you open a pull request
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-auth-oauth-plugin --lib
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oauth_plugin.so" cargo test --release --workspace --locked
 ```
 
-The README's Tests section names any live backend the full suite needs. Add or update
-tests for any behavior change, and update the README when you change behavior or
-config. Keep commits focused and describe what changed, why, and how it was verified.
+Run the workspace tests using the command in [Tests](README.md#tests). To build
+the droppable plugin, use the command in [Build](README.md#build).
+
+Add or update tests for any behavior change, and update the README when you
+change behavior or config. Keep commits focused and describe what changed, why,
+and how it was verified.

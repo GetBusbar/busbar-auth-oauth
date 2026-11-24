@@ -9,25 +9,24 @@
 //! * `jwt-bearer` (RFC 7523, the Google service-account profile): the credential is the service-account JSON; the
 //!   host signs the RS256 assertion (`Host::sign`), the plugin never holds a signing primitive of its own.
 //! * `oauth-client-credentials` (RFC 6749 §4.4): the credential is `client_id:client_secret`.
-//! * `oauth-token-exchange` (RFC 8693): the credential is busbar's own subject token; the per-call down-scope comes
+//! * `token-exchange` (RFC 8693): the credential is busbar's own subject token; the per-call down-scope comes
 //!   as O_SCOPE (`STYLE_SCOPE`).
-//! * `oauth-connection` (§8.3 caller connections): a public PKCE client. `login` with L_CONNECT runs the
+//! * `caller-connection` (§8.3 caller connections): a public PKCE client. `login` with L_CONNECT runs the
 //!   authorization-code flow with a PKCE pair it mints itself (host `random` and `digest`; the verifier rides in
 //!   the STATE core seals) and answers the caller's GRANT; `outbound` presents the
 //!   caller's grant (O_CALLER_GRANT, `STYLE_CALLER`), refreshing it when its remaining validity is below
 //!   F_MIN_VALID_S (GRANT_UPDATE), and answers R_CONNECT_REQUIRED when there is none or the refresh token is dead.
 //!
-//! **Stateless (IF §12.2, §17 P r23).** `outbound` is one mint per call: one FETCH of the token endpoint, then
-//! SET_HEADER `authorization: Bearer <token>` + F_CACHE_S = the issuer's `expires_in` (0 included), or FAILED with
-//! the endpoint's Retry-After fact, or REFUSED. Core owns the credential cache, its single-flight, refresh-ahead,
-//! failure window, rate floor and hold cap; this plugin keeps no token, no cell, no ticket, no scheduler, no
-//! backoff and no timing constant.
+//! **Outbound credentials (IF §12.2).** An outbound call makes at most one token-endpoint FETCH. A live caller
+//! grant that meets the requested minimum needs none. On success the plugin writes SET_HEADER and F_CACHE_S:
+//! the remaining lifetime for a held grant, or the new token’s lifetime after a mint. The host owns storage,
+//! caching and retry timing. The verifier holds its public key set between calls.
 //!
 //! **Migration (round 31).** `open` (and `check`) bring an older bag to the current shape first (`migrate`), keyed
 //! on the bag's own shape (a forwarded settings key the style does not read is dropped); `Open::settled` returns the
 //! converted CONFIG. The plugin holds no data, so it has no data marker to refuse as newer. On the one migrating open
 //! where core's `$migrated` marker names the credential, `open` also converts a 1.5.5 `jwt-bearer` key-file name to a
-//! `{file: <path>}` reference (`migrate::key_file`); that instance refuses every mint until the restart that follows
+//! `{file: <path>}` reference; that instance refuses every mint until the restart that follows
 //! the write-back loads the file. An unmarked credential is never classified or rewritten.
 //!
 //! **Transport security (TRANSPORT-SECURITY-POLICY §5).** `check` declares every token endpoint the config names
@@ -80,9 +79,9 @@ pub const ERRORS: &[u16] = &[
 
 /// The numbers in [`ERRORS`], by name.
 pub mod errors {
-    /// A token endpoint answered a token that holds bytes invalid in a header value (was core's 4014).
+    /// A token endpoint returned a token containing bytes outside visible ASCII (was core's 4014).
     pub const TOKEN_NOT_A_HEADER_VALUE: u16 = 1;
-    /// A token endpoint answered 200 with an empty `access_token` (was core's 4015).
+    /// A token endpoint returned a 2xx response with an empty `access_token` (was core's 4015).
     pub const EMPTY_ACCESS_TOKEN: u16 = 2;
     /// A token mint failed: the endpoint was unreachable or answered an error (was core's 4016).
     pub const MINT_FAILED: u16 = 3;
@@ -119,22 +118,17 @@ impl OAuth {
         io: &I,
         mut settled: migrate::Settled,
     ) -> Result<(OAuth, Vec<String>), Fail> {
-        let awaiting_restart = migrate::key_file(io, &mut settled).await?;
-        let role = match settled.instance {
+        let (role, awaiting_restart) = match Instance::parse(settled.bag())? {
             Instance::Outbound(binding) => {
-                // A converted key-file name is loaded only by the restart that follows the write-back; every other
-                // credential is judged now, so boot refuses a credential no mint could use (1.5.5's boot and
-                // --validate).
-                if !awaiting_restart {
-                    mint::vet(io, &binding).await?;
-                }
-                Role::Outbound(binding)
+                let awaiting_restart =
+                    migrate::prepare_credential(io, &binding, &mut settled).await?;
+                (Role::Outbound(binding), awaiting_restart)
             }
-            Instance::Verify(cfg) => Role::Verify(Resource::new(cfg)),
+            Instance::Verify(cfg) => (Role::Verify(Resource::new(cfg)), false),
         };
         let oauth = OAuth {
             role,
-            settled: settled.canonical,
+            settled: settled.changed.then_some(settled.canonical),
             awaiting_restart,
         };
         Ok((oauth, settled.notes))
@@ -198,8 +192,10 @@ impl Open for OAuth {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settled = migrate::settle(config)?;
-        let (url, class) = settled.instance.endpoint();
-        ends.fetch(url, class);
+        let instance = Instance::parse(settled.bag())?;
+        for (url, class) in instance.endpoints() {
+            ends.fetch(url, class);
+        }
         Ok(())
     }
 
@@ -224,10 +220,9 @@ impl Open for OAuth {
             });
         }
         // The carriers a verifier reads: the token's line (`Bearer` or `DPoP`, so no one scheme word) and the DPoP
-        // proof. Core strips both from every upstream request. Both names until E01 phase 2: the cohort engine reads
-        // only D_CRED_HEADER.
+        // proof. Core strips both from every upstream request.
         for (field, flags) in [(access::AUTHORIZATION, 0), (access::DPOP, kind::CF_PROOF)] {
-            d.item_text(atag::D_CRED_HEADER, field).item_pod_nested(
+            d.item_pod_nested(
                 atag::D_CARRIER,
                 &kind::CarrierRec {
                     place: kind::CF_HEADER,
@@ -251,7 +246,7 @@ impl Auth for OAuth {
                 Ok(())
             }
             Verdict::NotMine(why) => {
-                h.log(level::DEBUG, why);
+                h.log(level::DEBUG, &why);
                 Err(Fail::refused(kind::NOT_MINE))
             }
             Verdict::Refused { code, why } => {
@@ -270,7 +265,7 @@ impl Auth for OAuth {
         };
         let Some(conn) = conn else {
             return Err(unsupported(
-                "login is served only by an oauth-connection instance",
+                "login is served only by an caller-connection instance",
             ));
         };
         let answer = connect::login(&HostIo::new(h), conn, step_in).await?;
@@ -281,17 +276,15 @@ impl Auth for OAuth {
 
     async fn outbound(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
         let binding = self.serving()?;
-        let ask = req.with(mint::Ask::parse)?;
+        let ask = req.with(|bytes| mint::Ask::parse(binding, bytes))?;
         let io = HostIo::new(h);
         // A failed mint carries its error number on the Fail (`Fail::with_error`); core logs and renders it.
-        let answer = mint::outbound(&io, binding, &ask).await?;
-        let mut reply = Reply::new();
-        answer.write(&mut reply)?;
-        Ok(reply)
+        let answer = mint::outbound(&io, binding, ask).await?;
+        answer.reply().map_err(Fail::from)
     }
 
-    /// A verifier's key set, fetched again (core schedules it on F_NEXT_REFRESH_S, and once after a KEYS_STALE
-    /// verify). What was held keeps serving when the fetch fails. An outbound binding holds nothing to refresh.
+    /// Refresh the verifier’s key set and report its next suggested refresh interval. The host can request this
+    /// after a KEYS_STALE verdict. A failed fetch leaves the held set available.
     async fn refresh(&self, h: &'static Host) -> Result<Reply, Fail> {
         let mut reply = Reply::new();
         if let Role::Verify(resource) = &self.role {

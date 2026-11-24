@@ -5,8 +5,8 @@
 //! error. Nothing here is held between calls: a mint is one request, and a failed one is reported with the
 //! endpoint's own Retry-After as a fact (core keeps the window, IF section 12.2).
 //!
-//! No secret reaches a Fail text, a log line or an error number's context: a refusal names the status and the
-//! endpoint's `error` code (a short token from RFC 6749 section 5.2, sanitized) and never the body.
+//! HTTP diagnostics use the status and a sanitized OAuth `error` code (RFC 6749 section 5.2).
+//! Provider response bodies and secret values stay out of Fail text, logs, and error context.
 
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::need::need::NeedErr;
@@ -16,7 +16,7 @@ use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
 use crate::errors;
 use crate::form::Form;
-use crate::io::{Io, TokenCall, TokenReply};
+use crate::io::{credential_text, Io, TokenCall, TokenReply};
 
 /// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
 /// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
@@ -30,13 +30,21 @@ pub(crate) struct Token {
     pub expires_in: u64,
     pub refresh: Option<SecureVec>,
     pub scope: Option<String>,
+    /// A supplied scope was not a unique, syntactically valid OAuth scope string.
+    pub invalid_scope_report: bool,
     /// RFC 8693's `issued_token_type`, when the reply states one.
     pub issued_token_type: Option<String>,
 }
 
+/// The caller's use of the token endpoint, which determines how its HTTP errors are reported.
+pub(crate) enum GrantUse {
+    Outbound,
+    Complete,
+}
+
 /// A token call that did not end in a token.
 pub(crate) enum Rejected {
-    /// The authorization server answered `invalid_grant` (RFC 6749 section 5.2): the grant is dead.
+    /// The authorization server answered HTTP 400 `invalid_grant` (RFC 6749 section 5.2).
     InvalidGrant,
     /// Any other outcome, as the Fail the call answers.
     Fail(Fail),
@@ -57,24 +65,30 @@ impl Rejected {
     }
 }
 
-/// One POST of `form` to `url`: the token, or why not.
+impl From<Fail> for Rejected {
+    fn from(fail: Fail) -> Self {
+        Rejected::Fail(fail)
+    }
+}
+
+/// One POST to the token endpoint. The form is wiped before the reply is interpreted.
 pub(crate) async fn exchange<I: Io>(
     io: &I,
     url: &str,
-    form: &Form,
+    form: Form,
     max_body: u64,
+    grant_use: GrantUse,
 ) -> Result<Token, Rejected> {
     let call = TokenCall {
         url,
         body: form.bytes(),
         max_body,
     };
-    let reply = io
-        .post(&call)
-        .await
-        .map_err(|e| Rejected::Fail(unreached(e)))?;
+    let reply = io.post(&call).await;
+    drop(form);
+    let reply = reply.map_err(|e| Rejected::Fail(unreached(e)))?;
     if !(200..300).contains(&reply.status) {
-        return Err(refusal_of(&reply, io.now_s()));
+        return Err(rejection_of(&reply, io.now_s(), grant_use));
     }
     parse(&reply.body).map_err(Rejected::Fail)
 }
@@ -84,9 +98,9 @@ fn unreached(e: NeedErr) -> Fail {
     Fail::from(e).with_error(errors::MINT_FAILED)
 }
 
-/// What a non-2xx reply is: `invalid_grant` for a dead grant, an outage (FAILED, with the endpoint's Retry-After)
-/// for 408, 429 and 5xx, and otherwise the endpoint declining the request (REFUSED).
-fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
+/// HTTP 400 `invalid_grant` is resolved by the caller. Outbound also preserves explicit credential refusals.
+/// The remaining non-2xx responses are upstream failures, with the endpoint's Retry-After when available.
+fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected {
     let code = oauth_error(&reply.body);
     if reply.status == 400 && code.as_deref() == Some("invalid_grant") {
         return Rejected::InvalidGrant;
@@ -96,37 +110,40 @@ fn refusal_of(reply: &TokenReply, now_s: u64) -> Rejected {
         Some(c) => format!("status {status}, error {c}"),
         None => format!("status {status}"),
     };
-    if reply.status == 408 || reply.status == 429 || reply.status >= 500 {
-        let mut fail = Fail::failed_because(
-            failed::F_UPSTREAM,
-            format!("the token endpoint is not serving ({named})"),
-        )
-        .with_fact(fact::FACT_BACKEND_STATUS, status)
-        .with_error(errors::MINT_FAILED);
-        if let Some(secs) = reply
-            .header("retry-after")
-            .and_then(|v| retry_after_at(v, now_s))
-        {
-            fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
-        }
-        return Rejected::Fail(fail);
+    if matches!(
+        (grant_use, reply.status, code.as_deref()),
+        (GrantUse::Outbound, 401 | 403, _) | (GrantUse::Outbound, 400, Some("invalid_client"))
+    ) {
+        return Rejected::Fail(
+            Fail::refused_because(
+                refused::R_DENIED,
+                format!("the token endpoint refused the request ({named})"),
+            )
+            .with_error(errors::MINT_FAILED),
+        );
     }
-    Rejected::Fail(
-        Fail::refused_because(
-            refused::R_DENIED,
-            format!("the token endpoint refused the request ({named})"),
-        )
-        .with_error(errors::MINT_FAILED),
+    let mut fail = Fail::failed_because(
+        failed::F_UPSTREAM,
+        format!("the token endpoint returned an error ({named})"),
     )
+    .with_fact(fact::FACT_BACKEND_STATUS, status)
+    .with_error(errors::MINT_FAILED);
+    if let Some(secs) = reply
+        .header("retry-after")
+        .and_then(|v| retry_after_at(v, now_s))
+    {
+        fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
+    }
+    Rejected::Fail(fail)
 }
 
 /// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
 fn oauth_error(body: &[u8]) -> Option<String> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded).ok()?;
-    with_field_text(fields.error, |code| {
-        plain_word(code).then(|| code.to_owned())
-    })?
+    let code = field_text(fields.error)?;
+    let code = credential_text(&code);
+    plain_word(code).then(|| code.to_owned())
 }
 
 /// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text.
@@ -141,8 +158,8 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// A successful reply's body as a [`Token`].
 ///
 /// # Errors
-/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one that is no header value
-/// (0001), a `token_type` that is not bearer.
+/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one containing bytes outside visible
+/// ASCII (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded).map_err(|_| {
@@ -152,8 +169,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
         )
         .with_error(errors::MINT_FAILED)
     })?;
-    let guarded = |text: &str| SecureVec::from(text.as_bytes());
-    let access = match with_field_text(fields.access, guarded) {
+    let access = match field_text(fields.access) {
         Some(a) if !a.is_empty() => a,
         _ => {
             return Err(Fail::failed_because(
@@ -166,25 +182,42 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     if !access.iter().all(|b| (0x21..=0x7e).contains(b)) {
         return Err(Fail::failed_because(
             failed::F_PROTOCOL,
-            "the access token holds bytes that are invalid in a header value",
+            "the access token contains bytes outside the visible ASCII range required for a bearer value",
         )
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
-    if with_field_text(fields.kind, |kind| kind.eq_ignore_ascii_case("bearer")) == Some(false) {
-        return Err(Fail::failed_because(
-            failed::F_PROTOCOL,
-            "the token endpoint answered a token_type that is not bearer",
-        )
-        .with_error(errors::MINT_FAILED));
+    if let Some(kind) = field_text(fields.kind) {
+        if !credential_text(&kind).eq_ignore_ascii_case("bearer") {
+            return Err(Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token endpoint answered a token_type that is not bearer",
+            )
+            .with_error(errors::MINT_FAILED));
+        }
     }
+    let scope_present = fields.scope.is_some();
+    let scope = field_text(fields.scope)
+        .filter(|text| !text.is_empty())
+        .map(|text| credential_text(&text).to_owned());
+    let invalid_scope_report = fields.scope_repeated
+        || (scope_present
+            && scope.as_deref().is_none_or(|issued| {
+                !issued.split(' ').all(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+                })
+            }));
     Ok(Token {
         access,
         expires_in: fields
             .expires
             .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
-        refresh: with_field_text(fields.refresh, guarded).filter(|t| !t.is_empty()),
-        scope: with_field_text(fields.scope, str::to_owned).filter(|t| !t.is_empty()),
-        issued_token_type: with_field_text(fields.issued, str::to_owned).filter(|t| !t.is_empty()),
+        refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
+        scope,
+        invalid_scope_report,
+        issued_token_type: field_text(fields.issued).map(|text| credential_text(&text).to_owned()),
     })
 }
 
@@ -192,17 +225,50 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
 /// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
 /// (`None`, which the caller states as 0).
 fn expires_in_s(value: BorrowedRaw<'_>) -> Option<u64> {
-    fn seconds(text: &str) -> Option<u64> {
-        if let Ok(n) = text.parse::<u64>() {
-            return Some(n);
+    let decoded;
+    let text = match value.kind() {
+        JsonType::Number => value.as_json(),
+        JsonType::String => {
+            decoded = field_text(Some(value))?;
+            credential_text(&decoded).trim()
         }
-        text.parse::<f64>().ok().and_then(float_secs)
+        _ => return None,
+    };
+    if let Ok(n) = text.parse::<u64>() {
+        return Some(n);
     }
-    match value.kind() {
-        JsonType::Number => seconds(value.as_json()),
-        JsonType::String => with_field_text(Some(value), |text| seconds(text.trim()))?,
-        _ => None,
+    decimal_secs(text)
+}
+
+fn decimal_secs(text: &str) -> Option<u64> {
+    // Retain the accepted syntax and finite range of the floating-point parser.
+    if text.starts_with('-') || !text.parse::<f64>().ok()?.is_finite() {
+        return None;
     }
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exponent = exponent.parse::<isize>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            isize::MIN
+        } else {
+            isize::MAX
+        }
+    });
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let whole_digits = whole.len().saturating_add_signed(exponent);
+    // Twenty trailing zeroes saturate any nonzero u64 without an unbounded loop.
+    let padding = whole_digits
+        .saturating_sub(whole.len() + fraction.len())
+        .min(20);
+    let digits = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .chain(std::iter::repeat_n(b'0', padding));
+    Some(digits.take(whole_digits).fold(0_u64, |seconds, digit| {
+        seconds
+            .saturating_mul(10)
+            .saturating_add(u64::from(digit - b'0'))
+    }))
 }
 
 /// Original raw members selected by their first decoded key, including a null/wrong-shaped value.
@@ -213,6 +279,7 @@ struct ResponseFields<'a> {
     kind: Option<BorrowedRaw<'a>>,
     expires: Option<BorrowedRaw<'a>>,
     scope: Option<BorrowedRaw<'a>>,
+    scope_repeated: bool,
     issued: Option<BorrowedRaw<'a>>,
     error: Option<BorrowedRaw<'a>>,
 }
@@ -236,7 +303,10 @@ impl<'de> Deserialize<'de> for ResponseFields<'de> {
                         "refresh_token" => Some(&mut fields.refresh),
                         "token_type" => Some(&mut fields.kind),
                         "expires_in" => Some(&mut fields.expires),
-                        "scope" => Some(&mut fields.scope),
+                        "scope" => {
+                            fields.scope_repeated |= fields.scope.is_some();
+                            Some(&mut fields.scope)
+                        }
                         "issued_token_type" => Some(&mut fields.issued),
                         "error" => Some(&mut fields.error),
                         _ => None,
@@ -259,40 +329,37 @@ fn response_fields<'a>(
     body: &'a [u8],
     decoded: &'a mut [u8],
 ) -> Result<ResponseFields<'a>, BorrowedError> {
-    let object = {
-        let raw: BorrowedRaw<'_> = sonic_rs::from_slice_borrowed_native(body, decoded)?;
-        raw.kind() == JsonType::Object
-    };
-    if !object {
-        return Ok(ResponseFields::default());
+    let first = body
+        .iter()
+        .copied()
+        .find(|&byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+    if first == Some(b'{') {
+        sonic_rs::from_slice_borrowed_native(body, decoded)
+    } else {
+        sonic_rs::from_slice_borrowed_native::<BorrowedRaw<'_>>(body, decoded)?;
+        Ok(ResponseFields::default())
     }
-    // The raw-root borrow is gone, so the same guarded arena may hold decoded field names.
-    sonic_rs::from_slice_borrowed(body, decoded)
 }
 
-/// An unescaped string already holds its validated bytes. Decode escapes in a guarded arena.
-fn with_field_text<T>(field: Option<BorrowedRaw<'_>>, read: impl FnOnce(&str) -> T) -> Option<T> {
+/// Unescaped strings copy directly from their validated JSON span. Escapes use a guarded arena.
+fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     let field = field?;
     if field.kind() != JsonType::String {
         return None;
     }
-    let raw = field.as_json();
-    let contents = raw.strip_prefix('"')?.strip_suffix('"')?;
-    if !contents.contains('\\') {
-        return Some(read(contents));
+    let raw = field.as_json().as_bytes();
+    let content = raw.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    if !content.contains(&b'\\') {
+        return Some(SecureVec::from(content));
     }
-    let raw = raw.as_bytes();
     let mut decoded = SecureVec::zeroed(raw.len());
     let text: &str = sonic_rs::from_slice_borrowed(raw, &mut decoded).ok()?;
-    Some(read(text))
-}
-
-fn float_secs(f: f64) -> Option<u64> {
-    (f.is_finite() && f >= 0.0).then_some(f as u64)
+    Some(SecureVec::from(text.as_bytes()))
 }
 
 /// A `Retry-After` `delay-seconds` value (RFC 9110 section 10.2.3).
-fn retry_after_s(text: &str) -> Option<u64> {
+fn retry_after_s(value: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(value).ok()?.trim();
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }
@@ -301,15 +368,26 @@ fn retry_after_s(text: &str) -> Option<u64> {
 
 /// A `Retry-After` header as seconds from `now_s`: seconds as stated, or the IMF-fixdate's distance from now.
 pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
+    if let Some(secs) = retry_after_s(value) {
+        return Some(secs);
+    }
     let text = std::str::from_utf8(value).ok()?.trim();
-    retry_after_s(text).or_else(|| http_date(text).map(|at| at.saturating_sub(now_s)))
+    http_date(text).map(|at| at.saturating_sub(now_s))
 }
 
-/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
+/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds, clamped to zero before 1970.
 fn http_date(text: &str) -> Option<u64> {
-    let mut parts = text.split_whitespace();
-    parts.next()?; // weekday
-    let day: u64 = parts.next()?.parse().ok()?;
+    if text.len() != 29 {
+        return None;
+    }
+    let mut parts = text.split(' ');
+    if !matches!(
+        parts.next()?,
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun,"
+    ) {
+        return None;
+    }
+    let day = fixed_digits(parts.next()?, 2)?;
     let month = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
@@ -325,16 +403,41 @@ fn http_date(text: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year: u64 = parts.next()?.parse().ok()?;
+    let year = fixed_digits(parts.next()?, 4)?;
     let mut clock = parts.next()?.split(':');
-    let hour: u64 = clock.next()?.parse().ok()?;
-    let minute: u64 = clock.next()?.parse().ok()?;
-    let second: u64 = clock.next()?.parse().ok()?;
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    let hour = fixed_digits(clock.next()?, 2)?;
+    let minute = fixed_digits(clock.next()?, 2)?;
+    let second = fixed_digits(clock.next()?, 2)?;
+    let leap_year =
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if clock.next().is_some()
+        || parts.next()? != "GMT"
+        || parts.next().is_some()
+        || !(1..=days_in_month).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
     {
         return None;
     }
-    Some(days_from_civil(year, month, day)? * 86_400 + hour * 3_600 + minute * 60 + second)
+    let Some(days) = days_from_civil(year, month, day) else {
+        return Some(0);
+    };
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn fixed_digits(text: &str, width: usize) -> Option<u64> {
+    if text.len() == width && text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// Days from 1970-01-01 to the civil date (proleptic Gregorian), None before 1970.

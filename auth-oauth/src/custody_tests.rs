@@ -81,6 +81,33 @@ fn token_decode_keeps_first_entry_even_after_null_and_checks_the_whole_body() {
 }
 
 #[test]
+fn token_projection_validates_object_and_nonobject_roots() {
+    let token = token::parse(b" \t\r\n{\"access_token\":\"first\"}\r\n ").unwrap();
+    assert_eq!(token.access.as_slice(), b"first");
+
+    for body in [
+        b" \t\r\n[{\"access_token\":\"nested\"}]\r\n ".as_slice(),
+        br#" "a\u0062" "#,
+        b" null ",
+        b"\tfalse\r",
+        b" 42\n",
+    ] {
+        assert_eq!(
+            fail_of(token::parse(body)).error(),
+            errors::EMPTY_ACCESS_TOKEN
+        );
+    }
+    for body in [
+        b" \t\r\n".as_slice(),
+        b" \x0c{\"access_token\":\"first\"}",
+        br#"[{"access_token":"nested","unknown":"bad\q"}]"#,
+        b"null trailing",
+    ] {
+        assert_eq!(fail_of(token::parse(body)).error(), errors::MINT_FAILED);
+    }
+}
+
+#[test]
 fn ignored_grant_subtrees_keep_the_existing_typed_decoder_depth_policy() {
     #[derive(serde::Deserialize)]
     struct Previous {
@@ -133,6 +160,24 @@ fn token_response_keeps_the_original_native_document_numeric_and_depth_acceptanc
 }
 
 #[test]
+fn token_refresh_strings_preserve_utf8_and_decode_escapes() {
+    for (body, expected) in [
+        (
+            "{\"access_token\":\"t\",\"refresh_token\":\"r/e\u{301}🧪\"}",
+            "r/e\u{301}🧪",
+        ),
+        (
+            r#"{"access_token":"t","refresh_token":"r\/\u0065\u0301\ud83e\uddea"}"#,
+            "r/e\u{301}🧪",
+        ),
+        (r#"{"access_token":"t","refresh_token":"r\"\\x"}"#, "r\"\\x"),
+    ] {
+        let token = token::parse(body.as_bytes()).unwrap();
+        assert_eq!(token.refresh.as_deref(), Some(expected.as_bytes()));
+    }
+}
+
+#[test]
 fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
     for (wire, expected) in [
         ("1e3", 1_000),
@@ -144,6 +189,7 @@ fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
         ("[]", 0),
         ("{}", 0),
         ("\" 7.5 \"", 7),
+        ("\"0.99999999999999999\"", 0), // Rounds to 1.0 in f64.
     ] {
         let body = format!(
             r#"{{"access_token":"a\u0062","expires_in":{wire},"token_type":null,"token_type":"mac"}}"#
@@ -170,7 +216,17 @@ fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
 mod q24 {
     use super::*;
     use busbar_plugin_test::canary_scan::{WipeProof, CANARY_LEN, OFFSET, PAYLOAD_LEN};
-    use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::MutexGuard;
+
+    fn wipe_proof() -> (MutexGuard<'static, ()>, WipeProof) {
+        // Each scanner excludes only its own read buffer. Another concurrent scan could copy our canary.
+        static SCAN: Mutex<()> = Mutex::new(());
+        let guard = SCAN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard, WipeProof::new_text())
+    }
 
     fn document(proof: &WipeProof, escaped: bool, prefix: &[u8], suffix: &[u8]) -> SecureVec {
         let mut credential = SecureVec::zeroed(PAYLOAD_LEN);
@@ -179,14 +235,9 @@ mod q24 {
         let mut input = SecureVec::new();
         input.extend_from_slice(prefix);
         if escaped {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            for byte in credential.iter() {
-                input.extend_from_slice(br"\u00");
-                input.extend_from_slice(&[
-                    HEX[usize::from(*byte >> 4)],
-                    HEX[usize::from(*byte & 15)],
-                ]);
-            }
+            // Escape the first filler byte so the decoder runs and the canary stays visible on the wire.
+            input.extend_from_slice(br"\u0050");
+            input.extend_from_slice(&credential[1..]);
         } else {
             input.extend_from_slice(&credential);
         }
@@ -197,9 +248,10 @@ mod q24 {
     #[test]
     fn grant_roundtrip_releases_plain_escaped_and_serialized_credential_copies() {
         for escaped in [false, true] {
-            let proof = WipeProof::new_text();
+            let (_scan, mut proof) = wipe_proof();
             {
                 let input = document(&proof, escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                proof.assert_held("OAuth live grant input");
                 let held = Grant::decode(&input).unwrap();
                 assert_eq!(held.access.len(), PAYLOAD_LEN);
                 let encoded = held.encode().unwrap();
@@ -217,70 +269,119 @@ mod q24 {
             br#"","expires_at":1,"access":"duplicate"}"#,
             br#"","expires_at":1} trailing"#,
         ] {
-            let proof = WipeProof::new_text();
+            let (_scan, mut proof) = wipe_proof();
             {
-                let input = document(&proof, true, br#"{"access":""#, suffix);
+                // Decode an escape in the credential while leaving the canary visible on the wire.
+                let input = document(&proof, false, br#"{"access":"\u0050"#, suffix);
+                proof.assert_held("OAuth live malformed grant input");
                 assert!(Grant::decode(&input).is_none());
             }
             proof.assert_absent("OAuth escaped grant refusal after credential decode");
         }
     }
 
-    struct PendingPost(Arc<AtomicBool>);
+    #[derive(Default)]
+    struct PendingPost(AtomicBool);
 
     impl Io for PendingPost {
         fn now_s(&self) -> u64 {
             1
         }
         fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
-            panic!("refresh must not sign")
+            panic!("the exchange must not sign")
         }
         fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
-            panic!("refresh must not draw random bytes")
+            panic!("the exchange must not draw random bytes")
         }
         fn sha256(&self, _: &[u8]) -> Result<[u8; 32], Fail> {
-            panic!("refresh must not hash")
+            panic!("the exchange must not hash")
         }
         async fn secret(&self, _: SecretHandle) -> Result<SecureVec, NeedErr> {
-            panic!("caller refresh must not resolve another secret")
+            panic!("the exchange must not resolve a secret")
         }
         async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
             self.0.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
             std::hint::black_box(call.body);
-            panic!("pending refresh resumed")
+            panic!("pending POST resumed")
         }
     }
 
     #[test]
     fn cancelling_pending_refresh_drops_decoded_grant_and_live_form() {
-        let proof = WipeProof::new_text();
-        let input = document(
-            &proof,
-            true,
-            br#"{"access":"public","refresh":""#,
-            br#"","expires_at":0}"#,
-        );
-        let reached = Arc::new(AtomicBool::new(false));
-        let io = PendingPost(reached.clone());
+        let (_scan, proof) = wipe_proof();
+        let io = PendingPost::default();
         let binding = binding(CONNECTION);
-        let mut operation = Box::pin(async move {
-            let ask = Ask {
-                grant: Some(input),
-                ..Ask::default()
-            };
-            mint::outbound(&io, &binding, &ask).await
-        });
+        let ask = {
+            let input = document(
+                &proof,
+                true,
+                br#"{"access":"public","refresh":""#,
+                br#"","expires_at":0}"#,
+            );
+            let records = grant_records(&[&input], 0);
+            Ask::parse(&binding, records.as_bytes()).unwrap()
+        };
+        let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
         let mut context = Context::from_waker(Waker::noop());
         assert!(operation.as_mut().poll(&mut context).is_pending());
-        assert!(reached.load(Ordering::SeqCst));
+        assert!(io.0.load(Ordering::SeqCst));
         drop(operation);
         proof.assert_absent("OAuth pending refresh cancellation with decoded grant and form");
     }
 
     #[test]
+    fn pending_refresh_has_released_the_serialized_grant_and_obsolete_access_token() {
+        let (_scan, proof) = wipe_proof();
+        let io = PendingPost::default();
+        let binding = binding(CONNECTION);
+        let ask = {
+            let input = document(
+                &proof,
+                false,
+                br#"{"access":""#,
+                br#"","refresh":"still-needed","expires_at":0}"#,
+            );
+            let records = grant_records(&[&input], 0);
+            Ask::parse(&binding, records.as_bytes()).unwrap()
+        };
+        let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert!(io.0.load(Ordering::SeqCst));
+        proof.assert_absent("OAuth obsolete grant bytes during pending refresh");
+        drop(operation);
+    }
+
+    #[test]
+    fn pending_callback_has_released_the_consumed_query_and_sealed_state() {
+        let (_scan, proof) = wipe_proof();
+        let input = {
+            let query = document(&proof, false, b"code=test-code&state=", b"");
+            let mut state = SecureVec::from(STATE.as_bytes());
+            let start = STATE.find(STATE_VERIFIER).unwrap();
+            proof.write_canary(&mut state[start..start + CANARY_LEN]);
+            let records = complete_input(credential_text(&query), credential_text(&state));
+            login_in(kind::LOGIN_COMPLETE, &records)
+        };
+        let io = PendingPost::default();
+        let binding = binding(CONNECTION);
+        let mut operation = Box::pin(connect::login(&io, binding.connection().unwrap(), input));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert!(io.0.load(Ordering::SeqCst));
+        // The POST carries the marker once in code_verifier. The callback state query value stays out
+        // of the POST, so either retained input would add a second copy.
+        assert_eq!(
+            proof.canary_copies("OAuth consumed login inputs during pending callback"),
+            1,
+        );
+        drop(operation);
+    }
+
+    #[test]
     fn ordinary_decoded_grant_copy_is_detected_by_the_same_scanner() {
-        let proof = WipeProof::new_text();
+        let (_scan, proof) = wipe_proof();
         let raw = {
             let input = document(&proof, true, br#"{"access":""#, br#"","expires_at":1}"#);
             Grant::decode(&input).unwrap().access.as_slice().to_vec()
@@ -292,7 +393,7 @@ mod q24 {
     #[test]
     fn native_token_success_drops_raw_decoded_and_final_credential_copies() {
         for escaped in [false, true] {
-            let proof = WipeProof::new_text();
+            let (_scan, mut proof) = wipe_proof();
             {
                 let body = document(
                     &proof,
@@ -300,6 +401,7 @@ mod q24 {
                     br#"{"access_token":""#,
                     br#"","token_type":"bEaReR"}"#,
                 );
+                proof.assert_held("OAuth live successful token response body");
                 let token = token::parse(&body).unwrap();
                 assert_eq!(token.access.len(), PAYLOAD_LEN);
                 std::hint::black_box(token.access.as_slice());
@@ -310,29 +412,46 @@ mod q24 {
 
     #[test]
     fn native_token_late_failure_retains_only_the_sanitized_consumer_error() {
-        for suffix in [
-            br#"","unknown":"bad\q"}"#.as_slice(),
-            br#"","unknown":"\ud800"}"#,
-            br#""} trailing"#,
-            br#"","token_type":"mac"}"#,
+        const MALFORMED_JSON: &str = "the token endpoint answered a body that is not JSON";
+        for (suffix, expected_text) in [
+            (br#"","unknown":"bad\q"}"#.as_slice(), MALFORMED_JSON),
+            (br#"","unknown":"\ud800"}"#, MALFORMED_JSON),
+            (br#""} trailing"#, MALFORMED_JSON),
+            (
+                br#"","token_type":"mac"}"#,
+                "the token endpoint answered a token_type that is not bearer",
+            ),
         ] {
-            let proof = WipeProof::new_text();
+            let (_scan, mut proof) = wipe_proof();
             let (fail, text) = {
-                let body = document(&proof, true, br#"{"access_token":""#, suffix);
+                let body = document(&proof, false, br#"{"access_token":"\u0050"#, suffix);
+                proof.assert_held("OAuth live token response body");
                 let fail = fail_of(token::parse(&body));
                 assert_eq!(fail.error(), errors::MINT_FAILED);
                 let text = fail.text().to_owned();
                 (fail, text)
             };
             proof.assert_absent("OAuth native token late refusal with retained Fail/text");
+            assert_eq!(text, expected_text);
             std::hint::black_box((&fail, &text));
         }
     }
 
-    struct ImmediateReply(Mutex<Option<TokenReply>>);
+    struct ImmediateReply {
+        reply: Mutex<Option<TokenReply>>,
+        form_release: Mutex<Option<WipeProof>>,
+    }
 
     impl Io for ImmediateReply {
         fn now_s(&self) -> u64 {
+            let proof = self.form_release.lock().unwrap().take();
+            if let Some(proof) = proof {
+                assert!(
+                    self.reply.lock().unwrap().is_none(),
+                    "POST must have returned"
+                );
+                proof.assert_absent("OAuth form before interpreting the token endpoint error");
+            }
             1
         }
         fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
@@ -348,29 +467,78 @@ mod q24 {
             panic!("error projection must not resolve another secret")
         }
         async fn post(&self, _: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
-            Ok(self.0.lock().unwrap().take().unwrap())
+            Ok(self.reply.lock().unwrap().take().unwrap())
         }
     }
 
     #[test]
-    fn native_error_body_retains_no_unknown_credential_or_parse_excerpt() {
-        for suffix in [
-            br#"","error":"server_error"}"#.as_slice(),
-            br#"","late":"bad\q"}"#,
+    fn token_exchange_wipes_the_form_before_interpreting_an_error_reply() {
+        let (_scan, proof) = wipe_proof();
+        let form = {
+            let credential = document(&proof, false, b"", b"");
+            let form = Form::new().pair("client_secret", credential_text(&credential));
+            assert!(form.bytes().ends_with(&credential));
+            form
+        };
+        let io = ImmediateReply {
+            reply: Mutex::new(Some(TokenReply {
+                status: 503,
+                headers: vec![],
+                body: SecureVec::from(br#"{"error":"server_error"}"#.as_slice()),
+            })),
+            form_release: Mutex::new(Some(proof)),
+        };
+        let result = block_on(token::exchange(
+            &io,
+            "https://idp.example/token",
+            form,
+            1_048_576,
+            token::GrantUse::Outbound,
+        ));
+        let Err(token::Rejected::Fail(fail)) = result else {
+            panic!("503 must be a failed mint");
+        };
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        assert!(
+            io.form_release.lock().unwrap().is_none(),
+            "error handling must observe form release"
+        );
+    }
+
+    #[test]
+    fn native_error_body_wipes_the_credential_and_reports_only_public_details() {
+        for (suffix, expected_text) in [
+            (
+                br#"","error":"server_error"}"#.as_slice(),
+                "the token endpoint returned an error (status 503, error server_error)",
+            ),
+            (
+                br#"","late":"bad\q"}"#,
+                "the token endpoint returned an error (status 503)",
+            ),
         ] {
-            let proof = WipeProof::new_text();
+            let (_scan, mut proof) = wipe_proof();
             let (fail, text) = {
-                let body = document(&proof, true, br#"{"private":""#, suffix);
-                let io = ImmediateReply(Mutex::new(Some(TokenReply {
-                    status: 503,
-                    headers: vec![],
-                    body,
-                })));
+                // Keep the canary literal so the scanner can find it in both wire and decoded bytes.
+                let body = document(&proof, false, br#"{"private":"\u0050"#, suffix);
+                proof.assert_held("OAuth live error response body");
+                let io = ImmediateReply {
+                    reply: Mutex::new(Some(TokenReply {
+                        status: 503,
+                        headers: vec![],
+                        body,
+                    })),
+                    form_release: Mutex::new(None),
+                };
                 let result = block_on(token::exchange(
                     &io,
                     "https://idp.example/token",
-                    &Form::new(),
+                    Form::new(),
                     1_048_576,
+                    token::GrantUse::Outbound,
                 ));
                 let fail = match result {
                     Err(token::Rejected::Fail(fail)) => fail,
@@ -384,6 +552,7 @@ mod q24 {
                 (fail, text)
             };
             proof.assert_absent("OAuth native error body with retained Fail/text");
+            assert_eq!(text, expected_text);
             std::hint::black_box((&fail, &text));
         }
     }

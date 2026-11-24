@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `oauth-connection`
+//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for an `caller-connection`
 //! instance, a public PKCE client.
 //!
 //! BEGIN mints the PKCE pair (RFC 7636): 32 bytes from the host DRBG (`random`) are the `code_verifier`, base64url
@@ -15,13 +15,15 @@
 //! to core.
 //!
 //! Core mints the state key and the nonce and keeps STATE in a sealed server-side row, so the verifier never
-//! reaches the user agent (E01 phase 2). Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired) are never read.
+//! reaches the user agent. Core sends no PKCE of its own; this plugin mints the pair.
 //!
 //! **STATE layout.** One JSON object with exactly the named members `issuer`, `resource` and `verifier` (all
 //! strings; `verifier` is the 43-character base64url code_verifier). JSON members are self-delimiting and named, so
 //! no value can run into another; a duplicate or missing member, a verifier of another length or alphabet, or bytes
 //! that are not this object are REFUSED SECURITY_CHECK at COMPLETE. The encoded STATE and its decode arena are held
 //! in the shared guarded byte owner, wiped on drop.
+
+use std::io::{self, Write};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -34,9 +36,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::Connection;
 use crate::form::{self, Form};
 use crate::io::{credential_text, Io};
-use crate::token::{self, plain_word, Rejected};
+use crate::token::{self, plain_word, GrantUse, Rejected};
 
 /// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Grant {
     pub access: SecureVec,
     pub refresh: Option<SecureVec>,
@@ -68,8 +71,30 @@ struct Wire<'a> {
     scope: Option<&'a str>,
 }
 
+/// The serialized JSON byte limit within the published host's 64 KiB record, after its 16-byte IV and 32-byte MAC.
+const MAX_STORED_GRANT: usize = 64 * 1024 - 16 - 32;
+
+/// Write serialized grant fragments directly into guarded storage within the host's limit.
+struct GrantWriter(SecureVec);
+
+impl Write for GrantWriter {
+    fn write(&mut self, fragment: &[u8]) -> io::Result<usize> {
+        let remaining = MAX_STORED_GRANT
+            .checked_sub(self.0.len())
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        if fragment.len() > remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.write(fragment)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 impl Grant {
-    /// The grant core stores.
+    /// Encode the grant within the JSON byte limit of the host's sealed record.
     pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
         let wire = WireRef {
             access: credential_text(&self.access),
@@ -77,14 +102,18 @@ impl Grant {
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
         };
-        let mut encoded = SecureVec::new();
-        sonic_rs::to_writer_io(&mut encoded, &wire).map_err(|_| {
-            Fail::failed_because(
-                busbar_plugin_abi::fail::failed::F_INTERNAL,
-                "the grant could not be encoded",
-            )
+        let mut writer = GrantWriter(SecureVec::new());
+        sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
+            if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                Fail::failed_because(
+                    failed::F_LIMIT,
+                    "the OAuth connection grant exceeds the host's sealed record limit",
+                )
+            } else {
+                internal("the grant could not be encoded")
+            }
         })?;
-        Ok(encoded)
+        Ok(writer.0)
     }
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
@@ -179,7 +208,6 @@ impl LoginIn {
             state: None,
             redirect_uri: None,
         };
-        let mut redirect_uri = None;
         let text = |rec: &busbar_plugin_abi::records::Rec<'_>| -> Result<String, Fail> {
             Ok(rec.text()?.to_owned())
         };
@@ -190,27 +218,24 @@ impl LoginIn {
                     begin.connect = true;
                     complete.connect = true;
                 }
-                atag::L_REDIRECT_URI => redirect_uri = Some(text(&rec)?),
+                atag::L_REDIRECT_URI => {
+                    let uri = text(&rec)?;
+                    complete.redirect_uri = Some(uri.clone());
+                    begin.redirect_uri = Some(uri);
+                }
                 atag::L_STATE_KEY => begin.state_key = Some(text(&rec)?),
                 atag::L_SCOPE => begin.scope = Some(text(&rec)?),
                 atag::L_CALLBACK_QUERY => {
                     complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
                 }
                 atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
-                // Core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, still sent until phase 2) fall here:
-                // this plugin mints its own PKCE pair and never reads them.
+                // Any other item falls here: this plugin mints its own PKCE pair.
                 _ => {}
             }
         }
         match step {
-            kind::LOGIN_BEGIN => {
-                begin.redirect_uri = redirect_uri;
-                Ok(LoginIn::Begin(begin))
-            }
-            kind::LOGIN_COMPLETE => {
-                complete.redirect_uri = redirect_uri;
-                Ok(LoginIn::Complete(complete))
-            }
+            kind::LOGIN_BEGIN => Ok(LoginIn::Begin(begin)),
+            kind::LOGIN_COMPLETE => Ok(LoginIn::Complete(complete)),
             _ => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
@@ -239,7 +264,7 @@ impl LoginAnswer {
     }
 }
 
-/// One login step of an `oauth-connection` instance.
+/// One login step of an `caller-connection` instance.
 pub(crate) async fn login<I: Io>(
     io: &I,
     conn: &Connection,
@@ -301,20 +326,21 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
         .ok_or_else(|| missing("the login carries no L_STATE_KEY"))?;
     let verifier = new_verifier(io)?;
     let challenge = challenge_of(io, &verifier)?;
-    let scope = input
-        .scope
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(conn.scope.as_deref());
+    let scope = match input.scope.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(s) => Some(s.to_owned()),
+        None if conn.scopes.is_empty() => None,
+        None => Some(conn.scopes.join(" ")),
+    };
     let query = Form::new()
         .pair("response_type", "code")
         .pair("client_id", &conn.client_id)
         .pair("redirect_uri", redirect_uri)
-        .pair_opt("scope", scope)
+        .pair_opt("scope", scope.as_deref())
         .pair("state", state_key)
         .pair("code_challenge", &challenge)
         .pair("code_challenge_method", "S256")
-        .pair("resource", &conn.resource);
+        .pair("resource", &conn.resource)
+        .into_query();
     let state = State {
         issuer: &conn.issuer,
         resource: &conn.resource,
@@ -322,12 +348,17 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
     }
     .encode()?;
     Ok(LoginAnswer::Redirect {
-        url: form::with_query(&conn.authorization_endpoint, query.as_query()),
+        url: form::with_query(&conn.authorization_endpoint, &query).ok_or_else(|| {
+            crate::config::config_refusal(
+                "settings.authorization_endpoint: query repeats a login parameter",
+            )
+        })?,
         state,
     })
 }
 
-async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
+/// Check the sealed state and build the request before releasing the callback, state and decoded code.
+fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, Fail> {
     if !input.connect {
         return Err(only_connect());
     }
@@ -356,38 +387,71 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         return Err(security("the login state is not this connection's"));
     }
     let verifier = state.verifier;
-    if let Some(declined) = form::query_value(query, "error") {
-        let named = if plain_word(&declined) {
-            declined
-        } else {
-            String::from("unreadable")
-        };
+    // RFC 9207: a stated issuer must match the configured issuer, including on a provider refusal.
+    // Providers that omit it still work.
+    let issuer = form::query_issuer(query).map_err(security)?;
+    if issuer
+        .as_deref()
+        .is_some_and(|issuer| issuer != conn.issuer.as_bytes())
+    {
+        return Err(security(
+            "the authorization response names an issuer other than the configured one",
+        ));
+    }
+    if let Some(raw) = form::query_field(query, "error") {
+        let decoded = form::decode(raw);
+        let named = decoded
+            .as_deref()
+            .map(credential_text)
+            .filter(|code| plain_word(code))
+            .unwrap_or("unreadable");
+        if matches!(
+            named,
+            "invalid_request"
+                | "unauthorized_client"
+                | "unsupported_response_type"
+                | "invalid_scope"
+                | "invalid_target"
+                | "invalid_authorization_details"
+                | "server_error"
+                | "temporarily_unavailable"
+        ) {
+            return Err(Fail::failed_because(
+                failed::F_UPSTREAM,
+                format!("the authorization server could not complete the connection ({named})"),
+            ));
+        }
         return Err(Fail::refused_because(
             refused::R_DENIED,
             format!("the authorization server declined the connection ({named})"),
         ));
     }
-    // RFC 9207: an `iss` the server states must be the configured issuer; one it does not state is accepted.
-    if let Some(iss) = form::query_value(query, "iss") {
-        if iss != conn.issuer {
-            return Err(security(
-                "the authorization response names an issuer other than the configured one",
-            ));
-        }
-    }
     let code = form::query_secret(query, "code")
         .filter(|c| !c.is_empty())
         .ok_or_else(|| missing("the authorization response carries no code"))?;
-    let body = Form::new()
+    Ok(Form::new()
         .pair("grant_type", "authorization_code")
         .pair("code", credential_text(&code))
         .pair("redirect_uri", redirect_uri)
         .pair("client_id", &conn.client_id)
         .pair("code_verifier", verifier)
-        .pair("resource", &conn.resource);
-    let token = token::exchange(io, &conn.token_endpoint, &body, conn.max_response)
-        .await
-        .map_err(Rejected::into_fail)?;
+        .pair("resource", &conn.resource))
+}
+
+async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
+    let body = authorization_code_form(conn, input)?;
+    let token = token::exchange(
+        io,
+        &conn.token_endpoint,
+        body,
+        conn.max_response,
+        GrantUse::Complete,
+    )
+    .await
+    .map_err(|rejected| match rejected {
+        Rejected::InvalidGrant => security("the authorization code or its binding was rejected"),
+        Rejected::Fail(fail) => fail,
+    })?;
     let grant = Grant {
         access: token.access,
         refresh: token.refresh,
@@ -395,4 +459,19 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         scope: token.scope,
     };
     Ok(LoginAnswer::Grant(grant.encode()?))
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::{io, GrantWriter, SecureVec, MAX_STORED_GRANT};
+
+    #[test]
+    fn grant_writer_rejects_an_escape_before_writing_it() {
+        let start = MAX_STORED_GRANT - 2;
+        let mut writer = GrantWriter(SecureVec::zeroed(start));
+        let error = sonic_rs::to_writer_io(&mut writer, "\"").unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
+        // The opening quote fits, then the two-byte escape exceeds the remaining byte.
+        assert_eq!(&writer.0[start..], b"\"");
+    }
 }

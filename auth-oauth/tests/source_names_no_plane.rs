@@ -32,7 +32,7 @@ const BANNED: &[&str] = &[
 ];
 
 /// This file: it lists the words, so it is the one source not scanned.
-const SELF: &str = "source_names_no_plane.rs";
+const SELF: &str = "tests/source_names_no_plane.rs";
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -40,13 +40,20 @@ fn crate_dir() -> PathBuf {
 
 /// Every file under `dir` (recursively), sorted.
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let entries =
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+    let mut paths: Vec<PathBuf> = entries
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("cannot read an entry in {}: {e}", dir.display()))
+                .path()
+        })
+        .collect();
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let metadata = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("cannot read metadata for {}: {e}", path.display()));
+        if metadata.is_dir() {
             files_under(&path, out);
         } else {
             out.push(path);
@@ -68,7 +75,8 @@ fn sources() -> Vec<PathBuf> {
         files_under(&dir, &mut files);
     }
     files.push(logic.join("schema.json"));
-    files.retain(|f| f.file_name().is_none_or(|n| n != SELF));
+    let self_path = logic.join(SELF);
+    files.retain(|f| f != &self_path);
     files
 }
 
@@ -89,7 +97,7 @@ fn banned_words(text: &str) -> Vec<(usize, String)> {
 #[test]
 fn the_scan_finds_a_plane_word_and_passes_a_neutral_one() {
     assert_eq!(
-        banned_words("/// `oauth-connection` settings: today's `McpOAuthCfg`, field for field."),
+        banned_words("/// `caller-connection` settings: today's `McpOAuthCfg`, field for field."),
         vec![(1, "mcpoauthcfg".to_owned())]
     );
     assert_eq!(
@@ -103,7 +111,7 @@ fn the_scan_finds_a_plane_word_and_passes_a_neutral_one() {
 fn no_source_names_a_plane_or_what_a_plane_does() {
     let files = sources();
     assert!(
-        files.iter().any(|f| f.ends_with("config.rs")),
+        files.contains(&crate_dir().join("src/config.rs")),
         "the scan reads the plugin's sources"
     );
     let mut hits = Vec::new();
@@ -148,4 +156,52 @@ fn the_dependency_sources_name_no_other_plugin_repository() {
         plugins.is_empty(),
         "allow-git names other plugin repositories: {plugins:?}"
     );
+}
+
+#[test]
+fn the_locked_sdk_matches_the_declared_runtime() {
+    let runtime = include_str!("../../.busbar-ref")
+        .split_whitespace()
+        .next()
+        .expect("the runtime selector includes a tag or revision");
+    let abi = include_str!("../../Cargo.lock")
+        .split("[[package]]")
+        .find(|entry| {
+            entry
+                .lines()
+                .any(|line| line == r#"name = "busbar-plugin-abi""#)
+        })
+        .expect("the lockfile includes the plugin ABI");
+    let source = abi
+        .lines()
+        .find_map(|line| line.strip_prefix(r#"source = ""#))
+        .and_then(|value| value.strip_suffix('"'))
+        .expect("the locked plugin ABI records its source");
+    let locked = source
+        .rsplit_once('#')
+        .expect("the locked ABI names its commit")
+        .1;
+    let sdk = include_str!("../../Cargo.toml")
+        .lines()
+        .find(|line| line.starts_with("busbar-plugin-abi = "))
+        .and_then(|line| line.split_once(r#"rev = ""#))
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .expect("the workspace pins its ABI to a concrete revision")
+        .0;
+    assert_eq!(locked, sdk, "the lock must use the declared SDK revision");
+    let resolved_host = std::env::var("BUSBAR_CORE_DEV_SHA")
+        .ok()
+        .filter(|sha| !sha.is_empty());
+    if runtime != "candidate" {
+        assert_eq!(
+            locked, runtime,
+            "the lock must match the declared host revision"
+        );
+    }
+    if let Some(host) = resolved_host {
+        assert_eq!(
+            locked, host,
+            "the dropped-in image and its selected host need a matching wire contract"
+        );
+    }
 }
