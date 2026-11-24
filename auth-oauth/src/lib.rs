@@ -281,9 +281,7 @@ impl Auth for OAuth {
         let io = HostIo::new(h);
         // A failed mint carries its error number on the Fail (`Fail::with_error`); core logs and renders it.
         let answer = mint::outbound(&io, binding, ask).await?;
-        let mut reply = Reply::new();
-        answer.write(&mut reply)?;
-        Ok(reply)
+        answer.reply().map_err(Fail::from)
     }
 
     /// Refresh the verifier’s key set and report its next suggested refresh interval. The host can request this
