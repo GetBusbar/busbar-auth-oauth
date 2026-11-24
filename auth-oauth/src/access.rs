@@ -21,7 +21,6 @@
 //! under `DPoP` (RFC 9449 section 7.1) and a confirmation this plugin cannot verify (any `cnf` member but `jkt`) are
 //! refused: absence of VF_BOUND is never how a bound token is turned away.
 
-use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -30,6 +29,7 @@ use busbar_plugin_abi::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key, Sig};
 use busbar_plugin_abi::records::{tag, Full, Writer};
+use busbar_plugin_abi::types::Pair;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::config::AccessCfg;
@@ -96,7 +96,7 @@ pub(crate) struct Request<'r> {
     /// The path, without the query.
     pub path: &'r str,
     /// Header names lowercase.
-    pub headers: Vec<(&'r str, &'r [u8])>,
+    pub headers: &'r [Pair<'r>],
     /// The one clock reading of this verify (core's).
     pub now_s: u64,
 }
@@ -107,12 +107,7 @@ impl<'r> Request<'r> {
             method: req.method.get(),
             authority: req.authority.get(),
             path: req.path.get(),
-            headers: req
-                .headers
-                .get()
-                .iter()
-                .map(|pair| (pair.name.get(), pair.value.get()))
-                .collect(),
+            headers: req.headers.get(),
             now_s: req.now_s,
         }
     }
@@ -122,8 +117,8 @@ impl<'r> Request<'r> {
     fn values(&self, name: &'static str) -> impl Iterator<Item = &'r str> + '_ {
         self.headers
             .iter()
-            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
-            .filter_map(|&(_, v)| header_text(v))
+            .filter(move |pair| pair.name.get().eq_ignore_ascii_case(name))
+            .filter_map(|pair| header_text(pair.value.get()))
     }
 }
 
@@ -229,20 +224,20 @@ impl Live {
 pub(crate) enum Verdict {
     Live(Live),
     /// Not this issuer's token, and the words a debug line gives it.
-    NotMine(Cow<'static, str>),
+    NotMine(&'static str),
     /// This issuer's token, and it fails: the refusal code and the words a log line gives it (never a token).
     Refused {
         code: u32,
-        why: String,
+        why: &'static str,
     },
     /// The token names a key the held set does not.
     KeysStale,
 }
 
-fn bad(why: impl Into<String>) -> Verdict {
+fn bad(why: &'static str) -> Verdict {
     Verdict::Refused {
         code: kind::BAD_CREDENTIAL,
-        why: why.into(),
+        why,
     }
 }
 
@@ -323,9 +318,7 @@ impl Resource {
     ) -> Result<Verdict, Fail> {
         let (scheme, token) = match presented(req) {
             Presented::None => {
-                return Ok(Verdict::NotMine(Cow::Borrowed(
-                    "no Bearer or DPoP credential presented",
-                )))
+                return Ok(Verdict::NotMine("no Bearer or DPoP credential presented"))
             }
             Presented::Several => {
                 return Ok(bad("more than one Bearer or DPoP credential presented"))
@@ -333,14 +326,12 @@ impl Resource {
             Presented::One(scheme, token) => (scheme, token),
         };
         let Some(jws) = Jws::parse(token) else {
-            return Ok(Verdict::NotMine(Cow::Borrowed(
+            return Ok(Verdict::NotMine(
                 "the credential is not a JWT: not this issuer's token",
-            )));
+            ));
         };
         if jws.claim_str("iss") != Some(self.cfg.issuer.as_str()) {
-            return Ok(Verdict::NotMine(Cow::Borrowed(
-                "the token does not name this issuer",
-            )));
+            return Ok(Verdict::NotMine("the token does not name this issuer"));
         }
         let Some(keys) = self.keys() else {
             return Err(Fail::failed_because(
@@ -364,12 +355,17 @@ impl Resource {
         if !jws.signature_fits(alg) {
             return Ok(bad("the token's signature is not the algorithm's length"));
         }
-        let candidates = keys.select(jws.header_str("kid"), alg);
-        if candidates.is_empty() {
+        let kid = jws.header_str("kid");
+        let mut candidates = keys.candidates(kid, alg);
+        let Some(first) = candidates.next() else {
+            return Ok(Verdict::KeysStale);
+        };
+        // Without a key id, exactly one key must fit before any signature is tried.
+        if kid.is_none() && candidates.next().is_some() {
             return Ok(Verdict::KeysStale);
         }
         let mut valid = false;
-        for key in candidates {
+        for key in std::iter::once(first).chain(candidates) {
             if checked(crypto.verify(
                 alg.sig(),
                 key.material.key(),
@@ -390,7 +386,7 @@ impl Resource {
         if now >= exp {
             return Ok(Verdict::Refused {
                 code: kind::EXPIRED,
-                why: String::from("the token has expired"),
+                why: "the token has expired",
             });
         }
         if jws.payload.get("nbf").is_some() {
@@ -552,17 +548,12 @@ fn audience_of(aud: Option<&Value>) -> Result<Option<String>, &'static str> {
     let one = if let Some(text) = aud.as_str() {
         Some(text)
     } else if let Some(list) = aud.as_array() {
-        let mut texts = Vec::new();
-        for entry in list.iter() {
-            texts.push(
-                entry
-                    .as_str()
-                    .ok_or("the token's aud holds a value that is not a string")?,
-            );
+        if list.iter().any(|entry| !entry.is_str()) {
+            return Err("the token's aud holds a value that is not a string");
         }
-        match texts.as_slice() {
+        match list.as_slice() {
             [] => return Err("the token names no audience"),
-            [only] => Some(*only),
+            [only] => only.as_str(),
             _ => None,
         }
     } else {
@@ -607,12 +598,9 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
         None => (rest, "/"),
     };
     let want_path = if path.is_empty() { "/" } else { path };
-    let no_default = |a: &str| {
-        a.strip_suffix(":443")
-            .map(str::to_owned)
-            .unwrap_or_else(|| a.to_owned())
-    };
+    let normalized_host = host.strip_suffix(":443").unwrap_or(host);
+    let normalized_authority = authority.strip_suffix(":443").unwrap_or(authority);
     !host.is_empty()
-        && no_default(host).eq_ignore_ascii_case(&no_default(authority))
+        && normalized_host.eq_ignore_ascii_case(normalized_authority)
         && htu_path == want_path
 }

@@ -49,19 +49,12 @@ const CREDENTIAL_SLOT: &str = "/credential";
 pub(crate) struct Settled {
     /// One report line per conversion step taken (never a value).
     pub notes: Vec<String>,
-    /// Whether the bag was converted: the canonical bag then goes back through `Open::settled`.
-    pub changed: bool,
-    /// The canonical bag, JSON. It never carries core's `$migrated` marker.
-    pub canonical: Vec<u8>,
-    /// Whether core's marker named the credential slot as still carrying its 1.5.5 value.
-    pub legacy_credential: bool,
-}
-
-impl Settled {
-    /// The canonical bag.
-    pub(crate) fn bag(&self) -> &[u8] {
-        &self.canonical
-    }
+    /// The validated instance, consumed by open or inspected by check.
+    pub instance: Instance,
+    /// The canonical JSON to return when a conversion took place.
+    pub canonical: Option<Vec<u8>>,
+    /// Only a marked legacy open may need to rewrite the credential after resolving it.
+    legacy: Option<Box<Bag>>,
 }
 
 /// `config` in any shape this plugin has taken, as the current one.
@@ -94,18 +87,20 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
     }
     // The checks the style (or the verifier) makes of its settings run on the converted bag, so a refusal names what
     // is left.
-    Instance::from_bag(&bag)?;
+    let instance = Instance::from_bag(&bag)?;
     let legacy_credential = match &marker {
         Some(marker) => legacy_slots(marker, style)?,
         None => false,
     };
-    let canonical = sonic_rs::to_vec(&bag)
+    let canonical = changed
+        .then(|| sonic_rs::to_vec(&bag))
+        .transpose()
         .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
     Ok(Settled {
         notes,
-        changed,
+        instance,
         canonical,
-        legacy_credential,
+        legacy: legacy_credential.then(|| Box::new(bag)),
     })
 }
 
@@ -201,26 +196,7 @@ struct FileRef<'a> {
     file: &'a str,
 }
 
-impl Settled {
-    /// The canonical bag's credential replaced with `{"file": path}` (the same bytes), marked changed, with one
-    /// report line that never names the path.
-    fn convert_key_file(&mut self, path: &str) -> Result<(), Fail> {
-        let bag: Bag = sonic_rs::from_slice(&self.canonical)
-            .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
-        let converted = FileBag {
-            style: bag.style.as_deref().unwrap_or_default(),
-            credential: FileRef { file: path },
-            settings: &bag.settings,
-        };
-        self.canonical = sonic_rs::to_vec(&converted)
-            .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
-        self.changed = true;
-        self.notes.push(KEY_FILE_NOTE.to_owned());
-        Ok(())
-    }
-}
-
-/// `open`'s 1.5.5 key-file step for `binding`, whose bag `settled` holds. Only when core's marker named the
+/// `open`'s 1.5.5 key-file step for the binding in `settled`. Only when core's marker named the
 /// credential (a `jwt-bearer` binding, on its migrating open) is the credential resolved once (the SECRET Need)
 /// and classified: a key-file name converts the canonical bag and the answer is `true` (the instance must not mint
 /// until a restart loads the file reference). An inline key, and every unmarked credential, is left as it is
@@ -228,22 +204,25 @@ impl Settled {
 ///
 /// # Errors
 /// The SECRET Need's own failure; [`classify`]'s refusals.
-pub(crate) async fn key_file<I: Io>(
-    io: &I,
-    binding: &Binding,
-    settled: &mut Settled,
-) -> Result<bool, Fail> {
-    if !settled.legacy_credential {
-        return Ok(false);
-    }
-    let Binding::Jwt(jwt) = binding else {
+pub(crate) async fn key_file<I: Io>(io: &I, settled: &mut Settled) -> Result<bool, Fail> {
+    let (Some(bag), Instance::Outbound(Binding::Jwt(jwt))) = (&settled.legacy, &settled.instance)
+    else {
         return Ok(false);
     };
     let resolved = io.secret(jwt.credential).await.map_err(Fail::from)?;
     match classify(&resolved)? {
         KeyText::Inline => Ok(false),
         KeyText::KeyFile(path) => {
-            settled.convert_key_file(path)?;
+            let converted = FileBag {
+                style: bag.style.as_deref().unwrap_or_default(),
+                credential: FileRef { file: path },
+                settings: &bag.settings,
+            };
+            settled.canonical =
+                Some(sonic_rs::to_vec(&converted).map_err(|_| {
+                    config_refusal("config: the converted bag could not be written")
+                })?);
+            settled.notes.push(KEY_FILE_NOTE.to_owned());
             Ok(true)
         }
     }

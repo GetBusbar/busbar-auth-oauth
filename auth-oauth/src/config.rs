@@ -337,12 +337,6 @@ pub(crate) enum Instance {
 }
 
 impl Instance {
-    /// Parses a settled bag (see `migrate::settle`).
-    pub(crate) fn parse(bag: &[u8]) -> Result<Instance, Fail> {
-        let bag: Bag = sonic_rs::from_slice(bag).map_err(|_| config_refusal(SHAPES))?;
-        Instance::from_bag(&bag)
-    }
-
     pub(crate) fn from_bag(bag: &Bag) -> Result<Instance, Fail> {
         if bag.verify.is_some() {
             Ok(Instance::Verify(AccessCfg::from_bag(bag)?))
@@ -351,24 +345,17 @@ impl Instance {
         }
     }
 
-    /// Every URL the config names, with the egress class of its dial: the token endpoints of a binding
-    /// ([`Binding::endpoints`], the class of a dial to an upstream data source) and a verifier's key set (a public
+    /// The URL the config fetches, with its egress class: the token endpoint of a binding
+    /// ([`Binding::endpoint`], the class of a dial to an upstream data source) and a verifier's key set (a public
     /// document of the authorization server, the open-web class).
-    pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
+    pub(crate) fn endpoint(&self) -> (&str, u32) {
         use busbar_plugin_abi::need::egress;
         match self {
-            Instance::Outbound(binding) => binding
-                .endpoints()
-                .into_iter()
-                .map(|url| (url, egress::PROVIDER))
-                .collect(),
-            Instance::Verify(cfg) => vec![(cfg.jwks_url.as_str(), egress::OPEN_WEB)],
+            Instance::Outbound(binding) => (binding.endpoint(), egress::PROVIDER),
+            Instance::Verify(cfg) => (&cfg.jwks_url, egress::OPEN_WEB),
         }
     }
 }
-
-/// The refusal of a bag in neither shape.
-const SHAPES: &str = "config: expected {style, credential, settings} or {verify}";
 
 fn required_in<'a>(member: &str, value: &'a Option<String>, key: &str) -> Result<&'a str, Fail> {
     match value.as_deref() {
@@ -470,7 +457,7 @@ pub(crate) struct Connection {
     pub client_id: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    pub scopes: Vec<String>,
+    pub scope: Option<String>,
     pub max_response: u64,
 }
 
@@ -482,7 +469,8 @@ impl Binding {
             .ok_or_else(|| config_refusal(format!("style: required; one of {}", words())))?;
         let style = Style::from_word(word)
             .ok_or_else(|| config_refusal(format!("style: unknown; one of {}", words())))?;
-        let settings = bag.settings.clone().unwrap_or_default();
+        let defaults = Settings::default();
+        let settings = bag.settings.as_ref().unwrap_or(&defaults);
         for key in settings.stated() {
             if !style.reads().contains(&key) {
                 return Err(config_refusal(format!(
@@ -561,13 +549,16 @@ impl Binding {
                     )?
                     .to_owned(),
                     token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
-                    scopes: settings
-                        .scopes
-                        .clone()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .collect(),
+                    scope: settings.scopes.as_ref().and_then(|scopes| {
+                        let mut joined = String::new();
+                        for scope in scopes.iter().filter(|s| !s.trim().is_empty()) {
+                            if !joined.is_empty() {
+                                joined.push(' ');
+                            }
+                            joined.push_str(scope);
+                        }
+                        (!joined.is_empty()).then_some(joined)
+                    }),
                     max_response,
                 })
             }
@@ -585,12 +576,12 @@ impl Binding {
     /// Every token endpoint the config names (TRANSPORT-SECURITY-POLICY section 5): the URLs `check` states as
     /// FETCH endpoints. A jwt-bearer binding that names none dials its service account's own `token_uri`; the
     /// Google default is stated for it.
-    pub(crate) fn endpoints(&self) -> Vec<&str> {
+    pub(crate) fn endpoint(&self) -> &str {
         match self {
-            Binding::Jwt(j) => vec![j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI)],
-            Binding::Client(c) => vec![c.token_url.as_str()],
-            Binding::Exchange(e) => vec![e.token_url.as_str()],
-            Binding::Connection(c) => vec![c.token_endpoint.as_str()],
+            Binding::Jwt(j) => j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI),
+            Binding::Client(c) => &c.token_url,
+            Binding::Exchange(e) => &e.token_url,
+            Binding::Connection(c) => &c.token_endpoint,
         }
     }
 }

@@ -15,6 +15,7 @@ use base64::Engine as _;
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::secure::SecureVec;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::Write;
 
 use crate::config::{config_refusal, Jwt, GOOGLE_TOKEN_URI};
@@ -53,9 +54,9 @@ struct Claims<'a> {
 
 /// What a mint needs of the service account: the assertion's audience, the endpoint to dial and the signed form
 /// value.
-pub(crate) struct Assertion {
+pub(crate) struct Assertion<'a> {
     /// The token endpoint to POST to: the binding's `token_uri`, else the service account's own.
-    pub endpoint: String,
+    pub endpoint: Cow<'a, str>,
     pub signed: SecureVec,
 }
 
@@ -100,12 +101,12 @@ const NOT_A_SERVICE_ACCOUNT: &str = "credential: service-account JSON is invalid
 /// # Errors
 /// REFUSED `R_CONFIG` for a credential that is not a service-account JSON or whose key is not a PKCS#8 PEM
 /// (never echoing any of it); whatever the host's `sign` refuses.
-pub(crate) fn assertion<I: Io>(
+pub(crate) fn assertion<'a, I: Io>(
     io: &I,
-    cfg: &Jwt,
+    cfg: &'a Jwt,
     credential: &[u8],
     now: u64,
-) -> Result<Assertion, Fail> {
+) -> Result<Assertion<'a>, Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
     let (sa, der) = account(credential, &mut decoded)?;
     let audience = sa.token_uri.unwrap_or(GOOGLE_TOKEN_URI);
@@ -131,10 +132,12 @@ pub(crate) fn assertion<I: Io>(
     let signature = io.sign_rs256(&der, &signed)?;
     signed.push(b'.').expect("assertion allocation");
     append_base64(&mut signed, &signature)?;
-    Ok(Assertion {
-        endpoint: cfg.token_uri.clone().unwrap_or_else(|| audience.to_owned()),
-        signed,
-    })
+    let endpoint = match (cfg.token_uri.as_deref(), sa.token_uri) {
+        (Some(uri), _) => Cow::Borrowed(uri),
+        (None, Some(uri)) => Cow::Owned(uri.to_owned()),
+        (None, None) => Cow::Borrowed(GOOGLE_TOKEN_URI),
+    };
+    Ok(Assertion { endpoint, signed })
 }
 
 /// A PKCS#8 PEM's body as DER: the armor lines and whitespace stripped, the rest base64-decoded. The decode failure
@@ -142,8 +145,8 @@ pub(crate) fn assertion<I: Io>(
 fn pem_to_pkcs8_der(pem: &str) -> Result<SecureVec, Fail> {
     let mut body = SecureVec::new();
     for line in pem.lines().filter(|l| !l.starts_with("-----")) {
-        for (offset, c) in line.char_indices().filter(|(_, c)| !c.is_whitespace()) {
-            body.extend_from_slice(&line.as_bytes()[offset..offset + c.len_utf8()]);
+        for part in line.split_whitespace() {
+            body.extend_from_slice(part.as_bytes());
         }
     }
     if body.is_empty() {

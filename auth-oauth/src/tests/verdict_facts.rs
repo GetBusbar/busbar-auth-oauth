@@ -15,10 +15,10 @@ use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use busbar_plugin_abi::auth::{self as kind, tag as atag, ReplayRec};
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
 use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Records, Reply};
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_abi::types::{Bytes, Pair, Status, Str};
 
 use super::{b64url, fail_of, sha256};
 use crate::access::{self, Live, Request, Resource, Verdict};
@@ -115,9 +115,7 @@ fn key_set(signer: &Signer) -> JwkSet {
 
 /// A verifier opened from its config, holding `signer`'s key set.
 fn verifier(signer: &Signer) -> Resource {
-    let Instance::Verify(cfg) =
-        Instance::parse(migrate::settle(VERIFIER.as_bytes()).unwrap().bag()).unwrap()
-    else {
+    let Instance::Verify(cfg) = migrate::settle(VERIFIER.as_bytes()).unwrap().instance else {
         panic!("a {{verify}} bag opens a verifier");
     };
     let resource = Resource::new(cfg);
@@ -153,18 +151,26 @@ fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
 }
 
 /// A GET of `https://rs.example/api/items` carrying `headers`.
-fn request<'r>(headers: &'r [(&'r str, String)]) -> Request<'r> {
-    Request {
+fn judge_result(resource: &Resource, headers: &[(&str, String)]) -> Result<Verdict, Fail> {
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| Pair {
+            name: Str::new(name),
+            value: Bytes::new(value.as_bytes()),
+        })
+        .collect();
+    let request = Request {
         method: "GET",
         authority: "rs.example",
         path: "/api/items",
-        headers: headers.iter().map(|(n, v)| (*n, v.as_bytes())).collect(),
+        headers: &headers,
         now_s: NOW,
-    }
+    };
+    resource.judge(&TestCrypto, &request)
 }
 
 fn judge(resource: &Resource, headers: &[(&str, String)]) -> Verdict {
-    resource.judge(&TestCrypto, &request(headers)).unwrap()
+    judge_result(resource, headers).unwrap()
 }
 
 fn live(verdict: Verdict) -> Live {
@@ -174,7 +180,7 @@ fn live(verdict: Verdict) -> Live {
     }
 }
 
-fn refused_bad(verdict: Verdict) -> String {
+fn refused_bad(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Refused { code, why } => {
             assert_eq!(code, kind::BAD_CREDENTIAL, "{why}");
@@ -485,21 +491,21 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
 #[test]
 fn a_verifier_with_no_key_set_yet_fails_and_never_admits() {
     let issuer = Signer::new();
-    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
+    let Instance::Verify(cfg) = migrate::settle(VERIFIER.as_bytes()).unwrap().instance else {
         panic!("a verifier");
     };
     let resource = Resource::new(cfg);
     let token = token(&issuer, &format!(r#""{AUDIENCE}""#), None);
-    let fail = fail_of(resource.judge(
-        &TestCrypto,
-        &request(&[("authorization", format!("Bearer {token}"))]),
+    let fail = fail_of(judge_result(
+        &resource,
+        &[("authorization", format!("Bearer {token}"))],
     ));
     assert_eq!(fail.status(), Status::FAILED);
 }
 
 #[test]
 fn the_verifier_config_is_its_own_shape() {
-    let Instance::Verify(cfg) = Instance::parse(VERIFIER.as_bytes()).unwrap() else {
+    let Instance::Verify(cfg) = migrate::settle(VERIFIER.as_bytes()).unwrap().instance else {
         panic!("a verifier");
     };
     assert_eq!(
@@ -513,7 +519,7 @@ fn the_verifier_config_is_its_own_shape() {
     );
     // The settled bag is unchanged: a verifier names no settings, so none is filled in.
     let settled = migrate::settle(VERIFIER.as_bytes()).unwrap();
-    assert!(!settled.changed);
+    assert!(settled.canonical.is_none());
     for bad in [
         r#"{"style":"oauth-client-credentials","verify":{"issuer":"i","jwks_url":"https://as.example/k"}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k"},"settings":{}}"#,

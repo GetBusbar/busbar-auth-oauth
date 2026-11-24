@@ -186,9 +186,12 @@ fn b64url(bytes: &[u8]) -> String {
 }
 
 fn binding(config: &str) -> Binding {
-    let bag: crate::config::Bag =
-        sonic_rs::from_slice(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap();
-    Binding::from_bag(&bag).unwrap()
+    let crate::config::Instance::Outbound(binding) =
+        migrate::settle(config.as_bytes()).unwrap().instance
+    else {
+        panic!("expected an outbound binding");
+    };
+    binding
 }
 
 fn fail_of<T>(r: Result<T, Fail>) -> Fail {
@@ -1089,22 +1092,10 @@ fn every_style_declares_what_it_consumes() {
 
 #[test]
 fn check_states_every_token_endpoint_the_config_names() {
-    assert_eq!(
-        binding(CLIENT).endpoints(),
-        vec!["https://idp.example/token"]
-    );
-    assert_eq!(
-        binding(EXCHANGE).endpoints(),
-        vec!["https://sts.example/token"]
-    );
-    assert_eq!(
-        binding(CONNECTION).endpoints(),
-        vec!["https://as.example/token"]
-    );
-    assert_eq!(
-        binding(JWT).endpoints(),
-        vec![crate::config::GOOGLE_TOKEN_URI]
-    );
+    assert_eq!(binding(CLIENT).endpoint(), "https://idp.example/token");
+    assert_eq!(binding(EXCHANGE).endpoint(), "https://sts.example/token");
+    assert_eq!(binding(CONNECTION).endpoint(), "https://as.example/token");
+    assert_eq!(binding(JWT).endpoint(), crate::config::GOOGLE_TOKEN_URI);
 }
 
 #[test]
@@ -1112,7 +1103,6 @@ fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each(
     let bag = r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{
         "token_url":"https://sts.example/t","resource":"r","scope":"s","subject":"x","token_uri":null}}"#;
     let settled = migrate::settle(bag.as_bytes()).unwrap();
-    assert!(settled.changed);
     assert_eq!(
         settled.notes,
         vec![
@@ -1121,21 +1111,19 @@ fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each(
         ]
     );
     assert_eq!(
-        String::from_utf8(settled.canonical.clone()).unwrap(),
+        std::str::from_utf8(settled.canonical.as_ref().unwrap()).unwrap(),
         r#"{"style":"oauth-token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
     );
     // The canonical bag is a fixed point: nothing more is converted.
-    let again = migrate::settle(&settled.canonical).unwrap();
-    assert!(!again.changed && again.notes.is_empty());
-    assert_eq!(again.canonical, settled.canonical);
+    let again = migrate::settle(settled.canonical.as_ref().unwrap()).unwrap();
+    assert!(again.canonical.is_none() && again.notes.is_empty());
 }
 
 #[test]
 fn an_absent_settings_object_becomes_empty() {
     let settled = migrate::settle(br#"{"style":"jwt-bearer","credential":{"$secret":1}}"#).unwrap();
-    assert!(settled.changed);
     assert_eq!(
-        String::from_utf8(settled.canonical).unwrap(),
+        String::from_utf8(settled.canonical.unwrap()).unwrap(),
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{}}"#
     );
 }
