@@ -1360,7 +1360,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, HOST_CALLBACK),
         (atag::L_STATE_KEY, "state-key"),
-        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
         (atag::L_NONCE, "nonce"),
     ]);
     let b = connection_cfg(CONNECTION);
@@ -1437,7 +1436,6 @@ fn a_drbg_failure_at_begin_is_failed_and_answers_no_redirect() {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, "https://busbar.example/cb"),
         (atag::L_STATE_KEY, "state-key"),
-        (atag::L_CODE_CHALLENGE, "challenge-from-core"),
     ]);
     let b = connection_cfg(CONNECTION);
     let io = Script::new(1, "").rng_down();
@@ -1469,11 +1467,7 @@ fn begin_states_the_scope_core_asked_for_and_refuses_without_the_inputs_core_min
         panic!("redirect");
     };
     assert!(url.contains("scope=only.this"));
-    let no_state_key = login_records(&[
-        (atag::L_CONNECT, "docs"),
-        (atag::L_REDIRECT_URI, "u"),
-        (atag::L_CODE_CHALLENGE, "c"),
-    ]);
+    let no_state_key = login_records(&[(atag::L_CONNECT, "docs"), (atag::L_REDIRECT_URI, "u")]);
     let fail = fail_of(block_on(connect::login(
         &io,
         b.connection().unwrap(),
@@ -1502,8 +1496,6 @@ fn complete_input(query: &str, state: &str) -> Reply {
         (atag::L_CONNECT, "docs"),
         (atag::L_REDIRECT_URI, HOST_CALLBACK),
         (atag::L_CALLBACK_QUERY, query),
-        // Core keeps sending its (retired) verifier until phase 2; the plugin must never read it.
-        (atag::L_CODE_VERIFIER, "verifier-from-core"),
         (atag::L_NONCE, "n"),
     ]);
     reply.put(atag::L_STATE, state.as_bytes()).unwrap();
