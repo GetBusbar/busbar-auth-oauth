@@ -63,7 +63,7 @@ use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, tag, Full, Out, Reply, Writer};
+use busbar_plugin_abi::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
 use busbar_plugin_abi::Auth;
 
 use crate::access::{HostCrypto, Request, Resource, Verdict};
@@ -205,6 +205,19 @@ impl Open for OAuth {
             .facts(kind::FB_LOGIN_REDIRECT)
             .schema(SCHEMA)
             .secret_path("/credential")
+            // INTERFACE-MOVE row 17, the fixed list: the URLs core dials for this instance (token endpoints, the
+            // verifier's key set) and the authorization endpoint a browser is sent to. Never declared: either issuer
+            // key (compared as `iss`, never dialled; declaring it would widen reach) and `/settings/redirect_uri`
+            // (busbar's own callback, not an upstream). None of this instance's dials is in a private-reach class,
+            // so the fetch positions grant nothing new.
+            .endpoint_path(endpoint_purpose::FETCH, "/settings/token_url")
+            .endpoint_path(endpoint_purpose::FETCH, "/settings/token_uri")
+            .endpoint_path(endpoint_purpose::FETCH, "/settings/token_endpoint")
+            .endpoint_path(endpoint_purpose::FETCH, "/verify/jwks_url")
+            .endpoint_path(
+                endpoint_purpose::BROWSER_REDIRECT,
+                "/settings/authorization_endpoint",
+            )
             .errors(ERRORS);
         for style in Style::ALL {
             d.item_text(atag::D_OUTBOUND_STYLE, style.word());
