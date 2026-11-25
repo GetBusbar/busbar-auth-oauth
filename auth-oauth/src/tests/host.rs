@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use busbar_plugin_abi::need::{egress, need_flag, op};
-use busbar_plugin_abi::records::tag;
+use busbar_plugin_abi::records::{endpoint_purpose, tag};
 use busbar_plugin_test::errors::diagnostics;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::{call_cx, FakeNeeds, LoginAnswer, LoginIn};
@@ -216,4 +216,53 @@ fn describe_advertises_the_diagnostics_catalog() {
     assert!(remainder.is_empty(), "D_ERRORS contains whole u16 values");
     let declared: Vec<_> = numbers.iter().copied().map(u16::from_le_bytes).collect();
     assert_eq!(declared, documented);
+}
+
+/// INTERFACE-MOVE row 17, the fixed list: the four token and key-set URLs core may dial are `fetch` positions and
+/// the authorization endpoint a browser is sent to is a `browser-redirect` position. Neither issuer key (compared
+/// as `iss`, never dialled: declaring one would widen reach) nor `/settings/redirect_uri` (busbar's own callback)
+/// is declared, and nothing else is.
+#[test]
+fn describe_declares_exactly_the_fixed_endpoint_positions() {
+    let host = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("image admission");
+    let described = host
+        .registry()
+        .described(host.identity())
+        .expect("image description");
+    let declared: Vec<(u32, &str)> = described
+        .items
+        .iter()
+        .filter(|(kind, _)| *kind == tag::D_ENDPOINT_PATH)
+        .map(|(_, body)| {
+            let (rec, pointer) = body.split_at(8);
+            let purpose = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            (
+                purpose,
+                core::str::from_utf8(pointer).expect("a UTF-8 pointer"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            (endpoint_purpose::FETCH, "/settings/token_url"),
+            (endpoint_purpose::FETCH, "/settings/token_uri"),
+            (endpoint_purpose::FETCH, "/settings/token_endpoint"),
+            (endpoint_purpose::FETCH, "/verify/jwks_url"),
+            (
+                endpoint_purpose::BROWSER_REDIRECT,
+                "/settings/authorization_endpoint"
+            ),
+        ]
+    );
+    for never in [
+        "/settings/issuer",
+        "/verify/issuer",
+        "/settings/redirect_uri",
+    ] {
+        assert!(
+            declared.iter().all(|(_, pointer)| *pointer != never),
+            "{never} is never an endpoint position"
+        );
+    }
 }
