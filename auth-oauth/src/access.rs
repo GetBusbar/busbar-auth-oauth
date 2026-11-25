@@ -28,7 +28,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use busbar_plugin_abi::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
 use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key, Sig};
+use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
 use busbar_plugin_abi::records::{tag, Full, Writer};
 use busbar_plugin_abi::types::Pair;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -84,7 +84,8 @@ impl Crypto for HostCrypto<'_> {
     }
 
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
-        let digest = self.0.digest(Hash::Sha256, data)?;
+        let mut digest = Digest::empty();
+        self.0.digest_into(Hash::Sha256, data, &mut digest)?;
         <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| CryptoErr::Rng)
     }
 }

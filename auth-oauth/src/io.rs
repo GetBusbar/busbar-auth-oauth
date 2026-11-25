@@ -11,7 +11,7 @@
 use core::future::Future;
 
 use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::host::{Hash, Host, HostExt, SignAlg};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt, SignAlg};
 use busbar_plugin_abi::need::need::{self, Fetch, NeedErr};
 use busbar_plugin_abi::need::{egress, SecretHandle, TrustHandle};
 use busbar_plugin_abi::secure::SecureVec;
@@ -113,7 +113,8 @@ impl Io for HostIo {
     }
 
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail> {
-        let digest = self.host.digest(Hash::Sha256, data)?;
+        let mut digest = Digest::empty();
+        self.host.digest_into(Hash::Sha256, data, &mut digest)?;
         <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
             Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
         })
