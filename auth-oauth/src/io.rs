@@ -9,7 +9,7 @@
 //! its own.
 
 use core::future::Future;
-use std::sync::atomic::{compiler_fence, AtomicU8, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt, SignAlg};
@@ -199,11 +199,12 @@ pub(crate) fn scrub_stack() {
 /// the call, so each frame sits below the last and the blocks cover the stack contiguously. The crate
 /// forbids `unsafe`, so the writes are relaxed atomic stores (the safe equivalent of `write_volatile`:
 /// the compiler may not drop or merge them as dead stores), followed by a compiler fence.
+/// Word stores: the 16 frames take 8 192 stores (a few microseconds), not 65 536 byte stores.
 #[inline(never)]
 fn scrub_frames(left: u32) {
-    let block: [AtomicU8; SCRUB_FRAME] = std::array::from_fn(|_| AtomicU8::new(0xff));
-    for byte in &block {
-        byte.store(0, Ordering::Relaxed);
+    let block: [AtomicU64; SCRUB_FRAME / 8] = std::array::from_fn(|_| AtomicU64::new(u64::MAX));
+    for word in &block {
+        word.store(0, Ordering::Relaxed);
     }
     compiler_fence(Ordering::SeqCst);
     std::hint::black_box(&block);
