@@ -453,6 +453,40 @@ mod q24 {
         }
     }
 
+    /// Leave one copy of the canary in this frame, dead once it returns, as a spilled decoder lane is.
+    #[inline(never)]
+    fn plant_on_stack(proof: &WipeProof) {
+        let mut block = [b'P'; PAYLOAD_LEN];
+        proof.write_canary(&mut block[OFFSET..OFFSET + CANARY_LEN]);
+        std::hint::black_box(&mut block);
+    }
+
+    /// The control for the three deep-frame tests above (which pass with or without the scrub in the
+    /// unoptimised test build, so they alone cannot show they would go red): the same scan finds a
+    /// canary left in a dead frame below a deep caller, and `scrub_stack` called from that caller's
+    /// frame, as the decode sites call it, clears it.
+    #[test]
+    fn deep_frame_scan_finds_dead_stack_residue_that_scrub_stack_clears() {
+        {
+            let (_scan, proof) = wipe_proof();
+            from_deep_frame(DEEP_FRAMES, || plant_on_stack(&proof));
+            let copies = proof.canary_copies("unscrubbed dead stack frame below a deep caller");
+            assert!(
+                copies > 0,
+                "the scan did not find a canary left in a dead stack frame below a deep caller, so \
+                 the deep-frame stack tests would be blind"
+            );
+        }
+        let (_scan, proof) = wipe_proof();
+        from_deep_frame(DEEP_FRAMES, || {
+            plant_on_stack(&proof);
+            crate::io::scrub_stack();
+        });
+        proof.assert_absent(
+            "scrub_stack below a deep caller after a dead stack frame held the canary",
+        );
+    }
+
     #[test]
     fn ordinary_decoded_grant_copy_is_detected_by_the_same_scanner() {
         let (_scan, proof) = wipe_proof();
