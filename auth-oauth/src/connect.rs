@@ -120,8 +120,8 @@ impl Grant {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
         let mut decoded = SecureVec::zeroed(bytes.len());
         let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, &mut decoded);
-        // The decode has returned (success or refusal): its dead frames held lanes of the grant.
-        scrub_stack();
+        // No stack scrub here: this runs on every proxied request and the grant already lives in core's
+        // store and the request buffer (OAUTH-HOTPATH); the cold decodes scrub.
         let wire = wire.ok()?;
         if wire.access.is_empty() {
             return None;

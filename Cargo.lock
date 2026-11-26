@@ -254,6 +254,7 @@ dependencies = [
  "sonic-rs",
  "tikv-jemallocator",
  "url",
+ "zeroize",
 ]
 
 [[package]]

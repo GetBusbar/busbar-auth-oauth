@@ -27,6 +27,7 @@ percent-encoding = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 url = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.

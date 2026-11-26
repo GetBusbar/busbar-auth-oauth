@@ -161,10 +161,16 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one containing bytes outside visible
 /// ASCII (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
+    let token = parse_body(body);
+    // Every decode in the parse has returned (success or refusal): their dead frames held lanes of the
+    // access token. One scrub, on every path, not one per field.
+    scrub_stack();
+    token
+}
+
+fn parse_body(body: &[u8]) -> Result<Token, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded);
-    // The decode has returned (success or refusal): its dead frames held lanes of the access token.
-    scrub_stack();
     let fields = fields.map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
@@ -360,7 +366,6 @@ fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     }
     let mut decoded = SecureVec::zeroed(raw.len());
     let text = sonic_rs::from_slice_borrowed::<&str>(raw, &mut decoded);
-    scrub_stack();
     let text = text.ok()?;
     Some(SecureVec::from(text.as_bytes()))
 }
