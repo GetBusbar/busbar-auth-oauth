@@ -9,7 +9,7 @@
 //! its own.
 
 use core::future::Future;
-use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use zeroize::Zeroize;
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt, SignAlg};
@@ -180,9 +180,9 @@ pub(crate) fn credential_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("credential text was validated")
 }
 
-/// One scrub frame's zeroed block, under clippy's `large_stack_arrays` limit (16 KiB).
-const SCRUB_FRAME: usize = 4 * 1024;
-/// Nested scrub frames: 16 of [`SCRUB_FRAME`] zero 64 KiB below the caller, past the deepest
+/// One scrub frame's block of words, under clippy's `large_stack_arrays` limit (16 KiB): 512 u64 = 4 KiB.
+const SCRUB_WORDS: usize = 512;
+/// Nested scrub frames: 16 of [`SCRUB_WORDS`] words zero 64 KiB below the caller, past the deepest
 /// frames a JSON decode of a secret reaches (an unoptimised build's are the deepest).
 const SCRUB_FRAMES: u32 = 16;
 
@@ -190,26 +190,22 @@ const SCRUB_FRAMES: u32 = 16;
 /// decoder scans strings with SIMD loads, and the vectors it spills (16- and 32-byte lanes of the
 /// input) stay in its dead frames after it returns; Q24 found ten such copies of the login STATE's
 /// code_verifier on the stack of a pending COMPLETE. Call it from the frame that called the decode,
-/// once the decode has returned, on every path.
+/// once the decode has returned, on every path. Cold paths only (login, mint, refresh, assertion):
+/// it costs a few microseconds, so not the per-request grant decode.
 pub(crate) fn scrub_stack() {
     scrub_frames(SCRUB_FRAMES);
 }
 
-/// One zeroed block, then the next frame below it while `left` lasts. The block stays live across
-/// the call, so each frame sits below the last and the blocks cover the stack contiguously. The crate
-/// forbids `unsafe`, so the writes are relaxed atomic stores (the safe equivalent of `write_volatile`:
-/// the compiler may not drop or merge them as dead stores), followed by a compiler fence.
-/// Word stores: the 16 frames take 8 192 stores (a few microseconds), not 65 536 byte stores.
+/// One block zeroed with `zeroize` (volatile writes plus a fence, which the compiler may not elide),
+/// then the next frame below it while `left` lasts. The block stays live across the call, so each
+/// frame sits below the last and the blocks cover the stack contiguously.
 #[inline(never)]
 fn scrub_frames(left: u32) {
-    let block: [AtomicU64; SCRUB_FRAME / 8] = std::array::from_fn(|_| AtomicU64::new(u64::MAX));
-    for word in &block {
-        word.store(0, Ordering::Relaxed);
-    }
-    compiler_fence(Ordering::SeqCst);
+    let mut block = [u64::MAX; SCRUB_WORDS];
+    block.zeroize();
     std::hint::black_box(&block);
     if left > 1 {
         scrub_frames(std::hint::black_box(left - 1));
     }
-    compiler_fence(Ordering::SeqCst);
+    std::hint::black_box(&block);
 }
