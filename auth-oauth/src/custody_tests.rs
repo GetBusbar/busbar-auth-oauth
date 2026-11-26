@@ -446,7 +446,7 @@ mod q24 {
                 );
                 proof.assert_held("OAuth live service-account credential");
                 // The key is not valid base64, so the vet refuses; the decode ran either way.
-                let outcome = from_deep_frame(DEEP_FRAMES, || jwt::vet(&cfg, &credential));
+                let outcome = from_deep_frame(DEEP_FRAMES, || crate::jwt::vet(&cfg, &credential));
                 drop(std::hint::black_box(outcome));
             }
             proof.assert_absent("OAuth service-account decode stack residue below a deep caller");
