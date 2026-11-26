@@ -178,3 +178,19 @@ impl KeysIo for HostIo {
 pub(crate) fn credential_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("credential text was validated")
 }
+
+/// The stack [`scrub_stack`] zeroes below its caller: past the deepest frames a JSON decode of a
+/// secret reaches (an unoptimised build's are the deepest).
+const SCRUB_STACK: usize = 64 * 1024;
+
+/// Zero the stack below the caller, where a returned decode of a secret left lanes of it. The JSON
+/// decoder scans strings with SIMD loads, and the vectors it spills (16- and 32-byte lanes of the
+/// input) stay in its dead frames after it returns; Q24 found ten such copies of the login STATE's
+/// code_verifier on the stack of a pending COMPLETE. Call it from the frame that called the decode,
+/// once the decode has returned, on every path.
+#[inline(never)]
+pub(crate) fn scrub_stack() {
+    let mut block = [0_u8; SCRUB_STACK];
+    // Opaque to the optimiser: the zeroing is a real write of the whole block.
+    std::hint::black_box(&mut block);
+}

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
 use crate::form::{self, Form};
-use crate::io::{credential_text, Io};
+use crate::io::{credential_text, scrub_stack, Io};
 use crate::token::{self, plain_word, GrantUse, Rejected};
 
 /// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
@@ -448,7 +448,10 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
 }
 
 async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
-    let body = authorization_code_form(conn, input)?;
+    let body = authorization_code_form(conn, input);
+    // The STATE decode has returned (success or refusal): its dead frames held lanes of the verifier.
+    scrub_stack();
+    let body = body?;
     let token = token::exchange(
         io,
         &conn.token_endpoint,
