@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     config_refusal, oauth_endpoint, plaintext_off_loopback, Jwt, GOOGLE_TOKEN_URI,
 };
-use crate::io::Io;
+use crate::io::{scrub_stack, Io};
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
 pub(crate) const ASSERTION_LIFETIME_S: u64 = 3_600;
@@ -80,8 +80,10 @@ fn account<'a>(
     credential: &'a [u8],
     decoded: &'a mut SecureVec,
 ) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
-    let sa: ServiceAccount<'a> = sonic_rs::from_slice_borrowed(credential, decoded)
-        .map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
+    let sa = sonic_rs::from_slice_borrowed::<ServiceAccount<'a>>(credential, decoded);
+    // The decode has returned (success or refusal): its dead frames held lanes of the private key.
+    scrub_stack();
+    let sa = sa.map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
     if sa.client_email.trim().is_empty() {
         return Err(config_refusal(
             "credential: the service-account JSON names no client_email",
