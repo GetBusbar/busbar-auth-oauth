@@ -1,0 +1,4 @@
+# Keep freed pages readable for the Q24 credential-custody canaries and their unwiped controls
+# (src/custody_tests.rs counts copies in freed memory and is only meaningful with both decay settings).
+[env]
+_RJEM_MALLOC_CONF = "dirty_decay_ms:-1,muzzy_decay_ms:-1"
