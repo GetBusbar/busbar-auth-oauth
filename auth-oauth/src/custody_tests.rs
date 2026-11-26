@@ -556,4 +556,186 @@ mod q24 {
             std::hint::black_box((&fail, &text));
         }
     }
+
+    // TEMPORARY CI PROBE (wipe-reds nurse): where do the pending-callback canary copies live?
+    // Fails on purpose with a report of every copy (address, mapping, distance from this thread's
+    // stack, surrounding bytes with the marker blanked). Removed with the fix.
+    struct Probe {
+        maps: std::fs::File,
+        mem: std::fs::File,
+        text: Vec<u8>,
+        buf: Vec<u8>,
+        ctx: Vec<u8>,
+        seen: Vec<u64>,
+        masked: [u8; CANARY_LEN],
+    }
+
+    const PROBE_MASK: u8 = 0x5A;
+
+    impl Probe {
+        fn scan(&mut self, stage: &str, sp: u64, report: &mut String) {
+            use std::fmt::Write as _;
+            use std::io::{Read as _, Seek as _};
+            use std::os::unix::fs::FileExt as _;
+            self.seen.clear();
+            self.maps.rewind().unwrap();
+            let mut n = 0;
+            loop {
+                let k = self.maps.read(&mut self.text[n..]).unwrap();
+                if k == 0 {
+                    break;
+                }
+                n += k;
+            }
+            let own_buf =
+                self.buf.as_ptr() as u64..self.buf.as_ptr() as u64 + self.buf.len() as u64;
+            let own_ctx =
+                self.ctx.as_ptr() as u64..self.ctx.as_ptr() as u64 + self.ctx.len() as u64;
+            let mut count = 0_usize;
+            let text = &self.text[..n];
+            for line in text.split(|b| *b == b'\n') {
+                let mut fields = line.split(|b| *b == b' ');
+                let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+                    continue;
+                };
+                if perms.get(..2) != Some(b"rw".as_slice())
+                    || line.ends_with(b"[vvar]")
+                    || line.ends_with(b"[vsyscall]")
+                {
+                    continue;
+                }
+                let Some(dash) = range.iter().position(|b| *b == b'-') else {
+                    continue;
+                };
+                let hex =
+                    |s: &[u8]| u64::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap();
+                let (low, high) = (hex(&range[..dash]), hex(&range[dash + 1..]));
+                let mut at = low;
+                while at < high {
+                    let want = usize::try_from(high - at).unwrap().min(self.buf.len());
+                    let Ok(read) = self.mem.read_at(&mut self.buf[..want], at) else {
+                        break;
+                    };
+                    if read < 16 {
+                        break;
+                    }
+                    let limit = read - 15;
+                    for i in 0..limit {
+                        let address = at + i as u64;
+                        if own_buf.contains(&address) || own_ctx.contains(&address) {
+                            continue;
+                        }
+                        for off in [0_usize, 16] {
+                            if (self.buf[i] ^ PROBE_MASK) != self.masked[off] {
+                                continue;
+                            }
+                            if !(0..16)
+                                .all(|k| (self.buf[i + k] ^ PROBE_MASK) == self.masked[off + k])
+                            {
+                                continue;
+                            }
+                            let anchor = address - off as u64;
+                            if self.seen.contains(&anchor) {
+                                continue;
+                            }
+                            self.seen.push(anchor);
+                            count += 1;
+                            let from = anchor.saturating_sub(48);
+                            let got = self.mem.read_at(&mut self.ctx[..128], from).unwrap_or(0);
+                            let _ = write!(
+                                report,
+                                "\n  [{stage}] copy at {anchor:#x} (sp {} {:#x}) in `{}`: ",
+                                if anchor > sp { "-" } else { "+" },
+                                anchor.abs_diff(sp),
+                                String::from_utf8_lossy(line),
+                            );
+                            for (j, byte) in self.ctx[..got].iter().enumerate() {
+                                let place = from + j as u64;
+                                let ch = if place >= anchor && place < anchor + CANARY_LEN as u64 {
+                                    '*'
+                                } else if (0x20..0x7f).contains(byte) {
+                                    char::from(*byte)
+                                } else {
+                                    '.'
+                                };
+                                report.push(ch);
+                            }
+                            self.ctx.fill(0);
+                        }
+                    }
+                    at += limit as u64;
+                }
+            }
+            self.buf.fill(0);
+            let _ = write!(report, "\n[{stage}] total {count}");
+        }
+    }
+
+    #[inline(never)]
+    fn probe_scrub_stack() {
+        let mut block = [0_u8; 256 * 1024];
+        std::hint::black_box(&mut block);
+    }
+
+    #[test]
+    fn probe_where_the_pending_callback_copies_live() {
+        const ALNUM: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            | 1;
+        let mut masked = [0_u8; CANARY_LEN];
+        for m in &mut masked {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *m = ALNUM[usize::try_from(x % 62).unwrap()] ^ PROBE_MASK;
+        }
+        let mut probe = Probe {
+            maps: std::fs::File::open("/proc/self/maps").unwrap(),
+            mem: std::fs::File::open("/proc/self/mem").unwrap(),
+            text: vec![0; 4 << 20],
+            buf: vec![0; 1 << 16],
+            ctx: vec![0; 128],
+            seen: Vec::with_capacity(4096),
+            masked,
+        };
+        let mut report = String::with_capacity(4 << 20);
+        let local = 0_u8;
+        let sp = std::ptr::addr_of!(local) as u64;
+        let input = {
+            let mut credential = SecureVec::zeroed(PAYLOAD_LEN);
+            credential.fill(b'P');
+            for (slot, m) in credential[OFFSET..OFFSET + CANARY_LEN]
+                .iter_mut()
+                .zip(&masked)
+            {
+                *slot = m ^ PROBE_MASK;
+            }
+            let mut query = SecureVec::new();
+            query.extend_from_slice(b"code=test-code&state=");
+            query.extend_from_slice(&credential);
+            drop(credential);
+            let mut state = SecureVec::from(STATE.as_bytes());
+            let start = STATE.find(STATE_VERIFIER).unwrap();
+            for (slot, m) in state[start..start + CANARY_LEN].iter_mut().zip(&masked) {
+                *slot = m ^ PROBE_MASK;
+            }
+            let records = complete_input(credential_text(&query), credential_text(&state));
+            login_in(kind::LOGIN_COMPLETE, &records)
+        };
+        probe.scan("1-built", sp, &mut report);
+        let io = PendingPost::default();
+        let binding = binding(CONNECTION);
+        let mut operation = Box::pin(connect::login(&io, binding.connection().unwrap(), input));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        probe.scan("2-pending", sp, &mut report);
+        probe_scrub_stack();
+        probe.scan("3-pending-stack-scrubbed", sp, &mut report);
+        drop(operation);
+        probe.scan("4-dropped", sp, &mut report);
+        panic!("PROBE REPORT (sp {sp:#x}):{report}");
+    }
 }
