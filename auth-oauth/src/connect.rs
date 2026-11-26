@@ -119,7 +119,10 @@ impl Grant {
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
         let mut decoded = SecureVec::zeroed(bytes.len());
-        let wire: Wire<'_> = sonic_rs::from_slice_borrowed(bytes, &mut decoded).ok()?;
+        let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, &mut decoded);
+        // The decode has returned (success or refusal): its dead frames held lanes of the grant.
+        scrub_stack();
+        let wire = wire.ok()?;
         if wire.access.is_empty() {
             return None;
         }

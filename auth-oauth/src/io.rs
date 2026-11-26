@@ -9,6 +9,7 @@
 //! its own.
 
 use core::future::Future;
+use std::sync::atomic::{compiler_fence, AtomicU8, Ordering};
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt, SignAlg};
@@ -195,14 +196,19 @@ pub(crate) fn scrub_stack() {
 }
 
 /// One zeroed block, then the next frame below it while `left` lasts. The block stays live across
-/// the call, so each frame sits below the last and the blocks cover the stack contiguously.
+/// the call, so each frame sits below the last and the blocks cover the stack contiguously. The crate
+/// forbids `unsafe`, so the writes are relaxed atomic stores (the safe equivalent of `write_volatile`:
+/// the compiler may not drop or merge them as dead stores), followed by a compiler fence.
 #[inline(never)]
 fn scrub_frames(left: u32) {
-    let mut block = [0_u8; SCRUB_FRAME];
-    // Opaque to the optimiser: the zeroing is a real write of the whole block.
-    std::hint::black_box(&mut block);
+    let block: [AtomicU8; SCRUB_FRAME] = std::array::from_fn(|_| AtomicU8::new(0xff));
+    for byte in &block {
+        byte.store(0, Ordering::Relaxed);
+    }
+    compiler_fence(Ordering::SeqCst);
+    std::hint::black_box(&block);
     if left > 1 {
         scrub_frames(std::hint::black_box(left - 1));
     }
-    std::hint::black_box(&mut block);
+    compiler_fence(Ordering::SeqCst);
 }

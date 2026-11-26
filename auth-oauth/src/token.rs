@@ -16,7 +16,7 @@ use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
 use crate::errors;
 use crate::form::Form;
-use crate::io::{credential_text, Io, TokenCall, TokenReply};
+use crate::io::{credential_text, scrub_stack, Io, TokenCall, TokenReply};
 
 /// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
 /// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
@@ -162,7 +162,10 @@ pub(crate) fn plain_word(code: &str) -> bool {
 /// ASCII (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
-    let fields = response_fields(body, &mut decoded).map_err(|_| {
+    let fields = response_fields(body, &mut decoded);
+    // The decode has returned (success or refusal): its dead frames held lanes of the access token.
+    scrub_stack();
+    let fields = fields.map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint answered a body that is not JSON",
@@ -356,7 +359,9 @@ fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
         return Some(SecureVec::from(content));
     }
     let mut decoded = SecureVec::zeroed(raw.len());
-    let text: &str = sonic_rs::from_slice_borrowed(raw, &mut decoded).ok()?;
+    let text = sonic_rs::from_slice_borrowed::<&str>(raw, &mut decoded);
+    scrub_stack();
+    let text = text.ok()?;
     Some(SecureVec::from(text.as_bytes()))
 }
 
