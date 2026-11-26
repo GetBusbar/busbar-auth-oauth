@@ -379,6 +379,80 @@ mod q24 {
         drop(operation);
     }
 
+    /// Run `f` from a frame 96 KiB below the caller. Whatever the JSON decoder leaves in its dead frames
+    /// sits below that frame, where the scan's own frames and the test's later calls never overwrite it,
+    /// so only a scrub in the decoding code itself can clear it.
+    #[inline(never)]
+    fn from_deep_frame<R>(levels: u32, f: impl FnOnce() -> R) -> R {
+        let mut block = [0_u8; 4096];
+        std::hint::black_box(&mut block);
+        let out = if levels > 0 {
+            from_deep_frame(std::hint::black_box(levels - 1), f)
+        } else {
+            f()
+        };
+        std::hint::black_box(&mut block);
+        out
+    }
+
+    const DEEP_FRAMES: u32 = 24;
+
+    #[test]
+    fn grant_decode_leaves_no_credential_lanes_in_dead_stack_frames() {
+        for escaped in [false, true] {
+            let (_scan, mut proof) = wipe_proof();
+            {
+                let input = document(&proof, escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                proof.assert_held("OAuth live grant input");
+                let held = from_deep_frame(DEEP_FRAMES, || Grant::decode(&input));
+                assert_eq!(held.unwrap().access.len(), PAYLOAD_LEN);
+            }
+            proof.assert_absent("OAuth grant decode stack residue below a deep caller");
+        }
+    }
+
+    #[test]
+    fn token_parse_leaves_no_credential_lanes_in_dead_stack_frames() {
+        for escaped in [false, true] {
+            let (_scan, mut proof) = wipe_proof();
+            {
+                let body = document(
+                    &proof,
+                    escaped,
+                    br#"{"access_token":""#,
+                    br#"","token_type":"bEaReR"}"#,
+                );
+                proof.assert_held("OAuth live token response body");
+                let token = from_deep_frame(DEEP_FRAMES, || token::parse(&body));
+                assert_eq!(token.unwrap().access.len(), PAYLOAD_LEN);
+            }
+            proof.assert_absent("OAuth token parse stack residue below a deep caller");
+        }
+    }
+
+    #[test]
+    fn service_account_decode_leaves_no_key_lanes_in_dead_stack_frames() {
+        let Binding::Jwt(cfg) = binding(JWT) else {
+            panic!("expected a jwt-bearer binding");
+        };
+        for escaped in [false, true] {
+            let (_scan, mut proof) = wipe_proof();
+            {
+                let credential = document(
+                    &proof,
+                    escaped,
+                    br#"{"client_email":"sa@p.iam","private_key":""#,
+                    br#""}"#,
+                );
+                proof.assert_held("OAuth live service-account credential");
+                // The key is not valid base64, so the vet refuses; the decode ran either way.
+                let outcome = from_deep_frame(DEEP_FRAMES, || jwt::vet(&cfg, &credential));
+                drop(std::hint::black_box(outcome));
+            }
+            proof.assert_absent("OAuth service-account decode stack residue below a deep caller");
+        }
+    }
+
     #[test]
     fn ordinary_decoded_grant_copy_is_detected_by_the_same_scanner() {
         let (_scan, proof) = wipe_proof();
