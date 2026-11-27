@@ -50,7 +50,7 @@ Both token endpoint needs are in the `provider` egress class, the class of a dia
 ## Build
 
 ```bash
-cargo build --release -p busbar-auth-oauth-plugin
+cargo build --release -p busbar-auth-oauth-plugin --features dropped-in
 ```
 
 ## Tests
