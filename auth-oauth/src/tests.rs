@@ -27,7 +27,6 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
-mod host;
 mod verdict_facts;
 
 #[test]

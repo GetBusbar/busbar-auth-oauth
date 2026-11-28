@@ -1,6 +1,10 @@
 format = "busbar.conformance.cases/1"
 kind = "auth"
 
+# R131: no unsafe or raw back door in any test-reachable file of the repository (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
 [image]
 former_names = ["oauth"]
 
@@ -203,3 +207,91 @@ text = "not a service-account key"
 [open.needs]
 secrets = [{ pointer = "/credential", value = "client-id:SECRET-MARK" }]
 
+
+# ---- check: each FETCH URL and its egress class (was check_declares_each_fetch_url_and_its_egress_class); CHECK performs no FETCH ----
+
+[[open]]
+name = "check declares the client token url and its egress class"
+settings = '{"style":"oauth-client-credentials","credential":{"env":"CLIENT"},"settings":{"token_url":"https://idp.example/token"}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://idp.example/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the exchange token url and its egress class"
+settings = '{"style":"token-exchange","credential":{"env":"SUBJECT"},"settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://sts.example/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the connection token url and its egress class"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://as.example/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the jwt-bearer google token url and its egress class"
+settings = '{"style":"jwt-bearer","credential":{"env":"SERVICE_ACCOUNT"},"settings":{}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://oauth2.googleapis.com/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the verifier key-set url (open web) and its egress class"
+settings = '{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://as.example/jwks", flags = 0x30001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+# ---- the verifier requests the JWKS media type (was the_verifier_requests_the_jwks_media_type_at_fetch) ----
+[[open]]
+name = "the verifier asks for the JWKS media type and an identity encoding"
+settings = '{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}'
+expect = "ok"
+observe = { fetches = [{ method = "GET", url = "https://as.example/jwks", headers = [["accept", "application/jwk-set+json, application/json"], ["accept-encoding", "identity"]] }] }
+[open.needs]
+fetch = [{ method = "GET", url = "https://as.example/jwks", status = 200, body = '{"keys":[]}' }]
+
+# ---- the connection login: BEGIN redirects, COMPLETE decodes the grant (was the_host_decodes_the_redirect_and_grant_for_a_connection) ----
+[[login]]
+name = "the host decodes the redirect and the grant for a connection"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [{ op = "fetch", dest = "https://as.example/token" }] }
+[login.needs]
+fetch = [{ method = "POST", url = "https://as.example/token", status = 200, body = '{"access_token":"access","refresh_token":"refresh","expires_in":3600,"scope":"a b"}' }]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
+expect = { redirect = { prefix = "https://as.example/authorize?", query = [["state", "test-state"]] } }
+
+[[login.steps]]
+complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
+expect = "grant"
+
+# ---- a cancelled token exchange: the request the plugin made (was the_configured_token_response_limit_reaches_fetch; max_body is not observable) ----
+[[login]]
+name = "a cancelled token exchange made the one token POST"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"],"max_response_bytes":4096}}'
+observe = { fetches = [{ method = "POST", url = "https://as.example/token" }] }
+[login.needs]
+park = { method = "POST", url = "https://as.example/token" }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
+expect = { redirect = { present = ["state"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
+expect = "cancelled"

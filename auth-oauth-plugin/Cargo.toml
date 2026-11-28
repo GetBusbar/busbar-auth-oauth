@@ -27,6 +27,3 @@ dropped-in = []
 [dependencies]
 busbar-auth-oauth = { path = "../auth-oauth" }
 busbar-plugin-sdk = { workspace = true }
-
-[dev-dependencies]
-busbar-plugin-test = { workspace = true }
