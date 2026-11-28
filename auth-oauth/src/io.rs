@@ -11,11 +11,11 @@
 use core::future::Future;
 use zeroize::Zeroize;
 
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt, SignAlg};
-use busbar_plugin_abi::need::need::{self, Fetch, NeedErr};
-use busbar_plugin_abi::need::{egress, SecretHandle, TrustHandle};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt, SignAlg};
+use busbar_plugin_sdk::need::need::{self, Fetch, NeedErr};
+use busbar_plugin_sdk::need::{egress, SecretHandle, TrustHandle};
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// One token-endpoint request: always a POST of an `application/x-www-form-urlencoded` body (RFC 6749 §3.2).
 pub(crate) struct TokenCall<'a> {

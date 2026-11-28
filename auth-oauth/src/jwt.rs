@@ -12,8 +12,8 @@
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{

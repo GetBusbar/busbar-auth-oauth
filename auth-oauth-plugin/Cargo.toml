@@ -26,9 +26,4 @@ dropped-in = []
 
 [dependencies]
 busbar-auth-oauth = { path = "../auth-oauth" }
-busbar-plugin-abi = { workspace = true }
-
-[dev-dependencies]
-# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency. Every test here drives the image through
-# `busbar_plugin_test` (suites, FakeNeeds, C-ERRORS) and holds no `unsafe` (`tests/abi_scan.rs`, R131).
-busbar-plugin-test = { workspace = true }
+busbar-plugin-sdk = { workspace = true }

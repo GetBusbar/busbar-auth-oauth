@@ -26,11 +26,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use busbar_plugin_abi::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
-use busbar_plugin_abi::records::{tag, Full, Writer};
-use busbar_plugin_abi::types::Pair;
+use busbar_plugin_sdk::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
+use busbar_plugin_sdk::records::{tag, Full, Writer};
+use busbar_plugin_sdk::types::Pair;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::config::AccessCfg;
@@ -687,7 +687,7 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+    use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 
     use super::{audience_of, check_not_before, proof_ttl, Request, CLOCK_SKEW_S, MAX_PROOF_AGE_S};
 
