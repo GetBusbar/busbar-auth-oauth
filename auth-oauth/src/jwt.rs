@@ -10,7 +10,7 @@
 //! Key bytes never reach a Fail text or a log line: a malformed key is refused by CLASS (which field, which kind of
 //! malformation), never by the decoder's own message, which names a byte of the key.
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::secure::SecureVec;
@@ -184,13 +184,9 @@ fn decode_pkcs8_key(key: &str) -> Result<SecureVec, Fail> {
             "credential: the service-account private_key has no base64 key body",
         ));
     }
-    let mut der = SecureVec::zeroed(body.len());
-    match STANDARD.decode_slice(&body, &mut der) {
-        Ok(len) => {
-            der.truncate(len);
-            Ok(der)
-        }
-        Err(_) => Err(config_refusal(
+    match busbar_plugin_sdk::codec::base64_decode(body.as_slice()) {
+        Some(der) => Ok(der),
+        None => Err(config_refusal(
             "credential: the service-account private_key does not base64-decode (a stray character, a \
              truncated body or a URL-safe `-` or `_` where `+` or `/` belong)",
         )),

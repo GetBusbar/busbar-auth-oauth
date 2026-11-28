@@ -24,8 +24,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use busbar_plugin_sdk::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
@@ -48,7 +46,7 @@ pub(crate) const CLOCK_SKEW_S: u64 = 60;
 pub(crate) const MAX_PROOF_BYTES: usize = 4_096;
 /// The longest proof `jti` accepted (oauth-as `dpop::MAX_JTI_BYTES`).
 pub(crate) const MAX_JTI_BYTES: usize = 128;
-/// The longest VF_AUDIENCE text (busbar-plugin-abi auth `VF_AUDIENCE`: at most 512 bytes).
+/// The longest VF_AUDIENCE text (busbar-plugin-sdk auth `VF_AUDIENCE`: at most 512 bytes).
 const VF_AUDIENCE_MAX: usize = 512;
 
 /// The request line a token arrives on, and the proof's (lowercase).
@@ -547,12 +545,15 @@ impl Resource {
         else {
             return Ok(Err("the DPoP proof's jti is missing, empty or too long"));
         };
-        let ath = URL_SAFE_NO_PAD.encode(crypto.sha256(token.as_bytes()).map_err(Fail::from)?);
+        let ath = busbar_plugin_sdk::codec::base64url_encode(
+            &crypto.sha256(token.as_bytes()).map_err(Fail::from)?,
+        );
         if proof.claim_str("ath") != Some(ath.as_str()) {
             return Ok(Err("the DPoP proof's ath is not this token's hash"));
         }
-        let thumbprint =
-            URL_SAFE_NO_PAD.encode(crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?);
+        let thumbprint = busbar_plugin_sdk::codec::base64url_encode(
+            &crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?,
+        );
         if thumbprint != jkt {
             return Ok(Err(
                 "the DPoP proof's key is not the key the token is bound to",

@@ -312,7 +312,9 @@ fn new_verifier<I: Io>(io: &I) -> Result<SecureVec, Fail> {
 
 /// The S256 code_challenge of `verifier` (RFC 7636 section 4.2): base64url-no-pad of SHA-256, hashed by the host.
 fn challenge_of<I: Io>(io: &I, verifier: &[u8]) -> Result<String, Fail> {
-    Ok(URL_SAFE_NO_PAD.encode(io.sha256(verifier)?))
+    Ok(busbar_plugin_sdk::codec::base64url_encode(
+        &io.sha256(verifier)?,
+    ))
 }
 
 fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
