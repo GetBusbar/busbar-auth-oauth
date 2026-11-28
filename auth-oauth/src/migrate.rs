@@ -27,7 +27,7 @@
 //! `Open::settled`. Core writes it back and restarts, and the restarted boot reads the key through the file secret.
 //! Open validates an unmarked service-account credential in its original form. The plugin reads no file.
 
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_sdk::fail::Fail;
 use serde::Serialize;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The mint, login and settings conversion use a scripted [`Io`]. The host tests exercise the linked image
-//! through the SDK harness.
+//! The mint, login and settings conversion use a scripted [`Io`]. The image-level cases (describe, open, migrate)
+//! run in CI from testing/conformance/cases.toml.
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -10,13 +10,13 @@ use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 
-use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::need::need::NeedErr;
-use busbar_plugin_abi::need::SecretHandle;
-use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::auth::{self as kind, tag as atag};
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::need::SecretHandle;
+use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::types::Status;
 
 use crate::config::{Binding, Style};
 use crate::connect::{self, Grant, LoginAnswer, LoginIn};
@@ -27,7 +27,6 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
-mod host;
 mod verdict_facts;
 
 #[test]
@@ -329,7 +328,7 @@ fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
 
 #[test]
 fn outbound_bearer_reply_matches_the_sdk_pair_encoding() {
-    use busbar_plugin_abi::records::Fixed;
+    use busbar_plugin_sdk::records::Fixed;
 
     for grant_update in [None, Some(grant("minted", Some("refresh"), 120))] {
         let answer = Answer {
@@ -2182,7 +2181,7 @@ fn the_form_encodes_everything_outside_the_unreserved_set() {
 
 #[test]
 fn credential_results_keep_the_shared_sdk_custody_type() {
-    use busbar_plugin_abi::secure::SecureVec;
+    use busbar_plugin_sdk::secure::SecureVec;
 
     let token = token::parse(br#"{"access_token":"a\u0062c","refresh_token":"r\u0031"}"#).unwrap();
     let access: SecureVec = token.access;

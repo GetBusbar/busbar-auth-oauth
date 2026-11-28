@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use busbar_plugin_abi::host::{Key, Sig};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::{Key, Sig};
+use busbar_plugin_sdk::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 /// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).

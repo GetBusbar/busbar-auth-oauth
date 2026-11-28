@@ -1,0 +1,132 @@
+format = "busbar.conformance.cases/1"
+kind = "auth"
+
+[image]
+former_names = ["oauth"]
+
+# The admitted describe states no retired item (admission refuses one), the error list is the documented catalog
+# (docs/diagnostics.json: errors 1, 2, 3) and the endpoint positions are the fixed list: the token and key-set URLs core may
+# dial are FETCH positions (purpose 1) and the authorization endpoint is a BROWSER_REDIRECT position (purpose 2).
+# (The runner checks each item is present; that no other D_ENDPOINT_PATH item is stated stays a unit-test gap, see the MR list.)
+[describe]
+name = "busbar-auth-oauth"
+
+[[describe.items]]
+tag = 76
+body = { hex = "010002000300" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f73657474696e67732f746f6b656e5f75726c" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f73657474696e67732f746f6b656e5f757269" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f73657474696e67732f746f6b656e5f656e64706f696e74" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f7665726966792f6a776b735f75726c" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "02000000 00000000 2f73657474696e67732f617574686f72697a6174696f6e5f656e64706f696e74" }
+
+[[auth]]
+name = "the client-credentials image"
+settings = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}'
+[auth.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[auth]]
+name = "the caller-connection image"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}'
+
+[[migrate]]
+name = "a legacy provider key the style does not read is dropped and handed back"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read","subject":"x","token_uri":"https://old.example/t"}}'
+expect = { settled = { config = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}' } }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "an absent settings object is filled in"
+bag = '{"style":"jwt-bearer","credential":{"env":"SA_KEY"}}'
+expect = { settled = { config = '{"style":"jwt-bearer","credential":{"env":"SA_KEY"},"settings":{}}' } }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = '{"type":"service_account","client_email":"sa@p.iam","private_key":"-----BEGIN PRIVATE KEY-----\nS0VZLUJZVEVT\n-----END PRIVATE KEY-----\n"}' }]
+
+[[migrate]]
+name = "the canonical client bag is current"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}'
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "the canonical connection bag is current"
+bag = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}'
+expect = { settled = {} }
+
+[[migrate]]
+name = "refused: flat 1.x settings name no style"
+bag = '{"token_url":"https://idp.example/token"}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: an unknown style is not defaulted"
+bag = '{"style":"basic","settings":{}}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: a connection with a credential"
+bag = '{"style":"caller-connection","credential":{"env":"X"},"settings":{}}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: a key the style does not read"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/t","resource":"r"}}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: a null bag"
+bag = 'null'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+# LEGACY-KEYFILE-MARKER: core marks a 1.5.5 jwt-bearer credential; the plugin classifies the slot only when marked.
+[[migrate]]
+name = "a marked credential that resolves to an inline key is not converted"
+bag = '{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{}}'
+legacy = ["/credential"]
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = { hex = "20 0d 0a 7b2274797065223a22736572766963655f6163636f756e74222c22636c69656e745f656d61696c223a22736140702e69616d222c22707269766174655f6b6579223a222d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d5c6e5330565a4c554a5a564556545c6e2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d5c6e227d" } }]
+
+[[migrate]]
+name = "a marked empty credential is refused"
+bag = '{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{}}'
+legacy = ["/credential"]
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "" }]
+
+[[migrate]]
+name = "a marker on a style with no 1.5.5 key file is refused"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/token"}}'
+legacy = ["/credential"]
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "/abs/key.json" }]

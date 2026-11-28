@@ -14,13 +14,13 @@ use aws_lc_rs::signature::{
     EcdsaKeyPair, KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
     ECDSA_P256_SHA256_FIXED_SIGNING,
 };
-use busbar_plugin_abi::auth::{self as kind, tag as atag, ReplayRec};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
-use busbar_plugin_abi::need::need::NeedErr;
-use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Records, Reply};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::types::{Bytes, Pair, Status, Str};
+use busbar_plugin_sdk::auth::{self as kind, tag as atag, ReplayRec};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{CryptoErr, Key, Sig};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::records::{tag, FactRec, FactTextRec, Records, Reply};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::types::{Bytes, Pair, Status, Str};
 
 use super::{b64url, block_on, fail_of, sha256};
 use crate::access::{self, Live, Request, Resource, Verdict};

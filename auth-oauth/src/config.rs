@@ -15,9 +15,9 @@
 //! server issues (RFC 9068), sender-constrained ones (RFC 9449) included. It names no style, credential or
 //! settings. [`Instance`] is either.
 
-use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::need::SecretHandle;
+use busbar_plugin_sdk::auth::{STYLE_CALLER, STYLE_SCOPE};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::need::SecretHandle;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -351,7 +351,7 @@ impl Instance {
     /// ([`Binding::endpoints`], the class of a dial to an upstream data source) and a verifier's key set (a public
     /// document of the authorization server, the open-web class).
     pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
-        use busbar_plugin_abi::need::egress;
+        use busbar_plugin_sdk::need::egress;
         match self {
             Instance::Outbound(binding) => binding
                 .endpoints()

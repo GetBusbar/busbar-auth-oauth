@@ -8,9 +8,9 @@
 //! HTTP diagnostics use the status and a sanitized OAuth `error` code (RFC 6749 section 5.2).
 //! Provider response bodies and secret values stay out of Fail text, logs, and error context.
 
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::need::need::NeedErr;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 

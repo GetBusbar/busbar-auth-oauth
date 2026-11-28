@@ -13,12 +13,12 @@
 
 use core::mem::size_of;
 
-use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::records::{
+use busbar_plugin_sdk::auth::{self as kind, tag as atag};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::records::{
     record_size, tag, FactRec, Full, PairRec, Pod, Records, Reply, Writer,
 };
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
 use crate::connect::Grant;

@@ -169,7 +169,7 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .find(|entry| {
             entry
                 .lines()
-                .any(|line| line == r#"name = "busbar-plugin-abi""#)
+                .any(|line| line == r#"name = "busbar-plugin-sdk""#)
         })
         .expect("the lockfile includes the plugin ABI");
     let source = abi
@@ -183,7 +183,7 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .1;
     let sdk = include_str!("../../Cargo.toml")
         .lines()
-        .find(|line| line.starts_with("busbar-plugin-abi = "))
+        .find(|line| line.starts_with("busbar-plugin-sdk = "))
         .and_then(|line| line.split_once(r#"rev = ""#))
         .and_then(|(_, tail)| tail.split_once('"'))
         .expect("the workspace pins its ABI to a concrete revision")

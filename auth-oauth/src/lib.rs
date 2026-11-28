@@ -58,13 +58,13 @@ mod token;
 #[cfg(test)]
 mod tests;
 
-use busbar_plugin_abi::auth::{self as kind, tag as atag, AuthReq};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
-use busbar_plugin_abi::Auth;
+use busbar_plugin_sdk::auth::{self as kind, tag as atag, AuthReq};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::host::{level, Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
+use busbar_plugin_sdk::Auth;
 
 use crate::access::{HostCrypto, Request, Resource, Verdict};
 use crate::config::{Binding, Instance, Style};
@@ -315,4 +315,4 @@ impl Auth for OAuth {
     }
 }
 
-busbar_plugin_abi::plugin!(Auth, OAuth, former_names: "oauth");
+busbar_plugin_sdk::plugin!(Auth, OAuth, former_names: "oauth");

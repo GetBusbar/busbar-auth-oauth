@@ -27,10 +27,10 @@ use std::io::{self, Write};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::records::{Full, Records, Writer};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::auth::{self as kind, tag as atag};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::records::{Full, Records, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
@@ -211,7 +211,7 @@ impl LoginIn {
             state: None,
             redirect_uri: None,
         };
-        let text = |rec: &busbar_plugin_abi::records::Rec<'_>| -> Result<String, Fail> {
+        let text = |rec: &busbar_plugin_sdk::records::Rec<'_>| -> Result<String, Fail> {
             Ok(rec.text()?.to_owned())
         };
         for rec in Records::new(bytes) {
