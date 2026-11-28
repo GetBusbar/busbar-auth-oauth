@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Consumer shape and custody cases over the scripted host.
+//! Consumer shape and custody cases; Linux Q24 runs require the sanctioned jemalloc settings.
 
 use super::*;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[test]
 fn escaped_service_account_members_preserve_the_signed_request() {
@@ -208,46 +212,31 @@ fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
     assert!(token.scope.is_none());
 }
 
-/// Wipe proofs: every heap block freed while a credential is decoded, held, encoded or dropped is scanned for the
-/// canary the credential carries (`busbar_plugin_sdk::ffi::test_watch`, the sdk's allocation watch). A block that
-/// still holds the canary when it is freed was not wiped.
-mod wipe {
+#[cfg(target_os = "linux")]
+mod q24 {
     use super::*;
-    use busbar_plugin_sdk::ffi::test_watch::Watch;
+    use busbar_plugin_test::canary_scan::{WipeProof, CANARY_LEN, OFFSET, PAYLOAD_LEN};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::MutexGuard;
 
-    #[global_allocator]
-    static WATCH: Watch = Watch::new();
-
-    const CANARY: &[u8] = b"OAUTH-WIPE-CANARY-0123456789abcd";
-    const PAYLOAD_LEN: usize = 256;
-    const OFFSET: usize = 64;
-
-    /// One watch is armed at a time: a concurrent test's frees would be counted into this one.
-    fn scan() -> MutexGuard<'static, ()> {
+    fn wipe_proof() -> (MutexGuard<'static, ()>, WipeProof) {
+        // Each scanner excludes only its own read buffer. Another concurrent scan could copy our canary.
         static SCAN: Mutex<()> = Mutex::new(());
-        SCAN.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let guard = SCAN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard, WipeProof::new_text())
     }
 
-    fn clean(freed: &busbar_plugin_sdk::ffi::test_watch::Freed, what: &str) {
-        assert_eq!(
-            freed.blocks_containing_canary, 0,
-            "{what}: a freed block still held the credential"
-        );
-    }
-
-    /// `prefix` + a payload that carries the canary (its first byte `P`-escaped when `escaped`, so the decoder
-    /// runs while the canary stays visible on the wire) + `suffix`.
-    fn document(escaped: bool, prefix: &[u8], suffix: &[u8]) -> SecureVec {
+    fn document(proof: &WipeProof, escaped: bool, prefix: &[u8], suffix: &[u8]) -> SecureVec {
         let mut credential = SecureVec::zeroed(PAYLOAD_LEN);
         credential.fill(b'P');
-        credential[OFFSET..OFFSET + CANARY.len()].copy_from_slice(CANARY);
+        proof.write_canary(&mut credential[OFFSET..OFFSET + CANARY_LEN]);
         let mut input = SecureVec::new();
         input.extend_from_slice(prefix);
         if escaped {
-            input.extend_from_slice(br"P");
+            // Escape the first filler byte so the decoder runs and the canary stays visible on the wire.
+            input.extend_from_slice(br"\u0050");
             input.extend_from_slice(&credential[1..]);
         } else {
             input.extend_from_slice(&credential);
@@ -259,15 +248,16 @@ mod wipe {
     #[test]
     fn grant_roundtrip_releases_plain_escaped_and_serialized_credential_copies() {
         for escaped in [false, true] {
-            let _scan = scan();
-            let freed = WATCH.armed(CANARY, || {
-                let input = document(escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+            let (_scan, mut proof) = wipe_proof();
+            {
+                let input = document(&proof, escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                proof.assert_held("OAuth live grant input");
                 let held = Grant::decode(&input).unwrap();
                 assert_eq!(held.access.len(), PAYLOAD_LEN);
                 let encoded = held.encode().unwrap();
                 std::hint::black_box(encoded.as_slice());
-            });
-            clean(&freed, "grant decode and encode");
+            }
+            proof.assert_absent("OAuth grant decode and encode final-owner drop");
         }
     }
 
@@ -279,12 +269,14 @@ mod wipe {
             br#"","expires_at":1,"access":"duplicate"}"#,
             br#"","expires_at":1} trailing"#,
         ] {
-            let _scan = scan();
-            let freed = WATCH.armed(CANARY, || {
-                let input = document(false, br#"{"access":"P"#, suffix);
+            let (_scan, mut proof) = wipe_proof();
+            {
+                // Decode an escape in the credential while leaving the canary visible on the wire.
+                let input = document(&proof, false, br#"{"access":"\u0050"#, suffix);
+                proof.assert_held("OAuth live malformed grant input");
                 assert!(Grant::decode(&input).is_none());
-            });
-            clean(&freed, "malformed grant refusal");
+            }
+            proof.assert_absent("OAuth escaped grant refusal after credential decode");
         }
     }
 
@@ -317,83 +309,79 @@ mod wipe {
 
     #[test]
     fn cancelling_pending_refresh_drops_decoded_grant_and_live_form() {
-        let _scan = scan();
+        let (_scan, proof) = wipe_proof();
         let io = PendingPost::default();
         let binding = binding(CONNECTION);
-        let freed = WATCH.armed(CANARY, || {
-            let ask = {
-                let input = document(
-                    true,
-                    br#"{"access":"public","refresh":""#,
-                    br#"","expires_at":0}"#,
-                );
-                let records = grant_records(&[&input], 0);
-                Ask::parse(&binding, records.as_bytes()).unwrap()
-            };
-            let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
-            let mut context = Context::from_waker(Waker::noop());
-            assert!(operation.as_mut().poll(&mut context).is_pending());
-            assert!(io.0.load(Ordering::SeqCst));
-            drop(operation);
-        });
-        clean(
-            &freed,
-            "pending refresh cancellation with decoded grant and form",
-        );
+        let ask = {
+            let input = document(
+                &proof,
+                true,
+                br#"{"access":"public","refresh":""#,
+                br#"","expires_at":0}"#,
+            );
+            let records = grant_records(&[&input], 0);
+            Ask::parse(&binding, records.as_bytes()).unwrap()
+        };
+        let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert!(io.0.load(Ordering::SeqCst));
+        drop(operation);
+        proof.assert_absent("OAuth pending refresh cancellation with decoded grant and form");
     }
 
     #[test]
     fn pending_refresh_has_released_the_serialized_grant_and_obsolete_access_token() {
-        let _scan = scan();
+        let (_scan, proof) = wipe_proof();
         let io = PendingPost::default();
         let binding = binding(CONNECTION);
-        let mut operation = None;
-        let freed = WATCH.armed(CANARY, || {
-            let ask = {
-                let input = document(
-                    false,
-                    br#"{"access":""#,
-                    br#"","refresh":"still-needed","expires_at":0}"#,
-                );
-                let records = grant_records(&[&input], 0);
-                Ask::parse(&binding, records.as_bytes()).unwrap()
-            };
-            let mut pending = Box::pin(mint::outbound(&io, &binding, ask));
-            let mut context = Context::from_waker(Waker::noop());
-            assert!(pending.as_mut().poll(&mut context).is_pending());
-            assert!(io.0.load(Ordering::SeqCst));
-            operation = Some(pending);
-        });
-        clean(&freed, "obsolete grant bytes up to the pending refresh");
+        let ask = {
+            let input = document(
+                &proof,
+                false,
+                br#"{"access":""#,
+                br#"","refresh":"still-needed","expires_at":0}"#,
+            );
+            let records = grant_records(&[&input], 0);
+            Ask::parse(&binding, records.as_bytes()).unwrap()
+        };
+        let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert!(io.0.load(Ordering::SeqCst));
+        proof.assert_absent("OAuth obsolete grant bytes during pending refresh");
         drop(operation);
     }
 
     #[test]
     fn pending_callback_has_released_the_consumed_query_and_sealed_state() {
-        let _scan = scan();
+        let (_scan, proof) = wipe_proof();
+        let input = {
+            let query = document(&proof, false, b"code=test-code&state=", b"");
+            let mut state = SecureVec::from(STATE.as_bytes());
+            let start = STATE.find(STATE_VERIFIER).unwrap();
+            proof.write_canary(&mut state[start..start + CANARY_LEN]);
+            let records = complete_input(credential_text(&query), credential_text(&state));
+            login_in(kind::LOGIN_COMPLETE, &records)
+        };
         let io = PendingPost::default();
         let binding = binding(CONNECTION);
-        let mut operation = None;
-        let freed = WATCH.armed(CANARY, || {
-            let input = {
-                let query = document(false, b"code=test-code&state=", b"");
-                let mut state = SecureVec::from(STATE.as_bytes());
-                let start = STATE.find(STATE_VERIFIER).unwrap();
-                state[start..start + CANARY.len()].copy_from_slice(CANARY);
-                let records = complete_input(credential_text(&query), credential_text(&state));
-                login_in(kind::LOGIN_COMPLETE, &records)
-            };
-            let mut pending = Box::pin(connect::login(&io, binding.connection().unwrap(), input));
-            let mut context = Context::from_waker(Waker::noop());
-            assert!(pending.as_mut().poll(&mut context).is_pending());
-            assert!(io.0.load(Ordering::SeqCst));
-            operation = Some(pending);
-        });
-        clean(&freed, "consumed login inputs up to the pending callback");
+        let mut operation = Box::pin(connect::login(&io, binding.connection().unwrap(), input));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert!(io.0.load(Ordering::SeqCst));
+        // The POST carries the marker once in code_verifier. The callback state query value stays out
+        // of the POST, so either retained input would add a second copy.
+        assert_eq!(
+            proof.canary_copies("OAuth consumed login inputs during pending callback"),
+            1,
+        );
         drop(operation);
     }
 
-    /// Run `f` from a frame 96 KiB below the caller (the decoders are exercised under a deep caller too).
+    /// Run `f` from a frame 96 KiB below the caller. Whatever the JSON decoder leaves in its dead frames
+    /// sits below that frame, where the scan's own frames and the test's later calls never overwrite it,
+    /// so only a scrub in the decoding code itself can clear it.
     #[inline(never)]
     fn from_deep_frame<R>(levels: u32, f: impl FnOnce() -> R) -> R {
         let mut block = [0_u8; 4096];
@@ -410,86 +398,123 @@ mod wipe {
     const DEEP_FRAMES: u32 = 24;
 
     #[test]
-    fn grant_decode_under_a_deep_caller_frees_only_wiped_blocks() {
+    fn grant_decode_leaves_no_credential_lanes_in_dead_stack_frames() {
         for escaped in [false, true] {
-            let _scan = scan();
-            let freed = WATCH.armed(CANARY, || {
-                let input = document(escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+            let (_scan, mut proof) = wipe_proof();
+            {
+                let input = document(&proof, escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                proof.assert_held("OAuth live grant input");
                 let held = from_deep_frame(DEEP_FRAMES, || Grant::decode(&input));
                 assert_eq!(held.unwrap().access.len(), PAYLOAD_LEN);
-            });
-            clean(&freed, "grant decode below a deep caller");
+            }
+            proof.assert_absent("OAuth grant decode stack residue below a deep caller");
         }
     }
 
     #[test]
-    fn token_parse_under_a_deep_caller_frees_only_wiped_blocks() {
+    fn token_parse_leaves_no_credential_lanes_in_dead_stack_frames() {
         for escaped in [false, true] {
-            let _scan = scan();
-            let freed = WATCH.armed(CANARY, || {
+            let (_scan, mut proof) = wipe_proof();
+            {
                 let body = document(
+                    &proof,
                     escaped,
                     br#"{"access_token":""#,
                     br#"","token_type":"bEaReR"}"#,
                 );
+                proof.assert_held("OAuth live token response body");
                 let token = from_deep_frame(DEEP_FRAMES, || token::parse(&body));
                 assert_eq!(token.unwrap().access.len(), PAYLOAD_LEN);
-            });
-            clean(&freed, "token parse below a deep caller");
+            }
+            proof.assert_absent("OAuth token parse stack residue below a deep caller");
         }
     }
 
     #[test]
-    fn service_account_decode_under_a_deep_caller_frees_only_wiped_blocks() {
+    fn service_account_decode_leaves_no_key_lanes_in_dead_stack_frames() {
         let Binding::Jwt(cfg) = binding(JWT) else {
             panic!("expected a jwt-bearer binding");
         };
         for escaped in [false, true] {
-            let _scan = scan();
-            let freed = WATCH.armed(CANARY, || {
+            let (_scan, mut proof) = wipe_proof();
+            {
                 let credential = document(
+                    &proof,
                     escaped,
                     br#"{"client_email":"sa@p.iam","private_key":""#,
                     br#""}"#,
                 );
+                proof.assert_held("OAuth live service-account credential");
                 // The key is not valid base64, so the vet refuses; the decode ran either way.
                 let outcome = from_deep_frame(DEEP_FRAMES, || crate::jwt::vet(&cfg, &credential));
                 drop(std::hint::black_box(outcome));
-            });
-            clean(&freed, "service-account decode below a deep caller");
+            }
+            proof.assert_absent("OAuth service-account decode stack residue below a deep caller");
         }
     }
 
-    /// The control: an ordinary, unwiped copy of a decoded credential is seen by the same watch.
+    /// Leave one copy of the canary in this frame, dead once it returns, as a spilled decoder lane is.
+    #[inline(never)]
+    fn plant_on_stack(proof: &WipeProof) {
+        let mut block = [b'P'; PAYLOAD_LEN];
+        proof.write_canary(&mut block[OFFSET..OFFSET + CANARY_LEN]);
+        std::hint::black_box(&mut block);
+    }
+
+    /// The control for the three deep-frame tests above (which pass with or without the scrub in the
+    /// unoptimised test build, so they alone cannot show they would go red): the same scan finds a
+    /// canary left in a dead frame below a deep caller, and `scrub_stack` called from that caller's
+    /// frame, as the decode sites call it, clears it.
     #[test]
-    fn ordinary_decoded_grant_copy_is_detected_by_the_same_watch() {
-        let _scan = scan();
-        let freed = WATCH.armed(CANARY, || {
-            let input = document(true, br#"{"access":""#, br#"","expires_at":1}"#);
-            let raw = Grant::decode(&input).unwrap().access.as_slice().to_vec();
-            drop(std::hint::black_box(raw));
+    fn deep_frame_scan_finds_dead_stack_residue_that_scrub_stack_clears() {
+        {
+            let (_scan, proof) = wipe_proof();
+            from_deep_frame(DEEP_FRAMES, || plant_on_stack(&proof));
+            let copies = proof.canary_copies("unscrubbed dead stack frame below a deep caller");
+            assert!(
+                copies > 0,
+                "the scan did not find a canary left in a dead stack frame below a deep caller, so \
+                 the deep-frame stack tests would be blind"
+            );
+        }
+        let (_scan, proof) = wipe_proof();
+        from_deep_frame(DEEP_FRAMES, || {
+            plant_on_stack(&proof);
+            crate::io::scrub_stack();
         });
-        assert!(
-            freed.blocks_containing_canary > 0,
-            "the watch did not see an unwiped copy, so the wipe proofs would be blind"
+        proof.assert_absent(
+            "scrub_stack below a deep caller after a dead stack frame held the canary",
         );
+    }
+
+    #[test]
+    fn ordinary_decoded_grant_copy_is_detected_by_the_same_scanner() {
+        let (_scan, proof) = wipe_proof();
+        let raw = {
+            let input = document(&proof, true, br#"{"access":""#, br#"","expires_at":1}"#);
+            Grant::decode(&input).unwrap().access.as_slice().to_vec()
+        };
+        drop(std::hint::black_box(raw));
+        assert!(proof.canary_copies("OAuth unwiped final-owner negative control") > 0);
     }
 
     #[test]
     fn native_token_success_drops_raw_decoded_and_final_credential_copies() {
         for escaped in [false, true] {
-            let _scan = scan();
-            let freed = WATCH.armed(CANARY, || {
+            let (_scan, mut proof) = wipe_proof();
+            {
                 let body = document(
+                    &proof,
                     escaped,
                     br#"{"access_token":""#,
                     br#"","token_type":"bEaReR"}"#,
                 );
+                proof.assert_held("OAuth live successful token response body");
                 let token = token::parse(&body).unwrap();
                 assert_eq!(token.access.len(), PAYLOAD_LEN);
                 std::hint::black_box(token.access.as_slice());
-            });
-            clean(&freed, "token success and final owner drop");
+            }
+            proof.assert_absent("OAuth native token success and final owner drop");
         }
     }
 
@@ -505,17 +530,16 @@ mod wipe {
                 "the token endpoint answered a token_type that is not bearer",
             ),
         ] {
-            let _scan = scan();
-            let mut kept = None;
-            let freed = WATCH.armed(CANARY, || {
-                let body = document(false, br#"{"access_token":"P"#, suffix);
+            let (_scan, mut proof) = wipe_proof();
+            let (fail, text) = {
+                let body = document(&proof, false, br#"{"access_token":"\u0050"#, suffix);
+                proof.assert_held("OAuth live token response body");
                 let fail = fail_of(token::parse(&body));
                 assert_eq!(fail.error(), errors::MINT_FAILED);
                 let text = fail.text().to_owned();
-                kept = Some((fail, text));
-            });
-            clean(&freed, "token late refusal with retained Fail/text");
-            let (fail, text) = kept.unwrap();
+                (fail, text)
+            };
+            proof.assert_absent("OAuth native token late refusal with retained Fail/text");
             assert_eq!(text, expected_text);
             std::hint::black_box((&fail, &text));
         }
@@ -523,10 +547,19 @@ mod wipe {
 
     struct ImmediateReply {
         reply: Mutex<Option<TokenReply>>,
+        form_release: Mutex<Option<WipeProof>>,
     }
 
     impl Io for ImmediateReply {
         fn now_s(&self) -> u64 {
+            let proof = self.form_release.lock().unwrap().take();
+            if let Some(proof) = proof {
+                assert!(
+                    self.reply.lock().unwrap().is_none(),
+                    "POST must have returned"
+                );
+                proof.assert_absent("OAuth form before interpreting the token endpoint error");
+            }
             1
         }
         fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
@@ -547,35 +580,40 @@ mod wipe {
     }
 
     #[test]
-    fn token_exchange_wipes_the_form_when_the_endpoint_answers_an_error() {
-        let _scan = scan();
-        let freed = WATCH.armed(CANARY, || {
-            let credential = document(false, b"", b"");
+    fn token_exchange_wipes_the_form_before_interpreting_an_error_reply() {
+        let (_scan, proof) = wipe_proof();
+        let form = {
+            let credential = document(&proof, false, b"", b"");
             let form = Form::new().pair("client_secret", credential_text(&credential));
             assert!(form.bytes().ends_with(&credential));
-            let io = ImmediateReply {
-                reply: Mutex::new(Some(TokenReply {
-                    status: 503,
-                    headers: vec![],
-                    body: SecureVec::from(br#"{"error":"server_error"}"#.as_slice()),
-                })),
-            };
-            let result = block_on(token::exchange(
-                &io,
-                "https://idp.example/token",
-                form,
-                1_048_576,
-                token::GrantUse::Outbound,
-            ));
-            let Err(token::Rejected::Fail(fail)) = result else {
-                panic!("503 must be a failed mint");
-            };
-            assert_eq!(
-                (fail.status(), fail.code()),
-                (Status::FAILED, failed::F_UPSTREAM)
-            );
-        });
-        clean(&freed, "form of a token exchange that answered an error");
+            form
+        };
+        let io = ImmediateReply {
+            reply: Mutex::new(Some(TokenReply {
+                status: 503,
+                headers: vec![],
+                body: SecureVec::from(br#"{"error":"server_error"}"#.as_slice()),
+            })),
+            form_release: Mutex::new(Some(proof)),
+        };
+        let result = block_on(token::exchange(
+            &io,
+            "https://idp.example/token",
+            form,
+            1_048_576,
+            token::GrantUse::Outbound,
+        ));
+        let Err(token::Rejected::Fail(fail)) = result else {
+            panic!("503 must be a failed mint");
+        };
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        assert!(
+            io.form_release.lock().unwrap().is_none(),
+            "error handling must observe form release"
+        );
     }
 
     #[test]
@@ -590,16 +628,18 @@ mod wipe {
                 "the token endpoint returned an error (status 503)",
             ),
         ] {
-            let _scan = scan();
-            let mut kept = None;
-            let freed = WATCH.armed(CANARY, || {
-                let body = document(false, br#"{"private":"P"#, suffix);
+            let (_scan, mut proof) = wipe_proof();
+            let (fail, text) = {
+                // Keep the canary literal so the scanner can find it in both wire and decoded bytes.
+                let body = document(&proof, false, br#"{"private":"\u0050"#, suffix);
+                proof.assert_held("OAuth live error response body");
                 let io = ImmediateReply {
                     reply: Mutex::new(Some(TokenReply {
                         status: 503,
                         headers: vec![],
                         body,
                     })),
+                    form_release: Mutex::new(None),
                 };
                 let result = block_on(token::exchange(
                     &io,
@@ -617,10 +657,9 @@ mod wipe {
                     (Status::FAILED, failed::F_UPSTREAM)
                 );
                 let text = fail.text().to_owned();
-                kept = Some((fail, text));
-            });
-            clean(&freed, "error body with retained Fail/text");
-            let (fail, text) = kept.unwrap();
+                (fail, text)
+            };
+            proof.assert_absent("OAuth native error body with retained Fail/text");
             assert_eq!(text, expected_text);
             std::hint::black_box((&fail, &text));
         }

@@ -34,5 +34,8 @@ zeroize = { workspace = true }
 # generates its RSA service-account key at test time, signs with it as the host does and verifies the assertion at
 # the mock token endpoint. Never in the shipped image: the plugin signs only through `Host::sign`.
 aws-lc-rs = { workspace = true }
-# The sdk's allocation watch (`ffi::test_watch`): the wipe proofs in src/custody_tests.rs.
-busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
+# The safe test host (host-driven proofs cases.toml cannot state: FETCH headers, host decode, egress classes, wipe proofs).
+busbar-plugin-test = { workspace = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = { workspace = true }
