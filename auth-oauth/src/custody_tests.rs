@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Consumer shape and custody cases.
+//! Consumer shape and custody cases over the scripted host.
 
 use super::*;
-
-#[cfg(not(target_env = "msvc"))]
-#[global_allocator]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[test]
 fn escaped_service_account_members_preserve_the_signed_request() {
@@ -210,4 +206,423 @@ fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
     let token = token::parse(br#"{"access_token":"a","refresh_token":null,"refresh_token":"later","scope":null,"scope":"later"}"#).unwrap();
     assert!(token.refresh.is_none());
     assert!(token.scope.is_none());
+}
+
+/// Wipe proofs: every heap block freed while a credential is decoded, held, encoded or dropped is scanned for the
+/// canary the credential carries (`busbar_plugin_sdk::ffi::test_watch`, the sdk's allocation watch). A block that
+/// still holds the canary when it is freed was not wiped.
+mod wipe {
+    use super::*;
+    use busbar_plugin_sdk::ffi::test_watch::Watch;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::MutexGuard;
+
+    #[global_allocator]
+    static WATCH: Watch = Watch::new();
+
+    const CANARY: &[u8] = b"OAUTH-WIPE-CANARY-0123456789abcd";
+    const PAYLOAD_LEN: usize = 256;
+    const OFFSET: usize = 64;
+
+    /// One watch is armed at a time: a concurrent test's frees would be counted into this one.
+    fn scan() -> MutexGuard<'static, ()> {
+        static SCAN: Mutex<()> = Mutex::new(());
+        SCAN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn clean(freed: &busbar_plugin_sdk::ffi::test_watch::Freed, what: &str) {
+        assert_eq!(
+            freed.blocks_containing_canary, 0,
+            "{what}: a freed block still held the credential"
+        );
+    }
+
+    /// `prefix` + a payload that carries the canary (its first byte `P`-escaped when `escaped`, so the decoder
+    /// runs while the canary stays visible on the wire) + `suffix`.
+    fn document(escaped: bool, prefix: &[u8], suffix: &[u8]) -> SecureVec {
+        let mut credential = SecureVec::zeroed(PAYLOAD_LEN);
+        credential.fill(b'P');
+        credential[OFFSET..OFFSET + CANARY.len()].copy_from_slice(CANARY);
+        let mut input = SecureVec::new();
+        input.extend_from_slice(prefix);
+        if escaped {
+            input.extend_from_slice(br"P");
+            input.extend_from_slice(&credential[1..]);
+        } else {
+            input.extend_from_slice(&credential);
+        }
+        input.extend_from_slice(suffix);
+        input
+    }
+
+    #[test]
+    fn grant_roundtrip_releases_plain_escaped_and_serialized_credential_copies() {
+        for escaped in [false, true] {
+            let _scan = scan();
+            let freed = WATCH.armed(CANARY, || {
+                let input = document(escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                let held = Grant::decode(&input).unwrap();
+                assert_eq!(held.access.len(), PAYLOAD_LEN);
+                let encoded = held.encode().unwrap();
+                std::hint::black_box(encoded.as_slice());
+            });
+            clean(&freed, "grant decode and encode");
+        }
+    }
+
+    #[test]
+    fn malformed_later_grant_members_drop_decoder_scratch_and_error_excerpts() {
+        for suffix in [
+            br#"","expires_at":"wrong"}"#.as_slice(),
+            br#"","expires_at":1,"unknown":"bad\q"}"#,
+            br#"","expires_at":1,"access":"duplicate"}"#,
+            br#"","expires_at":1} trailing"#,
+        ] {
+            let _scan = scan();
+            let freed = WATCH.armed(CANARY, || {
+                let input = document(false, br#"{"access":"P"#, suffix);
+                assert!(Grant::decode(&input).is_none());
+            });
+            clean(&freed, "malformed grant refusal");
+        }
+    }
+
+    #[derive(Default)]
+    struct PendingPost(AtomicBool);
+
+    impl Io for PendingPost {
+        fn now_s(&self) -> u64 {
+            1
+        }
+        fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
+            panic!("the exchange must not sign")
+        }
+        fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
+            panic!("the exchange must not draw random bytes")
+        }
+        fn sha256(&self, _: &[u8]) -> Result<[u8; 32], Fail> {
+            panic!("the exchange must not hash")
+        }
+        async fn secret(&self, _: SecretHandle) -> Result<SecureVec, NeedErr> {
+            panic!("the exchange must not resolve a secret")
+        }
+        async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+            self.0.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            std::hint::black_box(call.body);
+            panic!("pending POST resumed")
+        }
+    }
+
+    #[test]
+    fn cancelling_pending_refresh_drops_decoded_grant_and_live_form() {
+        let _scan = scan();
+        let io = PendingPost::default();
+        let binding = binding(CONNECTION);
+        let freed = WATCH.armed(CANARY, || {
+            let ask = {
+                let input = document(
+                    true,
+                    br#"{"access":"public","refresh":""#,
+                    br#"","expires_at":0}"#,
+                );
+                let records = grant_records(&[&input], 0);
+                Ask::parse(&binding, records.as_bytes()).unwrap()
+            };
+            let mut operation = Box::pin(mint::outbound(&io, &binding, ask));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(operation.as_mut().poll(&mut context).is_pending());
+            assert!(io.0.load(Ordering::SeqCst));
+            drop(operation);
+        });
+        clean(
+            &freed,
+            "pending refresh cancellation with decoded grant and form",
+        );
+    }
+
+    #[test]
+    fn pending_refresh_has_released_the_serialized_grant_and_obsolete_access_token() {
+        let _scan = scan();
+        let io = PendingPost::default();
+        let binding = binding(CONNECTION);
+        let mut operation = None;
+        let freed = WATCH.armed(CANARY, || {
+            let ask = {
+                let input = document(
+                    false,
+                    br#"{"access":""#,
+                    br#"","refresh":"still-needed","expires_at":0}"#,
+                );
+                let records = grant_records(&[&input], 0);
+                Ask::parse(&binding, records.as_bytes()).unwrap()
+            };
+            let mut pending = Box::pin(mint::outbound(&io, &binding, ask));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut context).is_pending());
+            assert!(io.0.load(Ordering::SeqCst));
+            operation = Some(pending);
+        });
+        clean(&freed, "obsolete grant bytes up to the pending refresh");
+        drop(operation);
+    }
+
+    #[test]
+    fn pending_callback_has_released_the_consumed_query_and_sealed_state() {
+        let _scan = scan();
+        let io = PendingPost::default();
+        let binding = binding(CONNECTION);
+        let mut operation = None;
+        let freed = WATCH.armed(CANARY, || {
+            let input = {
+                let query = document(false, b"code=test-code&state=", b"");
+                let mut state = SecureVec::from(STATE.as_bytes());
+                let start = STATE.find(STATE_VERIFIER).unwrap();
+                state[start..start + CANARY.len()].copy_from_slice(CANARY);
+                let records = complete_input(credential_text(&query), credential_text(&state));
+                login_in(kind::LOGIN_COMPLETE, &records)
+            };
+            let mut pending = Box::pin(connect::login(&io, binding.connection().unwrap(), input));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut context).is_pending());
+            assert!(io.0.load(Ordering::SeqCst));
+            operation = Some(pending);
+        });
+        clean(&freed, "consumed login inputs up to the pending callback");
+        drop(operation);
+    }
+
+    /// Run `f` from a frame 96 KiB below the caller (the decoders are exercised under a deep caller too).
+    #[inline(never)]
+    fn from_deep_frame<R>(levels: u32, f: impl FnOnce() -> R) -> R {
+        let mut block = [0_u8; 4096];
+        std::hint::black_box(&mut block);
+        let out = if levels > 0 {
+            from_deep_frame(std::hint::black_box(levels - 1), f)
+        } else {
+            f()
+        };
+        std::hint::black_box(&mut block);
+        out
+    }
+
+    const DEEP_FRAMES: u32 = 24;
+
+    #[test]
+    fn grant_decode_under_a_deep_caller_frees_only_wiped_blocks() {
+        for escaped in [false, true] {
+            let _scan = scan();
+            let freed = WATCH.armed(CANARY, || {
+                let input = document(escaped, br#"{"access":""#, br#"","expires_at":1}"#);
+                let held = from_deep_frame(DEEP_FRAMES, || Grant::decode(&input));
+                assert_eq!(held.unwrap().access.len(), PAYLOAD_LEN);
+            });
+            clean(&freed, "grant decode below a deep caller");
+        }
+    }
+
+    #[test]
+    fn token_parse_under_a_deep_caller_frees_only_wiped_blocks() {
+        for escaped in [false, true] {
+            let _scan = scan();
+            let freed = WATCH.armed(CANARY, || {
+                let body = document(
+                    escaped,
+                    br#"{"access_token":""#,
+                    br#"","token_type":"bEaReR"}"#,
+                );
+                let token = from_deep_frame(DEEP_FRAMES, || token::parse(&body));
+                assert_eq!(token.unwrap().access.len(), PAYLOAD_LEN);
+            });
+            clean(&freed, "token parse below a deep caller");
+        }
+    }
+
+    #[test]
+    fn service_account_decode_under_a_deep_caller_frees_only_wiped_blocks() {
+        let Binding::Jwt(cfg) = binding(JWT) else {
+            panic!("expected a jwt-bearer binding");
+        };
+        for escaped in [false, true] {
+            let _scan = scan();
+            let freed = WATCH.armed(CANARY, || {
+                let credential = document(
+                    escaped,
+                    br#"{"client_email":"sa@p.iam","private_key":""#,
+                    br#""}"#,
+                );
+                // The key is not valid base64, so the vet refuses; the decode ran either way.
+                let outcome = from_deep_frame(DEEP_FRAMES, || crate::jwt::vet(&cfg, &credential));
+                drop(std::hint::black_box(outcome));
+            });
+            clean(&freed, "service-account decode below a deep caller");
+        }
+    }
+
+    /// The control: an ordinary, unwiped copy of a decoded credential is seen by the same watch.
+    #[test]
+    fn ordinary_decoded_grant_copy_is_detected_by_the_same_watch() {
+        let _scan = scan();
+        let freed = WATCH.armed(CANARY, || {
+            let input = document(true, br#"{"access":""#, br#"","expires_at":1}"#);
+            let raw = Grant::decode(&input).unwrap().access.as_slice().to_vec();
+            drop(std::hint::black_box(raw));
+        });
+        assert!(
+            freed.blocks_containing_canary > 0,
+            "the watch did not see an unwiped copy, so the wipe proofs would be blind"
+        );
+    }
+
+    #[test]
+    fn native_token_success_drops_raw_decoded_and_final_credential_copies() {
+        for escaped in [false, true] {
+            let _scan = scan();
+            let freed = WATCH.armed(CANARY, || {
+                let body = document(
+                    escaped,
+                    br#"{"access_token":""#,
+                    br#"","token_type":"bEaReR"}"#,
+                );
+                let token = token::parse(&body).unwrap();
+                assert_eq!(token.access.len(), PAYLOAD_LEN);
+                std::hint::black_box(token.access.as_slice());
+            });
+            clean(&freed, "token success and final owner drop");
+        }
+    }
+
+    #[test]
+    fn native_token_late_failure_retains_only_the_sanitized_consumer_error() {
+        const MALFORMED_JSON: &str = "the token endpoint answered a body that is not JSON";
+        for (suffix, expected_text) in [
+            (br#"","unknown":"bad\q"}"#.as_slice(), MALFORMED_JSON),
+            (br#"","unknown":"\ud800"}"#, MALFORMED_JSON),
+            (br#""} trailing"#, MALFORMED_JSON),
+            (
+                br#"","token_type":"mac"}"#,
+                "the token endpoint answered a token_type that is not bearer",
+            ),
+        ] {
+            let _scan = scan();
+            let mut kept = None;
+            let freed = WATCH.armed(CANARY, || {
+                let body = document(false, br#"{"access_token":"P"#, suffix);
+                let fail = fail_of(token::parse(&body));
+                assert_eq!(fail.error(), errors::MINT_FAILED);
+                let text = fail.text().to_owned();
+                kept = Some((fail, text));
+            });
+            clean(&freed, "token late refusal with retained Fail/text");
+            let (fail, text) = kept.unwrap();
+            assert_eq!(text, expected_text);
+            std::hint::black_box((&fail, &text));
+        }
+    }
+
+    struct ImmediateReply {
+        reply: Mutex<Option<TokenReply>>,
+    }
+
+    impl Io for ImmediateReply {
+        fn now_s(&self) -> u64 {
+            1
+        }
+        fn sign_rs256(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, Fail> {
+            panic!("error projection must not sign")
+        }
+        fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
+            panic!("error projection must not draw random bytes")
+        }
+        fn sha256(&self, _: &[u8]) -> Result<[u8; 32], Fail> {
+            panic!("error projection must not hash")
+        }
+        async fn secret(&self, _: SecretHandle) -> Result<SecureVec, NeedErr> {
+            panic!("error projection must not resolve another secret")
+        }
+        async fn post(&self, _: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+            Ok(self.reply.lock().unwrap().take().unwrap())
+        }
+    }
+
+    #[test]
+    fn token_exchange_wipes_the_form_when_the_endpoint_answers_an_error() {
+        let _scan = scan();
+        let freed = WATCH.armed(CANARY, || {
+            let credential = document(false, b"", b"");
+            let form = Form::new().pair("client_secret", credential_text(&credential));
+            assert!(form.bytes().ends_with(&credential));
+            let io = ImmediateReply {
+                reply: Mutex::new(Some(TokenReply {
+                    status: 503,
+                    headers: vec![],
+                    body: SecureVec::from(br#"{"error":"server_error"}"#.as_slice()),
+                })),
+            };
+            let result = block_on(token::exchange(
+                &io,
+                "https://idp.example/token",
+                form,
+                1_048_576,
+                token::GrantUse::Outbound,
+            ));
+            let Err(token::Rejected::Fail(fail)) = result else {
+                panic!("503 must be a failed mint");
+            };
+            assert_eq!(
+                (fail.status(), fail.code()),
+                (Status::FAILED, failed::F_UPSTREAM)
+            );
+        });
+        clean(&freed, "form of a token exchange that answered an error");
+    }
+
+    #[test]
+    fn native_error_body_wipes_the_credential_and_reports_only_public_details() {
+        for (suffix, expected_text) in [
+            (
+                br#"","error":"server_error"}"#.as_slice(),
+                "the token endpoint returned an error (status 503, error server_error)",
+            ),
+            (
+                br#"","late":"bad\q"}"#,
+                "the token endpoint returned an error (status 503)",
+            ),
+        ] {
+            let _scan = scan();
+            let mut kept = None;
+            let freed = WATCH.armed(CANARY, || {
+                let body = document(false, br#"{"private":"P"#, suffix);
+                let io = ImmediateReply {
+                    reply: Mutex::new(Some(TokenReply {
+                        status: 503,
+                        headers: vec![],
+                        body,
+                    })),
+                };
+                let result = block_on(token::exchange(
+                    &io,
+                    "https://idp.example/token",
+                    Form::new(),
+                    1_048_576,
+                    token::GrantUse::Outbound,
+                ));
+                let fail = match result {
+                    Err(token::Rejected::Fail(fail)) => fail,
+                    _ => panic!("503 must be a failed mint"),
+                };
+                assert_eq!(
+                    (fail.status(), fail.code()),
+                    (Status::FAILED, failed::F_UPSTREAM)
+                );
+                let text = fail.text().to_owned();
+                kept = Some((fail, text));
+            });
+            clean(&freed, "error body with retained Fail/text");
+            let (fail, text) = kept.unwrap();
+            assert_eq!(text, expected_text);
+            std::hint::black_box((&fail, &text));
+        }
+    }
 }

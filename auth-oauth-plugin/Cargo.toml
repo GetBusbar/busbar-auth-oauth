@@ -13,7 +13,7 @@ workspace = true
 
 [lib]
 # cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin` (`export!`).
-# rlib: the Rust library form. The SDK suites exercise the linked PLUGIN from busbar-auth-oauth.
+# rlib: the Rust library form. testing/conformance/cases.toml drives the built image.
 crate-type = ["cdylib", "rlib"]
 
 [features]

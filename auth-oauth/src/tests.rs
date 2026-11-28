@@ -550,7 +550,7 @@ fn retry_after_accepts_the_obsolete_http_date_forms() {
         "Sun Nov  6 08:49:37 1994",
     ] {
         assert_eq!(
-            token::retry_after_at(text.as_bytes(), at - 7),
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), at - 7),
             Some(7),
             "{text}"
         );
@@ -558,11 +558,11 @@ fn retry_after_accepts_the_obsolete_http_date_forms() {
     // A two-digit year more than 50 years ahead of now is the last century's.
     let in_2026 = 1_780_000_000;
     assert_eq!(
-        token::retry_after_at(b"Saturday, 01-Jan-77 00:00:00 GMT", in_2026),
+        busbar_plugin_sdk::date::retry_after(b"Saturday, 01-Jan-77 00:00:00 GMT", in_2026),
         Some(0)
     );
     assert_eq!(
-        token::retry_after_at(b"Friday, 01-Jan-27 00:00:00 GMT", in_2026),
+        busbar_plugin_sdk::date::retry_after(b"Friday, 01-Jan-27 00:00:00 GMT", in_2026),
         Some(1_798_761_600 - in_2026)
     );
     for text in [
@@ -574,18 +574,22 @@ fn retry_after_accepts_the_obsolete_http_date_forms() {
         "Sun Feb 30 08:49:37 1994",
         "Xyz Nov  6 08:49:37 1994",
     ] {
-        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
+        assert_eq!(
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), 0),
+            None,
+            "{text}"
+        );
     }
 }
 
 #[test]
 fn retry_after_dates_require_a_four_digit_year() {
     assert_eq!(
-        token::retry_after_at(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
+        busbar_plugin_sdk::date::retry_after(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
         Some(946_684_800)
     );
     assert_eq!(
-        token::retry_after_at(b"Sat, 01 Jan 10000 00:00:00 GMT", 0),
+        busbar_plugin_sdk::date::retry_after(b"Sat, 01 Jan 10000 00:00:00 GMT", 0),
         None
     );
 }
@@ -598,7 +602,7 @@ fn retry_after_dates_require_valid_calendar_and_syntax() {
         ("Wed, 31 Dec 1969 23:59:59 GMT", 1, 0),
     ] {
         assert_eq!(
-            token::retry_after_at(text.as_bytes(), now),
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), now),
             Some(delay),
             "{text}"
         );
@@ -616,7 +620,11 @@ fn retry_after_dates_require_valid_calendar_and_syntax() {
         "Sat, 01 Jan 2000 00:00:00:00 GMT",
         "Sat, 01 Jan 2000 00:00:00 GMT extra",
     ] {
-        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
+        assert_eq!(
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), 0),
+            None,
+            "{text}"
+        );
     }
 }
 
@@ -2712,4 +2720,22 @@ fn a_mint_reads_the_bound_handle_and_a_failed_secret_read_fails_the_mint() {
         assert_eq!(*io.secret_handles.lock().unwrap(), [7], "{config}");
         assert!(io.posts().is_empty(), "{config}");
     }
+}
+
+/// D_ERRORS states exactly the numbers `docs/diagnostics.json` documents for this plugin (C-ERRORS).
+#[test]
+fn the_declared_error_numbers_are_the_documented_ones() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let catalog: sonic_rs::Value =
+        sonic_rs::from_slice(include_bytes!("../../docs/diagnostics.json"))
+            .expect("a diagnostics catalog");
+    let documented: Vec<u16> = catalog
+        .as_array()
+        .expect("a list of entries")
+        .iter()
+        .filter(|entry| entry.get("plugin").and_then(|p| p.as_str()) == Some("oauth"))
+        .filter_map(|entry| entry.get("number").and_then(|n| n.as_u64()))
+        .map(|n| u16::try_from(n).expect("a u16 error number"))
+        .collect();
+    assert_eq!(crate::ERRORS, documented.as_slice());
 }

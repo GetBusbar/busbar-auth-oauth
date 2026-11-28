@@ -130,3 +130,76 @@ legacy = ["/credential"]
 expect = { refused = "R_CONFIG" }
 [migrate.needs]
 secrets = [{ pointer = "/credential", value = "/abs/key.json" }]
+
+# ---- open: settings the plugin accepts and refuses ----
+
+# ---- open: a credential no mint could use is refused at open ----
+
+[[open]]
+name = "a client-credentials binding opens"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "ok"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[open]]
+name = "a client credential without a colon is refused"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "config"
+code = "R_CONFIG"
+text = "client_id:client_secret"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "no-colon-SECRET-MARK" }]
+
+[[open]]
+name = "a client credential with an empty id is refused"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "config"
+code = "R_CONFIG"
+text = "client_id:client_secret"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = ":SECRET-MARK" }]
+
+[[open]]
+name = "a client credential with an empty secret is refused"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "config"
+code = "R_CONFIG"
+text = "client_id:client_secret"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "SECRET-MARK:" }]
+
+[[open]]
+name = "a service account whose key does not base64-decode is refused"
+settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
+expect = "config"
+code = "R_CONFIG"
+text = "private_key does not base64-decode"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = '{"client_email":"a@b","private_key":"SECRET-MARK"}' }]
+
+[[open]]
+name = "a service account naming no client_email is refused"
+settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
+expect = "config"
+code = "R_CONFIG"
+text = "names no client_email"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = '{"client_email":"","private_key":"AAEC"}' }]
+
+[[open]]
+name = "a jwt-bearer credential that is not a service-account key is refused"
+settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
+expect = "config"
+code = "R_CONFIG"
+text = "not a service-account key"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "client-id:SECRET-MARK" }]
+

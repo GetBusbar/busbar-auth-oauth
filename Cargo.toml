@@ -8,8 +8,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
-# (crate `busbar-auth-oauth-plugin`). Its one busbar dependency is busbar-plugin-sdk.
-# busbar dev-dependency (the safe test host; MIN-3 closure). All Git dependencies on
+# (crate `busbar-auth-oauth-plugin`). Its one busbar dependency is busbar-plugin-sdk (the plugin SDK); it has no busbar dev-dependency. All Git dependencies on
 # GetBusbar/busbar use a concrete revision. CI updates it when resolving the tag in `.busbar-ref`.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -59,9 +58,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-# MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-sdk is the only busbar dependency.
-# No busbar dev-dependency. CI resolves the runtime selector in `.busbar-ref` and updates the SDK revision.
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
+# busbar-plugin-sdk is the only busbar dependency (no busbar dev-dependency), taken by git rev; heal re-renders the rev.
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "00ace7e4d658ad94d4554e5a0ed65445dda3a3e2", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
