@@ -240,7 +240,7 @@ impl LoginIn {
         match step {
             Step::Begin => Ok(LoginIn::Begin(begin)),
             Step::Complete => Ok(LoginIn::Complete(complete)),
-            Step::Credential => Err(Fail::refused_because(
+            Step::Credential | Step::Other(_) => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
             )),
