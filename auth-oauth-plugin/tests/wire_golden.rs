@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
+//! image (describe, check, open of each instance kind, every verify, login, outbound and refresh, with their NEED
+//! steps) was recorded from the image before its port to the typed interface, and the image must answer exactly it.
+//! A changed byte fails here with the transcript.
+
+mod golden;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use busbar_plugin_sdk::auth::{self as aw, tag as atag};
+use busbar_plugin_sdk::need::{need_status, op};
+use busbar_plugin_sdk::records::Reply;
+use golden::{need_res, AuthCall};
+
+const NOW: u64 = 1_800_000_000;
+const ISSUER: &str = "https://as.example";
+const MODULUS: &str = "v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw";
+const VERIFIER: &[u8] = br#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks","jwks_ttl_secs":900}}"#;
+const CLIENT: &[u8] = br#"{"style":"oauth-client-credentials","credential":{"$secret":1},"settings":{"token_url":"https://idp.example/token","scope":"read write"}}"#;
+const EXCHANGE: &[u8] = br#"{"style":"token-exchange","credential":{"$secret":1},"settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}"#;
+const JWT: &[u8] = br#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{"scope":"https://www.googleapis.com/auth/cloud-platform"}}"#;
+const CONNECTION: &[u8] = br#"{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}"#;
+const OK_TOKEN: &str = r#"{"access_token":"tok","token_type":"Bearer","expires_in":120}"#;
+const SERVICE_ACCOUNT: &str = concat!(
+    r#"{"client_email":"sa@p.iam","private_key":"-----BEGIN PRIV"#,
+    r#"ATE KEY-----\nAAEC\nAw==\n-----END PRIV"#,
+    r#"ATE KEY-----\n","token_uri":"https://oauth2.googleapis.com/token"}"#
+);
+const STATE: &[u8] = br#"{"issuer":"https://as.example","resource":"https://rs.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#;
+
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A compact JWS the deterministic host verifies: its signature is its signing input.
+fn jwt(header: &str, payload: &str) -> String {
+    let input = format!("{}.{}", b64(header.as_bytes()), b64(payload.as_bytes()));
+    format!("{input}.{}", b64(input.as_bytes()))
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn json(status: u64, body: &str) -> Vec<u8> {
+    need_res(
+        op::FETCH,
+        0,
+        status,
+        body.as_bytes(),
+        &[("content-type", b"application/json")],
+    )
+}
+
+fn keys() -> String {
+    format!(
+        r#"{{"keys":[{{"kty":"RSA","use":"sig","alg":"RS256","kid":"k1","n":"{MODULUS}","e":"AQAB"}}]}}"#
+    )
+}
+
+/// The authorization server and the secret store: a FETCH is answered by its URL, a SECRET with `secret`.
+fn server(secret: &'static [u8]) -> impl FnMut(&[u8]) -> Vec<u8> {
+    move |need| {
+        if has(need, b"https://") {
+            if has(need, b"/jwks") {
+                json(200, &keys())
+            } else if has(need, b"grant_type=authorization_code") && has(need, b"bad-code") {
+                json(400, r#"{"error":"invalid_grant"}"#)
+            } else if has(need, b"refresh_token") && has(need, b"revoked") {
+                json(400, r#"{"error":"invalid_grant"}"#)
+            } else if has(need, b"refresh_token") {
+                json(
+                    200,
+                    r#"{"access_token":"fresh","expires_in":600,"refresh_token":"r2"}"#,
+                )
+            } else if has(need, b"grant_type=authorization_code") {
+                json(
+                    200,
+                    r#"{"access_token":"acc","refresh_token":"ref","expires_in":3600,"scope":"a b"}"#,
+                )
+            } else if has(need, b"/token") {
+                json(200, OK_TOKEN)
+            } else {
+                need_res(op::FETCH, 0, 404, b"", &[])
+            }
+        } else {
+            need_res(op::SECRET, 0, 0, secret, &[])
+        }
+    }
+}
+
+fn down(_: &[u8]) -> Vec<u8> {
+    need_res(op::FETCH, need_status::DENIED, 0, b"", &[])
+}
+
+fn records(fill: &[(u16, &[u8])]) -> Reply {
+    let mut r = Reply::new();
+    for (tag, body) in fill {
+        r.put(*tag, body).expect("room");
+    }
+    r
+}
+
+fn outbound(scope: Option<&str>, grant: Option<&[u8]>, min_valid: u64) -> AuthCall<'static> {
+    let mut r = records(&[
+        (atag::O_METHOD, b"GET"),
+        (atag::O_URL, b"https://api.example/v1"),
+    ]);
+    if let Some(scope) = scope {
+        r.put(atag::O_SCOPE, scope.as_bytes()).unwrap();
+    }
+    if let Some(grant) = grant {
+        r.put(atag::O_CALLER_GRANT, grant).unwrap();
+    }
+    r.put_fact(aw::F_MIN_VALID_S, min_valid).unwrap();
+    AuthCall::Outbound(r.as_bytes().to_vec())
+}
+
+fn verify<'a>(headers: &'a [(&'a str, &'a [u8])]) -> AuthCall<'a> {
+    AuthCall::Verify {
+        method: "GET",
+        path: "/v1/x",
+        authority: "api.example",
+        headers,
+        body: b"",
+        issued: b"",
+        flags: 0,
+        now_s: NOW,
+    }
+}
+
+fn access(header: &str, iss: &str, exp: u64, extra: &str) -> Vec<u8> {
+    let claims = format!(
+        r#"{{"iss":"{iss}","sub":"user-1","aud":"https://rs.example/api","exp":{exp},"iat":1799999000,"jti":"j1","client_id":"cid","scope":"read write"{extra}}}"#
+    );
+    format!("Bearer {}", jwt(header, &claims)).into_bytes()
+}
+
+#[test]
+fn the_wire_is_the_recorded_golden() {
+    let plugin = &busbar_auth_oauth::PLUGIN;
+    let rs = r#"{"alg":"RS256","typ":"at+jwt","kid":"k1"}"#;
+    let good = access(rs, ISSUER, 1_900_000_000, "");
+    let other = access(rs, "https://other.example", 1_900_000_000, "");
+    let expired = access(rs, ISSUER, 1_700_000_000, "");
+    let stale = access(
+        r#"{"alg":"RS256","typ":"at+jwt","kid":"zz"}"#,
+        ISSUER,
+        1_900_000_000,
+        "",
+    );
+    let plain = access(
+        r#"{"alg":"RS256","typ":"JWT","kid":"k1"}"#,
+        ISSUER,
+        1_900_000_000,
+        "",
+    );
+    let bound = access(rs, ISSUER, 1_900_000_000, r#","cnf":{"jkt":"abc"}"#);
+    let mut forged = good.clone();
+    forged.extend_from_slice(b"x");
+    let dpop = [&b"DPoP "[..], &good[7..]].concat();
+    let g = [("authorization", &good[..])];
+    let h_basic = [("authorization", &b"Basic dTpw"[..])];
+    let h_junk = [("authorization", &b"Bearer not-a-jwt"[..])];
+    let h_other = [("authorization", &other[..])];
+    let h_expired = [("authorization", &expired[..])];
+    let h_stale = [("authorization", &stale[..])];
+    let h_plain = [("authorization", &plain[..])];
+    let h_forged = [("authorization", &forged[..])];
+    let h_bound = [("authorization", &bound[..])];
+    let h_dpop = [("authorization", &dpop[..]), ("dpop", &b"proof"[..])];
+    let h_two = [("authorization", &good[..]), ("authorization", &good[..])];
+    let calls = [
+        verify(&g),
+        verify(&[]),
+        verify(&h_basic),
+        verify(&h_junk),
+        verify(&h_other),
+        verify(&h_expired),
+        verify(&h_stale),
+        verify(&h_plain),
+        verify(&h_forged),
+        verify(&h_bound),
+        verify(&h_dpop),
+        verify(&h_two),
+        AuthCall::Login(aw::LOGIN_BEGIN, Vec::new()),
+        outbound(None, None, 30),
+        AuthCall::Refresh,
+    ];
+    let mut wire = golden::auth(plugin, VERIFIER, &calls, server(b""));
+    wire += &golden::auth(plugin, VERIFIER, &[verify(&g), AuthCall::Refresh], down);
+
+    // The outbound styles: a mint, a mint with a down-scope, a refused credential, a provider outage.
+    wire += &golden::auth(
+        plugin,
+        CLIENT,
+        &[
+            outbound(None, None, 30),
+            outbound(Some("read"), None, 30),
+            AuthCall::Refresh,
+            AuthCall::Login(aw::LOGIN_BEGIN, Vec::new()),
+            verify(&g),
+        ],
+        server(b"id:sec"),
+    );
+    wire += &golden::auth(plugin, CLIENT, &[outbound(None, None, 30)], down);
+    wire += &golden::auth(plugin, CLIENT, &[outbound(None, None, 30)], |_| {
+        need_res(op::SECRET, need_status::DENIED, 0, b"", &[])
+    });
+    wire += &golden::auth(
+        plugin,
+        EXCHANGE,
+        &[outbound(None, None, 30), outbound(Some("read"), None, 30)],
+        server(b"subject-token"),
+    );
+    wire += &golden::auth(
+        plugin,
+        JWT,
+        &[outbound(None, None, 30)],
+        server(SERVICE_ACCOUNT.as_bytes()),
+    );
+    wire += &golden::auth(
+        plugin,
+        JWT,
+        &[outbound(None, None, 30)],
+        server(b"not a service account"),
+    );
+
+    // The caller connection: a login, its callback in each outcome, and an outbound over a held grant.
+    let begin = records(&[
+        (atag::L_CONNECT, b"up"),
+        (atag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        (atag::L_STATE_KEY, b"state-key"),
+        (atag::L_SCOPE, b"c"),
+    ])
+    .as_bytes()
+    .to_vec();
+    let user_begin = records(&[
+        (atag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        (atag::L_STATE_KEY, b"k"),
+    ])
+    .as_bytes()
+    .to_vec();
+    let complete = |query: &[u8], state: &[u8]| {
+        records(&[
+            (atag::L_CONNECT, b"up"),
+            (atag::L_CALLBACK_QUERY, query),
+            (atag::L_STATE, state),
+            (atag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        ])
+        .as_bytes()
+        .to_vec()
+    };
+    let live: &[u8] = br#"{"access":"acc","refresh":"ref","expires_at":1800003600,"scope":"a b"}"#;
+    let near: &[u8] = br#"{"access":"acc","refresh":"ref","expires_at":1800000010,"scope":"a b"}"#;
+    let revoked: &[u8] = br#"{"access":"acc","refresh":"revoked","expires_at":1800000010}"#;
+    let no_refresh: &[u8] = br#"{"access":"acc","expires_at":1800000010}"#;
+    wire += &golden::auth(
+        plugin,
+        CONNECTION,
+        &[
+            AuthCall::Login(aw::LOGIN_BEGIN, begin),
+            AuthCall::Login(aw::LOGIN_BEGIN, user_begin),
+            AuthCall::Login(
+                aw::LOGIN_COMPLETE,
+                complete(b"code=abc&state=state-key", STATE),
+            ),
+            AuthCall::Login(
+                aw::LOGIN_COMPLETE,
+                complete(b"code=bad-code&state=state-key", STATE),
+            ),
+            AuthCall::Login(
+                aw::LOGIN_COMPLETE,
+                complete(b"error=access_denied&state=state-key", STATE),
+            ),
+            AuthCall::Login(
+                aw::LOGIN_COMPLETE,
+                complete(b"code=abc&state=state-key", b"junk"),
+            ),
+            AuthCall::Login(aw::LOGIN_CREDENTIAL, Vec::new()),
+            outbound(None, Some(live), 30),
+            outbound(None, Some(near), 30),
+            outbound(None, Some(revoked), 30),
+            outbound(None, Some(no_refresh), 30),
+            outbound(None, Some(&b"junk"[..]), 30),
+            outbound(None, None, 30),
+            verify(&g),
+            AuthCall::Refresh,
+        ],
+        server(b""),
+    );
+    // Refused settings, and an older shape.
+    for bad in [&br#"{}"#[..], br#"{"style":"nope"}"#, br#"{"verify":{"issuer":"x"}}"#, br#"not json"#, br#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"},"style":null,"settings":null,"credential":null}"#] {
+        wire += &golden::auth(plugin, bad, &[], server(b""));
+    }
+    assert!(
+        wire == include_str!("wire_golden.txt"),
+        "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
+    );
+}

@@ -27,3 +27,8 @@ dropped-in = []
 [dependencies]
 busbar-auth-oauth = { path = "../auth-oauth" }
 busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-oauth = { path = "../auth-oauth", features = ["golden"] }
+base64 = { workspace = true }
