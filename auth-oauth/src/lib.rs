@@ -69,7 +69,7 @@ use busbar_plugin_sdk::typed::{
 
 use crate::access::{HostCrypto, Resource};
 use crate::config::{Binding, Instance, Style};
-use crate::connect::{Fields, LoginAnswer};
+use crate::connect::LoginAnswer;
 use crate::io::HostIo;
 
 /// The error numbers this plugin's Fails and log lines carry (D_ERRORS, PLUGIN-ERROR-CODES r4); their docs text
@@ -293,19 +293,7 @@ impl Auth for OAuth {
         input: Input<LoginIn<'_>>,
         out: Login<'w, Later>,
     ) -> Result<Answer<'w>, Fail> {
-        let step_in = input.read(|i| {
-            connect::LoginIn::new(
-                step,
-                Fields {
-                    connect: i.connect().is_some(),
-                    redirect_uri: i.redirect_uri(),
-                    state_key: i.state_key(),
-                    scope: i.scope(),
-                    callback_query: i.callback_query(),
-                    state: i.state(),
-                },
-            )
-        })?;
+        let step_in = input.read(|i| connect::LoginIn::parse(step, i.records()))?;
         let conn = match &self.role {
             Role::Outbound(binding) => binding.connection(),
             Role::Verify(_) => None,

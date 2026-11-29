@@ -16,11 +16,11 @@ use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::need::SecretHandle;
 use busbar_plugin_sdk::records::{tag, FactRec, Full, Records, Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::typed::auth::{Step, Style as Consumes};
+use busbar_plugin_sdk::typed::auth::{LoginRecord, Step, Style as Consumes};
 use busbar_plugin_sdk::types::Status;
 
 use crate::config::{Binding, Style};
-use crate::connect::{self, Fields, Grant, LoginAnswer, LoginIn};
+use crate::connect::{self, Grant, LoginAnswer, LoginIn};
 use crate::form::{self, Form};
 use crate::io::{credential_text, Io, TokenCall, TokenReply};
 use crate::mint::{self, Answer, Ask};
@@ -1397,32 +1397,48 @@ fn login_records(records: &[(u16, &str)]) -> Reply {
     reply
 }
 
-/// A login step's input from its records, read as core's typed view reads them (the first of each).
-fn login_parse(step: u32, reply: &Reply) -> Result<LoginIn, Fail> {
-    let bytes = reply.as_bytes();
-    let find = |want: u16| {
-        Records::new(bytes)
-            .map_while(Result::ok)
-            .find(|r| r.tag == want)
-            .map(|r| r.body)
-    };
-    let text = |want: u16| find(want).and_then(|b| core::str::from_utf8(b).ok());
-    let step = match step {
+/// A login request's records as core's typed view walks them (`LoginIn::records`): every record in order,
+/// duplicates included, `Malformed` once at a framing fault, which ends the walk.
+fn login_walk(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
+    let mut walked = Vec::new();
+    for rec in Records::new(bytes) {
+        let Ok(rec) = rec else {
+            walked.push(LoginRecord::Malformed);
+            break;
+        };
+        let b = rec.body;
+        walked.push(match rec.tag {
+            atag::L_RETURN_TO => LoginRecord::ReturnTo(b),
+            atag::L_REDIRECT_URI => LoginRecord::RedirectUri(b),
+            atag::L_STATE_KEY => LoginRecord::StateKey(b),
+            atag::L_NONCE => LoginRecord::Nonce(b),
+            atag::L_CALLBACK_QUERY => LoginRecord::CallbackQuery(b),
+            atag::L_STATE => LoginRecord::State(b),
+            atag::L_USERNAME => LoginRecord::Username(b),
+            atag::L_PASSWORD => LoginRecord::Password(b),
+            atag::L_CONNECT => LoginRecord::Connect(b),
+            atag::L_SCOPE => LoginRecord::Scope(b),
+            _ => LoginRecord::Other,
+        });
+    }
+    walked
+}
+
+fn step_of(step: u32) -> Step {
+    match step {
         kind::LOGIN_BEGIN => Step::Begin,
         kind::LOGIN_COMPLETE => Step::Complete,
         _ => Step::Credential,
-    };
-    LoginIn::new(
-        step,
-        Fields {
-            connect: find(atag::L_CONNECT).is_some(),
-            redirect_uri: text(atag::L_REDIRECT_URI),
-            state_key: text(atag::L_STATE_KEY),
-            scope: text(atag::L_SCOPE),
-            callback_query: text(atag::L_CALLBACK_QUERY),
-            state: find(atag::L_STATE),
-        },
-    )
+    }
+}
+
+/// A login step's input from its request bytes, parsed by the plugin over the typed walk.
+fn login_parse_bytes(step: u32, bytes: &[u8]) -> Result<LoginIn, Fail> {
+    LoginIn::parse(step_of(step), login_walk(bytes))
+}
+
+fn login_parse(step: u32, reply: &Reply) -> Result<LoginIn, Fail> {
+    login_parse_bytes(step, reply.as_bytes())
 }
 
 fn login_in(step: u32, reply: &Reply) -> LoginIn {
@@ -1571,6 +1587,89 @@ fn login_without_l_connect_or_with_a_credential_step_is_unsupported() {
     assert_eq!(fail.code(), refused::R_UNSUPPORTED);
     let fail = fail_of(login_parse(kind::LOGIN_CREDENTIAL, &plain));
     assert_eq!(fail.code(), refused::R_UNSUPPORTED);
+}
+
+/// The login input is judged as the legacy parse judged it, walking every record in order before the step: a
+/// framing fault, or a redirect URI, state key, scope or callback query that is not UTF-8, refuses R_INVALID
+/// (no text) at any step, a credential one included, even after a readable record of the same kind; the STATE
+/// and the records this plugin does not read are taken as bytes, unjudged; a record sent twice counts as the last.
+#[test]
+fn login_input_is_judged_record_by_record_as_the_legacy_parse_judged_it() {
+    let steps = [
+        kind::LOGIN_BEGIN,
+        kind::LOGIN_COMPLETE,
+        kind::LOGIN_CREDENTIAL,
+    ];
+    let invalid = |fail: Fail| {
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (Status::REFUSED, refused::R_INVALID, "")
+        );
+    };
+    let begin = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+    ]);
+    let bytes = begin.as_bytes();
+    for step in steps {
+        // The last record without its padding.
+        invalid(fail_of(login_parse_bytes(step, &bytes[..bytes.len() - 1])));
+    }
+    for text in [
+        atag::L_REDIRECT_URI,
+        atag::L_STATE_KEY,
+        atag::L_SCOPE,
+        atag::L_CALLBACK_QUERY,
+    ] {
+        let mut request = login_records(&[(atag::L_CONNECT, "docs"), (text, "fine")]);
+        request.put(text, b"\xff").unwrap();
+        for step in steps {
+            invalid(fail_of(login_parse(step, &request)));
+        }
+    }
+    let mut raw = login_records(&[(atag::L_REDIRECT_URI, "u")]);
+    for t in [
+        atag::L_CONNECT,
+        atag::L_STATE,
+        atag::L_RETURN_TO,
+        atag::L_NONCE,
+        atag::L_USERNAME,
+        atag::L_PASSWORD,
+    ] {
+        raw.put(t, b"\xff").unwrap();
+    }
+    login_parse(kind::LOGIN_BEGIN, &raw).unwrap();
+    login_parse(kind::LOGIN_COMPLETE, &raw).unwrap();
+    let fail = fail_of(login_parse(kind::LOGIN_CREDENTIAL, &raw));
+    assert_eq!(fail.code(), refused::R_UNSUPPORTED);
+
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "").draw([1; 32]);
+    let twice = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "first-uri"),
+        (atag::L_STATE_KEY, "first-key"),
+        (atag::L_SCOPE, "first.scope"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+        (atag::L_SCOPE, "only.this"),
+    ]);
+    let LoginAnswer::Redirect { url, .. } = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &twice),
+    ))
+    .unwrap() else {
+        panic!("redirect");
+    };
+    assert!(
+        url.contains("redirect_uri=u&")
+            && url.contains("scope=only.this&")
+            && url.contains("&state=k&"),
+        "{url}"
+    );
+    assert!(!url.contains("first"), "{url}");
 }
 
 fn complete_input(query: &str, state: &str) -> Reply {
