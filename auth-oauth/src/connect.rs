@@ -27,10 +27,9 @@ use std::io::{self, Write};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use busbar_plugin_sdk::auth::{self as kind, tag as atag};
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::records::{Full, Records, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::{Deny, Step};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
@@ -196,50 +195,33 @@ pub(crate) enum LoginIn {
     Complete(Complete),
 }
 
+/// The login inputs core sent, borrowed (each `None` when absent).
+pub(crate) struct Fields<'a> {
+    pub connect: bool,
+    pub redirect_uri: Option<&'a str>,
+    pub state_key: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub callback_query: Option<&'a str>,
+    pub state: Option<&'a [u8]>,
+}
+
 impl LoginIn {
-    /// The L_* records of `step`. A step other than BEGIN and COMPLETE (a credential login) is not served.
-    pub(crate) fn parse(step: u32, bytes: &[u8]) -> Result<LoginIn, Fail> {
-        let mut begin = Begin {
-            connect: false,
-            redirect_uri: None,
-            state_key: None,
-            scope: None,
-        };
-        let mut complete = Complete {
-            connect: false,
-            callback_query: None,
-            state: None,
-            redirect_uri: None,
-        };
-        let text = |rec: &busbar_plugin_sdk::records::Rec<'_>| -> Result<String, Fail> {
-            Ok(rec.text()?.to_owned())
-        };
-        for rec in Records::new(bytes) {
-            let rec = rec?;
-            match rec.tag {
-                atag::L_CONNECT => {
-                    begin.connect = true;
-                    complete.connect = true;
-                }
-                atag::L_REDIRECT_URI => {
-                    let uri = text(&rec)?;
-                    complete.redirect_uri = Some(uri.clone());
-                    begin.redirect_uri = Some(uri);
-                }
-                atag::L_STATE_KEY => begin.state_key = Some(text(&rec)?),
-                atag::L_SCOPE => begin.scope = Some(text(&rec)?),
-                atag::L_CALLBACK_QUERY => {
-                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
-                }
-                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
-                // Any other item falls here: this plugin mints its own PKCE pair.
-                _ => {}
-            }
-        }
+    /// The inputs of `step`. A step other than BEGIN and COMPLETE (a credential login) is not served.
+    pub(crate) fn new(step: Step, f: Fields<'_>) -> Result<LoginIn, Fail> {
         match step {
-            kind::LOGIN_BEGIN => Ok(LoginIn::Begin(begin)),
-            kind::LOGIN_COMPLETE => Ok(LoginIn::Complete(complete)),
-            _ => Err(Fail::refused_because(
+            Step::Begin => Ok(LoginIn::Begin(Begin {
+                connect: f.connect,
+                redirect_uri: f.redirect_uri.map(str::to_owned),
+                state_key: f.state_key.map(str::to_owned),
+                scope: f.scope.map(str::to_owned),
+            })),
+            Step::Complete => Ok(LoginIn::Complete(Complete {
+                connect: f.connect,
+                callback_query: f.callback_query.map(|q| SecureVec::from(q.as_bytes())),
+                state: f.state.map(SecureVec::from),
+                redirect_uri: f.redirect_uri.map(str::to_owned),
+            })),
+            Step::Credential => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
             )),
@@ -253,18 +235,6 @@ pub(crate) enum LoginAnswer {
     Redirect { url: String, state: SecureVec },
     /// COMPLETE: the caller's grant.
     Grant(SecureVec),
-}
-
-impl LoginAnswer {
-    pub(crate) fn write(&self, w: &mut impl Writer) -> Result<(), Full> {
-        match self {
-            LoginAnswer::Redirect { url, state } => {
-                w.put_text(atag::REDIRECT, url)?;
-                w.put(atag::STATE, state)
-            }
-            LoginAnswer::Grant(grant) => w.put(atag::GRANT, grant),
-        }
-    }
 }
 
 /// One login step of a `caller-connection` instance.
@@ -291,7 +261,7 @@ fn missing(what: &'static str) -> Fail {
 }
 
 fn security(what: &'static str) -> Fail {
-    Fail::refused_because(kind::SECURITY_CHECK, what)
+    Deny::SecurityCheck.because(what)
 }
 
 fn internal(what: &'static str) -> Fail {

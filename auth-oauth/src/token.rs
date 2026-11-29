@@ -9,8 +9,8 @@
 //! Provider response bodies and secret values stay out of Fail text, logs, and error context.
 
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
-use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::NeedErr;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
@@ -129,8 +129,10 @@ fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected
     .with_fact(fact::FACT_BACKEND_STATUS, status)
     .with_error(errors::MINT_FAILED);
     if let Some(secs) = reply
-        .header("retry-after")
-        .and_then(|v| busbar_plugin_sdk::date::retry_after(v, now_s))
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| busbar_plugin_sdk::date::retry_after(v, now_s))
     {
         fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
     }

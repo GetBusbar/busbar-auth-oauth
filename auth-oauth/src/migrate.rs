@@ -3,7 +3,7 @@
 
 //! The settings shapes this plugin accepted before the current one. The plugin migrates its own settings (ARC-5):
 //! core never knows these shapes. There is no `migrate` method or entry (round 31): [`settle`] is called from
-//! `open` and `check` on every load path and `open` hands the canonical bag back through `Open::settled`. The plugin
+//! `open` and `check` on every load path and `open` hands the canonical bag back through `Plugin::settled`. The plugin
 //! holds no data of its own, so there is no data marker to refuse as newer.
 //!
 //! The shapes handled:
@@ -24,7 +24,7 @@
 //! ["/credential"]}` into the bag on the one migrating open, and only a slot that marker names is classified.
 //! [`prepare_credential`] runs in `open` (it needs the SECRET Need) and turns a marked key-file name into the
 //! explicit file reference `{"file": <name>}`. The canonical bag carries no marker and goes back through
-//! `Open::settled`. Core writes it back and restarts, and the restarted boot reads the key through the file secret.
+//! `Plugin::settled`. Core writes it back and restarts, and the restarted boot reads the key through the file secret.
 //! Open validates an unmarked service-account credential in its original form. The plugin reads no file.
 
 use busbar_plugin_sdk::fail::Fail;
@@ -49,7 +49,7 @@ const CREDENTIAL_SLOT: &str = "/credential";
 pub(crate) struct Settled {
     /// One report line per conversion step taken (never a value).
     pub notes: Vec<String>,
-    /// Whether the bag was converted: the canonical bag then goes back through `Open::settled`.
+    /// Whether the bag was converted: the canonical bag then goes back through `Plugin::settled`.
     pub changed: bool,
     /// The canonical bag, JSON. It never carries core's `$migrated` marker.
     pub canonical: Vec<u8>,

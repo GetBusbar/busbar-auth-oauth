@@ -11,11 +11,9 @@
 use core::future::Future;
 use zeroize::Zeroize;
 
-use busbar_plugin_sdk::fail::{failed, Fail};
-use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt, SignAlg};
-use busbar_plugin_sdk::need::need::{self, Fetch, NeedErr};
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt, SignAlg};
 use busbar_plugin_sdk::need::{egress, SecretHandle, TrustHandle};
-use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Fetch, Fetched, NeedErr, SecureVec};
 
 /// One token-endpoint request: always a POST of an `application/x-www-form-urlencoded` body (RFC 6749 §3.2).
 pub(crate) struct TokenCall<'a> {
@@ -24,24 +22,9 @@ pub(crate) struct TokenCall<'a> {
     pub max_body: u64,
 }
 
-/// A token endpoint's answer, as the FETCH returned it.
-pub(crate) struct TokenReply {
-    pub status: u16,
-    /// Header names are lowercase (the host's).
-    pub headers: Vec<(String, SecureVec)>,
-    /// Zeroized on drop: it holds the access and refresh tokens.
-    pub body: SecureVec,
-}
-
-impl TokenReply {
-    /// The first value of header `name` (lowercase).
-    pub(crate) fn header(&self, name: &str) -> Option<&[u8]> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_slice())
-    }
-}
+/// A token endpoint's answer, as the FETCH returned it: header names lowercase (the host's), the body (it holds
+/// the access and refresh tokens) zeroized on drop.
+pub(crate) type TokenReply = Fetched;
 
 /// The host as a mint and a login see it.
 pub(crate) trait Io: Sync {
@@ -76,14 +59,14 @@ pub(crate) trait KeysIo: Sync {
     ) -> impl Future<Output = Result<TokenReply, NeedErr>> + Send;
 }
 
-/// The production host.
+/// The production host: the call's context, its services and its Needs.
 pub(crate) struct HostIo {
-    host: &'static Host,
+    cx: Ctx<'static>,
 }
 
 impl HostIo {
-    pub(crate) fn new(host: &'static Host) -> Self {
-        HostIo { host }
+    pub(crate) fn new(cx: Ctx<'static>) -> Self {
+        HostIo { cx }
     }
 }
 
@@ -96,16 +79,16 @@ const FORM_HEADERS: &[(&str, &[u8])] = &[
 
 impl Io for HostIo {
     fn now_s(&self) -> u64 {
-        self.host.now_s()
+        self.cx.services().now_s()
     }
 
     fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail> {
-        Ok(self.host.sign(SignAlg::Rs256, pkcs8, msg)?)
+        Ok(self.cx.services().sign(SignAlg::Rs256, pkcs8, msg)?)
     }
 
     fn random(&self, buf: &mut [u8]) -> Result<(), Fail> {
         // `random_into` zeroes `buf` on every Err; whatever the status, a login without host randomness fails.
-        self.host.random_into(buf).map_err(|_| {
+        self.cx.services().random_into(buf).map_err(|_| {
             Fail::failed_because(
                 failed::F_UNAVAILABLE,
                 "the host could not draw random bytes",
@@ -115,14 +98,16 @@ impl Io for HostIo {
 
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail> {
         let mut digest = Digest::empty();
-        self.host.digest_into(Hash::Sha256, data, &mut digest)?;
+        self.cx
+            .services()
+            .digest_into(Hash::Sha256, data, &mut digest)?;
         <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
             Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
         })
     }
 
     async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
-        need::secret(handle).await
+        self.cx.need(handle).await
     }
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
@@ -138,12 +123,7 @@ impl Io for HostIo {
             // judges the destination.
             egress: egress::PROVIDER,
         };
-        let fetched = need::fetch(&fetch).await?;
-        Ok(TokenReply {
-            status: fetched.status,
-            headers: fetched.headers,
-            body: fetched.body,
-        })
+        self.cx.need(&fetch).await
     }
 }
 
@@ -166,12 +146,7 @@ impl KeysIo for HostIo {
             // A public document of the authorization server; core's guard judges the destination.
             egress: egress::OPEN_WEB,
         };
-        let fetched = need::fetch(&fetch).await?;
-        Ok(TokenReply {
-            status: fetched.status,
-            headers: fetched.headers,
-            body: fetched.body,
-        })
+        self.cx.need(&fetch).await
     }
 }
 
