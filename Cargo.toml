@@ -60,7 +60,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by git rev; heal re-renders the rev.
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "071a483e7cb124a19ec81ab79613f9460d2f765a", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "ee63aae1f009b4499df2947c717898c32e1aea40", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
