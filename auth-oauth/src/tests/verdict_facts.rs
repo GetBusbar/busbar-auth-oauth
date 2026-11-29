@@ -18,12 +18,13 @@ use busbar_plugin_sdk::auth::{self as kind, tag as atag, ReplayRec};
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, Key, Sig};
 use busbar_plugin_sdk::need::need::NeedErr;
-use busbar_plugin_sdk::records::{tag, FactRec, FactTextRec, Records, Reply};
+use busbar_plugin_sdk::records::{tag, FactRec, FactTextRec, Full, Records, Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::types::{Bytes, Pair, Status, Str};
+use busbar_plugin_sdk::typed::auth::{Deny, Header};
+use busbar_plugin_sdk::types::Status;
 
 use super::{b64url, block_on, fail_of, sha256};
-use crate::access::{self, Live, Request, Resource, Verdict};
+use crate::access::{self, Headers, Live, Request, Resource, Verdict};
 use crate::config::{AccessCfg, Instance};
 use crate::io::{KeysIo, TokenReply};
 use crate::jwks::JwkSet;
@@ -363,12 +364,12 @@ fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
 }
 
 /// A GET of `https://rs.example/api/items` carrying `headers`.
-fn request<'r>(headers: &'r [Pair<'r>]) -> Request<'r> {
+fn request<'r>(headers: &'r [Header<'r>]) -> Request<'r> {
     Request {
         method: "GET",
         authority: "rs.example",
         path: "/api/items",
-        headers,
+        headers: Headers::list(headers),
         now_s: NOW,
     }
 }
@@ -376,9 +377,9 @@ fn request<'r>(headers: &'r [Pair<'r>]) -> Request<'r> {
 fn judge_result(resource: &Resource, headers: &[(&str, String)]) -> Result<Verdict, Fail> {
     let headers: Vec<_> = headers
         .iter()
-        .map(|(name, value)| Pair {
-            name: Str::new(name),
-            value: Bytes::new(value.as_bytes()),
+        .map(|(name, value)| Header {
+            name: *name,
+            value: value.as_bytes(),
         })
         .collect();
     resource.judge(&TestCrypto, &request(&headers))
@@ -398,7 +399,7 @@ fn live(verdict: Verdict) -> Live {
 fn refused_bad(verdict: Verdict) -> String {
     match verdict {
         Verdict::Refused { code, why } => {
-            assert_eq!(code, kind::BAD_CREDENTIAL, "{why}");
+            assert_eq!(code, Deny::BadCredential, "{why}");
             why
         }
         other => panic!("expected a refusal, got {other:?}"),
@@ -408,10 +409,36 @@ fn refused_bad(verdict: Verdict) -> String {
 /// The records of a live answer, in the order `answer_of` returns them.
 type Answer3 = (Vec<(u32, u64)>, Vec<(u32, String)>, Vec<(u64, String)>);
 
+/// Core's identity sink as records: what a live answer writes after its subject, in order.
+struct Recorded(Reply);
+
+impl access::Admit for Recorded {
+    fn claim(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
+        self.0.put_pair(tag::ID_CLAIM, name, value)
+    }
+    fn expires_at_s(&mut self, epoch_s: u64) -> Result<(), Full> {
+        self.0.put_fact(kind::F_EXPIRES_AT_S, epoch_s)
+    }
+    fn live_until_s(&mut self, epoch_s: u64) -> Result<(), Full> {
+        self.0.put_fact(kind::VF_LIVE_UNTIL, epoch_s)
+    }
+    fn audience(&mut self, audience: &str) -> Result<(), Full> {
+        self.0.put_fact_text(kind::VF_AUDIENCE, audience)
+    }
+    fn bound(&mut self) -> Result<(), Full> {
+        self.0.put_fact(kind::VF_BOUND, 1)
+    }
+    fn replay(&mut self, key: &str, ttl_s: u64) -> Result<(), Full> {
+        self.0
+            .put_pod_tail(atag::REPLAY, &ReplayRec { ttl_s }, key.as_bytes())
+    }
+}
+
 /// What a live answer writes: its facts (key, value), its text facts (key, text) and its replay claims (ttl, key).
 fn answer_of(live: &Live) -> Answer3 {
-    let mut reply = Reply::new();
-    live.write(&mut reply).unwrap();
+    let mut recorded = Recorded(Reply::new());
+    live.write(&mut recorded).unwrap();
+    let reply = recorded.0;
     let (mut facts, mut texts, mut replays) = (Vec::new(), Vec::new(), Vec::new());
     for rec in Records::new(reply.as_bytes()) {
         let rec = rec.unwrap();
@@ -733,7 +760,7 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
     assert!(matches!(
         judge(&resource, &[("authorization", format!("Bearer {expired}"))]),
         Verdict::Refused {
-            code: kind::EXPIRED,
+            code: Deny::Expired,
             ..
         }
     ));
@@ -836,9 +863,9 @@ fn a_signing_entry_the_verifier_cannot_use_is_a_known_kid_and_a_token_naming_it_
 fn judge_lines(resource: &Resource, lines: &[Vec<u8>]) -> Verdict {
     let headers: Vec<_> = lines
         .iter()
-        .map(|value| Pair {
-            name: Str::new("authorization"),
-            value: Bytes::new(value.as_slice()),
+        .map(|value| Header {
+            name: "authorization",
+            value: value.as_slice(),
         })
         .collect();
     resource.judge(&TestCrypto, &request(&headers)).unwrap()

@@ -23,7 +23,7 @@
 //! caching and retry timing. The verifier holds its public key set between calls.
 //!
 //! **Migration (round 31).** `open` (and `check`) bring an older bag to the current shape first (`migrate`), keyed
-//! on the bag's own shape (a forwarded settings key the style does not read is dropped); `Open::settled` returns the
+//! on the bag's own shape (a forwarded settings key the style does not read is dropped); `Plugin::settled` returns the
 //! converted CONFIG. The plugin holds no data, so it has no data marker to refuse as newer. On the one migrating open
 //! where core's `$migrated` marker names the credential, `open` also converts a 1.5.5 `jwt-bearer` key-file name to a
 //! `{file: <path>}` reference; that instance refuses every mint until the restart that follows
@@ -58,16 +58,18 @@ mod token;
 #[cfg(test)]
 mod tests;
 
-use busbar_plugin_sdk::auth::{self as kind, tag as atag, AuthReq};
-use busbar_plugin_sdk::fail::{refused, Fail};
-use busbar_plugin_sdk::host::{level, Host, HostExt};
-use busbar_plugin_sdk::need::ChainBytes;
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
-use busbar_plugin_sdk::Auth;
+use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::typed::auth::{
+    Answer, Auth, Deny, DescribeAuth, Facts, Input, Later, Login, LoginIn, Methods, Now, Outbound,
+    OutboundIn, Refreshed, Request, Step, Verdict,
+};
+use busbar_plugin_sdk::typed::{
+    endpoint_purpose, refused, Ctx, Describe, Endpoints, Fail, Full, Plugin, Settled,
+};
 
-use crate::access::{HostCrypto, Request, Resource, Verdict};
+use crate::access::{HostCrypto, Resource};
 use crate::config::{Binding, Instance, Style};
+use crate::connect::{Fields, LoginAnswer};
 use crate::io::HostIo;
 
 /// The error numbers this plugin's Fails and log lines carry (D_ERRORS, PLUGIN-ERROR-CODES r4); their docs text
@@ -99,11 +101,11 @@ enum Role {
     Verify(Resource),
 }
 
-/// One open instance: what its config names, the canonical CONFIG when `open` converted an older bag, and whether
-/// that conversion made the credential a file reference only a restart loads.
+/// One open instance: what its config names, the bag `open` settled (converted when it was an older shape), and
+/// whether that conversion made the credential a file reference only a restart loads.
 pub struct OAuth {
     role: Role,
-    settled: Option<Vec<u8>>,
+    migrated: migrate::Settled,
     awaiting_restart: bool,
 }
 
@@ -112,27 +114,41 @@ fn unsupported(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_UNSUPPORTED, text)
 }
 
+/// The skipped-entries warning of a key-set fetch.
+fn skipped_note(skipped: usize) -> String {
+    format!(
+        "the key set carries {skipped} entries that are not usable signing keys; they are skipped"
+    )
+}
+
 impl OAuth {
-    /// The instance a settled bag opens as, over `io`, and the report lines of every conversion step. A verifier
-    /// holds no key yet: `open` fetches its key set ([`OAuth::warm`]).
-    async fn from_settled<I: io::Io>(
-        io: &I,
-        mut settled: migrate::Settled,
-    ) -> Result<(OAuth, Vec<String>), Fail> {
-        let (role, awaiting_restart) = match Instance::parse(settled.bag())? {
-            Instance::Outbound(binding) => {
-                let awaiting_restart =
-                    migrate::prepare_credential(io, &binding, &mut settled).await?;
-                (Role::Outbound(binding), awaiting_restart)
-            }
-            Instance::Verify(cfg) => (Role::Verify(Resource::new(cfg)), false),
+    /// The instance `settings` open as, brought to the current shape first. A verifier holds no key yet, and an
+    /// outbound binding's credential is not yet judged: [`OAuth::prepare`] and [`OAuth::warm`] do that host I/O.
+    fn settle(settings: &[u8]) -> Result<OAuth, Fail> {
+        let migrated = migrate::settle(settings)?;
+        let role = match Instance::parse(migrated.bag())? {
+            Instance::Outbound(binding) => Role::Outbound(binding),
+            Instance::Verify(cfg) => Role::Verify(Resource::new(cfg)),
         };
-        let oauth = OAuth {
+        Ok(OAuth {
             role,
-            settled: settled.changed.then_some(settled.canonical),
-            awaiting_restart,
-        };
-        Ok((oauth, settled.notes))
+            migrated,
+            awaiting_restart: false,
+        })
+    }
+
+    /// An outbound binding's credential judged over `io` (and a marked 1.5.5 key file converted).
+    async fn prepare<I: io::Io>(&mut self, io: &I) -> Result<(), Fail> {
+        if let Role::Outbound(binding) = &self.role {
+            self.awaiting_restart =
+                migrate::prepare_credential(io, binding, &mut self.migrated).await?;
+        }
+        Ok(())
+    }
+
+    /// The canonical bag when `open` converted an older one.
+    fn converted(&self) -> Option<&[u8]> {
+        self.migrated.changed.then_some(self.migrated.bag())
     }
 
     /// A verifier's first key-set fetch, best effort: an authorization server unreachable at boot is an outage that
@@ -144,9 +160,7 @@ impl OAuth {
         };
         match resource.refresh_keys(io).await {
             Ok(0) => None,
-            Ok(skipped) => Some(format!(
-                "the key set carries {skipped} entries that are not usable signing keys; they are skipped"
-            )),
+            Ok(skipped) => Some(skipped_note(skipped)),
             Err(e) => Some(format!(
                 "the key set could not be fetched at open: {}",
                 e.text()
@@ -170,29 +184,31 @@ impl OAuth {
     }
 }
 
-impl Open for OAuth {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let settled = config.with(migrate::settle)?;
-        let io = HostIo::new(h);
-        let (oauth, notes) = OAuth::from_settled(&io, settled).await?;
-        for note in &notes {
-            h.log(level::INFO, note);
-        }
-        if let Some(warning) = oauth.warm(&io).await {
-            h.log(level::WARN, &warning);
-        }
-        Ok(oauth)
+impl Plugin for OAuth {
+    const SCHEMA: &'static str = SCHEMA;
+
+    fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        OAuth::settle(settings)
     }
 
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        match &self.settled {
-            Some(bag) => settled::config(w, bag),
-            None => Ok(()),
+    async fn opened(mut self, cx: Ctx<'static>) -> Result<Self, Fail> {
+        let io = HostIo::new(cx);
+        self.prepare(&io).await?;
+        for note in &self.migrated.notes {
+            cx.services().log(level::INFO, note);
         }
+        if let Some(warning) = self.warm(&io).await {
+            cx.services().log(level::WARN, &warning);
+        }
+        Ok(self)
     }
 
-    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        let settled = migrate::settle(config)?;
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
+        self.converted().map_or(Ok(()), |bag| out.config(bag))
+    }
+
+    fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        let settled = migrate::settle(settings)?;
         let instance = Instance::parse(settled.bag())?;
         for (url, class) in instance.endpoints() {
             ends.fetch(url, class);
@@ -201,10 +217,7 @@ impl Open for OAuth {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(kind::M_VERIFY | kind::M_LOGIN | kind::M_OUTBOUND | kind::M_REFRESH)
-            .facts(kind::FB_LOGIN_REDIRECT)
-            .schema(SCHEMA)
-            .secret_path("/credential")
+        d.secret_path("/credential")
             // INTERFACE-MOVE row 17, the fixed list: the URLs core dials for this instance (token endpoints, the
             // verifier's key set) and the authorization endpoint a browser is sent to. Never declared: either issuer
             // key (compared as `iss`, never dialled; declaring it would widen reach) and `/settings/redirect_uri`
@@ -220,59 +233,79 @@ impl Open for OAuth {
             )
             .errors(ERRORS);
         for style in Style::ALL {
-            d.item_text(atag::D_OUTBOUND_STYLE, style.word());
+            d.outbound_style(style.word());
         }
         for style in Style::ALL {
-            if let Some(body) = style.flags_item() {
-                d.item(atag::D_STYLE_FLAGS, &body);
+            if let Some(flags) = style.flags() {
+                d.style_flags(style.word(), flags);
             }
         }
         for style in Style::ALL {
-            d.item_nested(atag::D_STYLE_SCHEMA, |n| {
-                n.put_text(tag::TEXT, style.word())?;
-                n.put_text(tag::TEXT, style.settings_schema())
-            });
+            d.style_schema(style.word(), style.settings_schema());
         }
         // The carriers a verifier reads: the token's line (`Bearer` or `DPoP`, so no one scheme word) and the DPoP
         // proof. Core strips both from every upstream request.
-        for (field, flags) in [(access::AUTHORIZATION, 0), (access::DPOP, kind::CF_PROOF)] {
-            d.item_pod_nested(
-                atag::D_CARRIER,
-                &kind::CarrierRec {
-                    place: kind::CF_HEADER,
-                    flags,
-                },
-                |carrier| carrier.put_text(atag::DC_FIELD, field),
-            );
-        }
+        d.carrier(access::AUTHORIZATION, None, false)
+            .carrier(access::DPOP, None, true);
     }
 }
 
 impl Auth for OAuth {
+    const METHODS: Methods = Methods::VERIFY
+        .and(Methods::LOGIN)
+        .and(Methods::OUTBOUND)
+        .and(Methods::REFRESH);
+    const FACTS: Facts = Facts::LOGIN_REDIRECT;
+
     /// Judge the presented access token (a verifier); an outbound binding verifies nothing (NOT_MINE).
-    fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn verify<'w>(
+        &self,
+        cx: Ctx<'_>,
+        req: &Request<'_>,
+        v: Verdict<'w, Now<'_>>,
+    ) -> Result<Answer<'w>, Fail> {
         let Role::Verify(resource) = &self.role else {
-            return Err(Fail::refused(kind::NOT_MINE));
+            return Err(Deny::NotMine.into());
         };
-        match resource.judge(&HostCrypto(h), &Request::of(req))? {
-            Verdict::Live(live) => {
-                live.write(out)?;
-                Ok(())
+        match resource.judge(&HostCrypto(cx), &access::Request::of(req))? {
+            access::Verdict::Live(live) => {
+                let mut id = v.allow(&live.subject)?;
+                live.write(&mut id)?;
+                Ok(id.done())
             }
-            Verdict::NotMine(why) => {
-                h.log(level::DEBUG, &why);
-                Err(Fail::refused(kind::NOT_MINE))
+            access::Verdict::NotMine(why) => {
+                cx.services().log(level::DEBUG, &why);
+                Err(Deny::NotMine.into())
             }
-            Verdict::Refused { code, why } => {
-                h.log(level::INFO, &format!("access token refused: {why}"));
-                Err(Fail::refused(code))
+            access::Verdict::Refused { code, why } => {
+                cx.services()
+                    .log(level::INFO, &format!("access token refused: {why}"));
+                Err(code.into())
             }
-            Verdict::KeysStale => Err(Fail::refused(kind::KEYS_STALE)),
+            access::Verdict::KeysStale => Err(Deny::KeysStale.into()),
         }
     }
 
-    async fn login(&self, h: &'static Host, step: u32, input: ChainBytes) -> Result<Reply, Fail> {
-        let step_in = input.with(|bytes| connect::LoginIn::parse(step, bytes))?;
+    async fn login<'w>(
+        &self,
+        cx: Ctx<'static>,
+        step: Step,
+        input: Input<LoginIn<'_>>,
+        out: Login<'w, Later>,
+    ) -> Result<Answer<'w>, Fail> {
+        let step_in = input.read(|i| {
+            connect::LoginIn::new(
+                step,
+                Fields {
+                    connect: i.connect().is_some(),
+                    redirect_uri: i.redirect_uri(),
+                    state_key: i.state_key(),
+                    scope: i.scope(),
+                    callback_query: i.callback_query(),
+                    state: i.state(),
+                },
+            )
+        })?;
         let conn = match &self.role {
             Role::Outbound(binding) => binding.connection(),
             Role::Verify(_) => None,
@@ -282,37 +315,45 @@ impl Auth for OAuth {
                 "login is served only by a caller-connection instance",
             ));
         };
-        let answer = connect::login(&HostIo::new(h), conn, step_in).await?;
-        let mut reply = Reply::new();
-        answer.write(&mut reply)?;
-        Ok(reply)
+        match connect::login(&HostIo::new(cx), conn, step_in).await? {
+            LoginAnswer::Redirect { url, state } => out.redirect(&url, &state),
+            LoginAnswer::Grant(grant) => out.grant(&grant),
+        }
     }
 
-    async fn outbound(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+    async fn outbound(
+        &self,
+        cx: Ctx<'static>,
+        req: Input<OutboundIn<'_>>,
+        out: &mut Outbound<'_>,
+    ) -> Result<(), Fail> {
         let binding = self.serving()?;
-        let ask = req.with(|bytes| mint::Ask::parse(binding, bytes))?;
-        let io = HostIo::new(h);
+        let ask = req.read(|r| {
+            mint::Ask::new(
+                binding,
+                r.scope(),
+                r.caller_grant(),
+                r.min_valid_s().unwrap_or(0),
+            )
+        })?;
         // A failed mint carries its error number on the Fail (`Fail::with_error`); core logs and renders it.
-        let answer = mint::outbound(&io, binding, ask).await?;
-        answer.reply().map_err(Fail::from)
+        let answer = mint::outbound(&HostIo::new(cx), binding, ask).await?;
+        answer.write(out)?;
+        Ok(())
     }
 
     /// Refresh the verifier’s key set and report its next suggested refresh interval. The host can request this
     /// after a KEYS_STALE verdict. A failed fetch leaves the held set available.
-    async fn refresh(&self, h: &'static Host) -> Result<Reply, Fail> {
-        let mut reply = Reply::new();
+    async fn refresh(&self, cx: Ctx<'static>, out: &mut Refreshed<'_>) -> Result<(), Fail> {
         if let Role::Verify(resource) = &self.role {
-            let skipped = resource.refresh_keys(&HostIo::new(h)).await?;
+            let skipped = resource.refresh_keys(&HostIo::new(cx)).await?;
             if skipped > 0 {
-                h.log(
-                    level::WARN,
-                    &format!("the key set carries {skipped} entries that are not usable signing keys; they are skipped"),
-                );
+                cx.services().log(level::WARN, &skipped_note(skipped));
             }
-            reply.put_fact(kind::F_NEXT_REFRESH_S, resource.cfg().jwks_ttl_secs)?;
+            out.next_refresh_s(resource.cfg().jwks_ttl_secs)?;
         }
-        Ok(reply)
+        Ok(())
     }
 }
 
-busbar_plugin_sdk::plugin!(Auth, OAuth, former_names: "oauth");
+busbar_plugin_sdk::typed_plugin!(Auth, OAuth, former_names: "oauth");
