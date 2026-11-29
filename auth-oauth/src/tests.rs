@@ -320,6 +320,7 @@ fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
 struct Recorded(Reply);
 
 impl mint::Present for Recorded {
+    fn reserve(&mut self, _bytes: usize) {}
     fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
         self.0.put_pair(atag::SET_HEADER, name, value)
     }

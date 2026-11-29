@@ -68,14 +68,22 @@ impl Ask {
     }
 }
 
+/// Room for the answer's record headers and the cache fact beyond the token and the grant.
+const RESERVE_SLACK: usize = 128;
+
 /// Where an outbound answer is written: core's outbound sink, or (the unit tests) a recorder.
 pub(crate) trait Present {
     fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full>;
     fn grant_update(&mut self, grant: &[u8]) -> Result<(), Full>;
+    /// Size the whole answer once, before the first write.
+    fn reserve(&mut self, bytes: usize);
     fn cache_s(&mut self, seconds: u64) -> Result<(), Full>;
 }
 
 impl Present for Outbound<'_> {
+    fn reserve(&mut self, bytes: usize) {
+        Outbound::reserve(self, bytes);
+    }
     fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
         Outbound::header(self, name, value)
     }
@@ -111,6 +119,10 @@ impl Answer {
         let (prefix, token) = line.split_at_mut(BEARER_PREFIX.len());
         prefix.copy_from_slice(BEARER_PREFIX);
         token.copy_from_slice(&self.token);
+        // One allocation for the whole answer, so the token is never left in a grown-out copy.
+        out.reserve(
+            line.len() + self.grant_update.as_ref().map_or(0, |grant| grant.len()) + RESERVE_SLACK,
+        );
         out.header("authorization", &line)?;
         if let Some(grant) = &self.grant_update {
             out.grant_update(grant)?;
