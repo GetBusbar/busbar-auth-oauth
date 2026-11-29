@@ -20,6 +20,11 @@ crate-type = ["rlib"]
 # the plugin needs to do its job: the RFC 7523 assertion's base64url and its PEM key's DER (`base64`: encoded straight into guarded memory, which the sdk's `codec` does not offer; the host signs
 # it), the sdk's `codec` and `date` features for the rest, the config, token responses and grants (`serde` + `sonic-rs`, AGREED 223), the form and URL encoding
 # (`percent-encoding`), and endpoint parsing (`url`). Outbound secret credentials, tokens, and grants use the ABI's guarded byte owner.
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 busbar-plugin-sdk = { workspace = true, features = ["codec", "date"] }
 base64 = { workspace = true }

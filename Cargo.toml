@@ -29,7 +29,7 @@ members = [
 
 [workspace.metadata.busbar]
 # No feature of a member starts `test` (plugin-checks 4): none to list.
-test-only-features = []
+test-only-features = ["golden"]
 
 [workspace.package]
 edition = "2021"
