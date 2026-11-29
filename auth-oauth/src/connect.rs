@@ -29,7 +29,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::typed::auth::{Deny, Step};
+use busbar_plugin_sdk::typed::auth::{Deny, LoginRecord, Step};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
@@ -195,38 +195,62 @@ pub(crate) enum LoginIn {
     Complete(Complete),
 }
 
-/// The login inputs core sent, borrowed (each `None` when absent).
-pub(crate) struct Fields<'a> {
-    pub connect: bool,
-    pub redirect_uri: Option<&'a str>,
-    pub state_key: Option<&'a str>,
-    pub scope: Option<&'a str>,
-    pub callback_query: Option<&'a str>,
-    pub state: Option<&'a [u8]>,
-}
-
 impl LoginIn {
-    /// The inputs of `step`. A step other than BEGIN and COMPLETE (a credential login) is not served.
-    pub(crate) fn new(step: Step, f: Fields<'_>) -> Result<LoginIn, Fail> {
+    /// The login records of `step`, walked in order: a framing fault or a text record that is not UTF-8 refuses
+    /// R_INVALID where the walk meets it, a record sent twice counts as the last one, a record this plugin does
+    /// not read is skipped unjudged. Only then is a step other than BEGIN and COMPLETE (a credential login) refused.
+    pub(crate) fn parse<'a>(
+        step: Step,
+        records: impl IntoIterator<Item = LoginRecord<'a>>,
+    ) -> Result<LoginIn, Fail> {
+        let mut begin = Begin {
+            connect: false,
+            redirect_uri: None,
+            state_key: None,
+            scope: None,
+        };
+        let mut complete = Complete {
+            connect: false,
+            callback_query: None,
+            state: None,
+            redirect_uri: None,
+        };
+        for rec in records {
+            match rec {
+                LoginRecord::Malformed => return Err(Fail::refused(refused::R_INVALID)),
+                LoginRecord::Connect(_) => {
+                    begin.connect = true;
+                    complete.connect = true;
+                }
+                LoginRecord::RedirectUri(body) => {
+                    let uri = text(body)?.to_owned();
+                    complete.redirect_uri = Some(uri.clone());
+                    begin.redirect_uri = Some(uri);
+                }
+                LoginRecord::StateKey(body) => begin.state_key = Some(text(body)?.to_owned()),
+                LoginRecord::Scope(body) => begin.scope = Some(text(body)?.to_owned()),
+                LoginRecord::CallbackQuery(body) => {
+                    complete.callback_query = Some(SecureVec::from(text(body)?.as_bytes()));
+                }
+                LoginRecord::State(body) => complete.state = Some(SecureVec::from(body)),
+                // Any other record falls here: this plugin mints its own PKCE pair.
+                _ => {}
+            }
+        }
         match step {
-            Step::Begin => Ok(LoginIn::Begin(Begin {
-                connect: f.connect,
-                redirect_uri: f.redirect_uri.map(str::to_owned),
-                state_key: f.state_key.map(str::to_owned),
-                scope: f.scope.map(str::to_owned),
-            })),
-            Step::Complete => Ok(LoginIn::Complete(Complete {
-                connect: f.connect,
-                callback_query: f.callback_query.map(|q| SecureVec::from(q.as_bytes())),
-                state: f.state.map(SecureVec::from),
-                redirect_uri: f.redirect_uri.map(str::to_owned),
-            })),
+            Step::Begin => Ok(LoginIn::Begin(begin)),
+            Step::Complete => Ok(LoginIn::Complete(complete)),
             Step::Credential => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
             )),
         }
     }
+}
+
+/// A text login record's body, refused R_INVALID when it is not UTF-8.
+fn text(body: &[u8]) -> Result<&str, Fail> {
+    core::str::from_utf8(body).map_err(|_| Fail::refused(refused::R_INVALID))
 }
 
 /// What `login` answers.
