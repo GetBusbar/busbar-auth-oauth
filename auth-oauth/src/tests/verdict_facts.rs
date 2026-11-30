@@ -378,7 +378,7 @@ fn judge_result(resource: &Resource, headers: &[(&str, String)]) -> Result<Verdi
     let headers: Vec<_> = headers
         .iter()
         .map(|(name, value)| Header {
-            name: *name,
+            name,
             value: value.as_bytes(),
         })
         .collect();
