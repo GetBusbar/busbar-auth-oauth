@@ -8,14 +8,7 @@
 //! mints itself (E01 phase 2). Core supplies the state key and nonce. The plugin holds no DRBG and no hash of
 //! its own.
 
-use core::fmt;
 use core::future::Future;
-use core::marker::PhantomData;
-use core::ops::Deref;
-use std::borrow::Cow;
-
-use serde::de::{self, Deserialize, Deserializer, Visitor};
-use serde::{Serialize, Serializer};
 use zeroize::Zeroize;
 
 use busbar_plugin_sdk::host::{Digest, Hash, HostExt, SignAlg};
@@ -157,68 +150,6 @@ impl KeysIo for HostIo {
     }
 }
 
-/// A JSON string member: borrowed from the input when it holds no escape, else decoded into an owned buffer the
-/// value wipes when it is dropped. sonic-rs decodes an escaped string through its own scratch first.
-pub(crate) struct Text<'a>(Cow<'a, str>);
-
-impl<'a> From<&'a str> for Text<'a> {
-    fn from(text: &'a str) -> Self {
-        Self(Cow::Borrowed(text))
-    }
-}
-
-impl Deref for Text<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for Text<'_> {
-    fn drop(&mut self) {
-        if let Cow::Owned(text) = &mut self.0 {
-            text.zeroize();
-        }
-    }
-}
-
-impl Serialize for Text<'_> {
-    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
-        out.serialize_str(&self.0)
-    }
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for Text<'a> {
-    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Str<'a>(PhantomData<&'a ()>);
-        impl<'de: 'a, 'a> Visitor<'de> for Str<'a> {
-            type Value = Text<'a>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON string")
-            }
-
-            fn visit_borrowed_str<E: de::Error>(self, text: &'de str) -> Result<Text<'a>, E> {
-                Ok(Text(Cow::Borrowed(text)))
-            }
-
-            fn visit_str<E: de::Error>(self, text: &str) -> Result<Text<'a>, E> {
-                Ok(Text(Cow::Owned(String::from(text))))
-            }
-        }
-        decoder.deserialize_str(Str(PhantomData))
-    }
-}
-
-/// Serialize `value` as compact JSON onto the I/O sink `out`, in the order its `Serialize` writes. sonic-rs stages
-/// each piece in a buffer of its own before handing it to `out`; a refused write fails the whole serialization.
-pub(crate) fn to_json_writer<W: std::io::Write, T: Serialize + ?Sized>(
-    out: W,
-    value: &T,
-) -> sonic_rs::Result<()> {
-    sonic_rs::to_writer(sonic_rs::writer::BufferedWriter::new(out), value)
-}
 /// Text that was validated before entering the byte owner.
 pub(crate) fn credential_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("credential text was validated")

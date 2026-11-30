@@ -12,11 +12,11 @@ use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::NeedErr;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
+use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
 use crate::errors;
 use crate::form::Form;
-use crate::io::{credential_text, scrub_stack, Io, Text, TokenCall, TokenReply};
+use crate::io::{credential_text, scrub_stack, Io, TokenCall, TokenReply};
 
 /// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
 /// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
@@ -141,7 +141,8 @@ fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected
 
 /// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
 fn oauth_error(body: &[u8]) -> Option<String> {
-    let fields = response_fields(body).ok()?;
+    let mut decoded = SecureVec::zeroed(body.len());
+    let fields = response_fields(body, &mut decoded).ok()?;
     let code = field_text(fields.error)?;
     let code = credential_text(&code);
     plain_word(code).then(|| code.to_owned())
@@ -170,7 +171,8 @@ pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
 }
 
 fn parse_body(body: &[u8]) -> Result<Token, Fail> {
-    let fields = response_fields(body);
+    let mut decoded = SecureVec::zeroed(body.len());
+    let fields = response_fields(body, &mut decoded);
     let fields = fields.map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
@@ -196,7 +198,7 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
         .with_error(errors::TOKEN_NOT_A_HEADER_VALUE));
     }
     // A stated token_type (RFC 6749 section 5.1, a string) must be bearer; a null one reads as absent.
-    if let Some(raw) = fields.kind.filter(|raw| raw.get_type() != JsonType::Null) {
+    if let Some(raw) = fields.kind.filter(|raw| raw.kind() != JsonType::Null) {
         let bearer = field_text(Some(raw))
             .is_some_and(|kind| credential_text(&kind).eq_ignore_ascii_case("bearer"));
         if !bearer {
@@ -236,10 +238,10 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
 /// An `expires_in` read tolerantly: RFC 6749 states a number of seconds, and real issuers also send a decimal or a
 /// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
 /// (`None`, which the caller states as 0).
-fn expires_in_s(value: LazyValue<'_>) -> Option<u64> {
+fn expires_in_s(value: BorrowedRaw<'_>) -> Option<u64> {
     let decoded;
-    let text = match value.get_type() {
-        JsonType::Number => value.as_raw_str(),
+    let text = match value.kind() {
+        JsonType::Number => value.as_json(),
         JsonType::String => {
             decoded = field_text(Some(value))?;
             credential_text(&decoded).trim()
@@ -286,14 +288,14 @@ fn decimal_secs(text: &str) -> Option<u64> {
 /// Original raw members selected by their first decoded key, including a null/wrong-shaped value.
 #[derive(Default)]
 struct ResponseFields<'a> {
-    access: Option<LazyValue<'a>>,
-    refresh: Option<LazyValue<'a>>,
-    kind: Option<LazyValue<'a>>,
-    expires: Option<LazyValue<'a>>,
-    scope: Option<LazyValue<'a>>,
+    access: Option<BorrowedRaw<'a>>,
+    refresh: Option<BorrowedRaw<'a>>,
+    kind: Option<BorrowedRaw<'a>>,
+    expires: Option<BorrowedRaw<'a>>,
+    scope: Option<BorrowedRaw<'a>>,
     scope_repeated: bool,
-    issued: Option<LazyValue<'a>>,
-    error: Option<LazyValue<'a>>,
+    issued: Option<BorrowedRaw<'a>>,
+    error: Option<BorrowedRaw<'a>>,
 }
 
 impl<'de> Deserialize<'de> for ResponseFields<'de> {
@@ -308,9 +310,9 @@ impl<'de> Deserialize<'de> for ResponseFields<'de> {
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut fields = ResponseFields::default();
-                while let Some(name) = map.next_key::<Text<'de>>()? {
-                    let raw = map.next_value::<LazyValue<'de>>()?;
-                    let slot = match &*name {
+                while let Some(name) = map.next_key::<&'de str>()? {
+                    let raw = map.next_value::<BorrowedRaw<'de>>()?;
+                    let slot = match name {
                         "access_token" => Some(&mut fields.access),
                         "refresh_token" => Some(&mut fields.refresh),
                         "token_type" => Some(&mut fields.kind),
@@ -336,34 +338,36 @@ impl<'de> Deserialize<'de> for ResponseFields<'de> {
     }
 }
 
-/// Complete native depth/numeric/UTF validation (the whole document parses as a native `Value`) precedes any
-/// response-field projection.
-fn response_fields(body: &[u8]) -> Result<ResponseFields<'_>, sonic_rs::Error> {
-    sonic_rs::from_slice::<sonic_rs::Value>(body)?;
+/// Complete native depth/numeric/UTF validation precedes any response-field projection.
+fn response_fields<'a>(
+    body: &'a [u8],
+    decoded: &'a mut [u8],
+) -> Result<ResponseFields<'a>, BorrowedError> {
     let first = body
         .iter()
         .copied()
         .find(|&byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
     if first == Some(b'{') {
-        sonic_rs::from_slice(body)
+        sonic_rs::from_slice_borrowed_native(body, decoded)
     } else {
+        sonic_rs::from_slice_borrowed_native::<BorrowedRaw<'_>>(body, decoded)?;
         Ok(ResponseFields::default())
     }
 }
 
-/// Unescaped strings copy directly from their validated JSON span. An escaped one is decoded into a [`Text`],
-/// wiped when it drops.
-fn field_text(field: Option<LazyValue<'_>>) -> Option<SecureVec> {
+/// Unescaped strings copy directly from their validated JSON span. Escapes use a guarded arena.
+fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     let field = field?;
-    if field.get_type() != JsonType::String {
+    if field.kind() != JsonType::String {
         return None;
     }
-    let raw = field.as_raw_str().as_bytes();
+    let raw = field.as_json().as_bytes();
     let content = raw.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     if !content.contains(&b'\\') {
         return Some(SecureVec::from(content));
     }
-    let text = sonic_rs::from_slice::<Text<'_>>(raw);
+    let mut decoded = SecureVec::zeroed(raw.len());
+    let text = sonic_rs::from_slice_borrowed::<&str>(raw, &mut decoded);
     let text = text.ok()?;
     Some(SecureVec::from(text.as_bytes()))
 }

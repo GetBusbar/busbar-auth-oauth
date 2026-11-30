@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     config_refusal, oauth_endpoint, plaintext_off_loopback, Jwt, GOOGLE_TOKEN_URI,
 };
-use crate::io::{scrub_stack, Io, Text};
+use crate::io::{scrub_stack, Io};
 
 /// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
 pub(crate) const ASSERTION_LIFETIME_S: u64 = 3_600;
@@ -31,11 +31,11 @@ pub(crate) const DEFAULT_SCOPE: &str = "https://www.googleapis.com/auth/cloud-pl
 #[derive(Deserialize)]
 struct ServiceAccount<'a> {
     #[serde(borrow)]
-    client_email: Text<'a>,
+    client_email: &'a str,
     #[serde(borrow)]
-    private_key: Text<'a>,
+    private_key: &'a str,
     #[serde(default, borrow)]
-    token_uri: Option<Text<'a>>,
+    token_uri: Option<&'a str>,
 }
 
 /// The assertion's claim set, members in key order (`aud`, `exp`, `iat`, `iss`, `scope`, `sub`).
@@ -66,16 +66,21 @@ pub(crate) struct Assertion {
 /// # Errors
 /// [`account`]'s refusals.
 pub(crate) fn vet(cfg: &Jwt, credential: &[u8]) -> Result<(), Fail> {
-    account(cfg, credential).map(drop)
+    let mut decoded = SecureVec::zeroed(credential.len());
+    account(cfg, credential, &mut decoded).map(drop)
 }
 
-/// The service account in `credential` and its key as PKCS#8 DER.
+/// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
 ///
 /// # Errors
 /// REFUSED `R_CONFIG` for invalid service-account JSON, a blank `client_email`, an invalid `token_uri`,
 /// or an invalid key encoding. The refusal gives the error class only.
-fn account<'a>(cfg: &Jwt, credential: &'a [u8]) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
-    let sa = sonic_rs::from_slice::<ServiceAccount<'a>>(credential);
+fn account<'a>(
+    cfg: &Jwt,
+    credential: &'a [u8],
+    decoded: &'a mut SecureVec,
+) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
+    let sa = sonic_rs::from_slice_borrowed::<ServiceAccount<'a>>(credential, decoded);
     // The decode has returned (success or refusal): its dead frames held lanes of the private key.
     scrub_stack();
     let sa = sa.map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
@@ -84,7 +89,7 @@ fn account<'a>(cfg: &Jwt, credential: &'a [u8]) -> Result<(ServiceAccount<'a>, S
             "credential: the service-account JSON names no client_email",
         ));
     }
-    if let Some(audience) = sa.token_uri.as_deref() {
+    if let Some(audience) = sa.token_uri {
         if audience.trim().is_empty() {
             return Err(config_refusal("credential: token_uri must not be blank"));
         }
@@ -99,7 +104,7 @@ fn account<'a>(cfg: &Jwt, credential: &'a [u8]) -> Result<(ServiceAccount<'a>, S
             }
         }
     }
-    let der = decode_pkcs8_key(&sa.private_key)?;
+    let der = decode_pkcs8_key(sa.private_key)?;
     Ok((sa, der))
 }
 
@@ -120,8 +125,9 @@ pub(crate) fn assertion<I: Io>(
     credential: &[u8],
     now: u64,
 ) -> Result<Assertion, Fail> {
-    let (sa, der) = account(cfg, credential)?;
-    let audience = sa.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI);
+    let mut decoded = SecureVec::zeroed(credential.len());
+    let (sa, der) = account(cfg, credential, &mut decoded)?;
+    let audience = sa.token_uri.unwrap_or(GOOGLE_TOKEN_URI);
     let exp = now.checked_add(ASSERTION_LIFETIME_S).ok_or_else(|| {
         config_refusal("the assertion's expiry overflows the clock; no assertion is signed")
     })?;
@@ -129,12 +135,12 @@ pub(crate) fn assertion<I: Io>(
         aud: audience,
         exp,
         iat: now,
-        iss: &sa.client_email,
+        iss: sa.client_email,
         scope: cfg.scope.as_deref().unwrap_or(DEFAULT_SCOPE),
         sub: cfg.subject.as_deref(),
     };
     let mut body = SecureVec::new();
-    crate::io::to_json_writer(&mut body, &claims)
+    sonic_rs::to_writer_io(&mut body, &claims)
         .map_err(|_| config_refusal("the assertion's claims could not be written"))?;
     const HEADER: &[u8] = br#"{"alg":"RS256","typ":"JWT"}"#;
     let mut signed = SecureVec::new();

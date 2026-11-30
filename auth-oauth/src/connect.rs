@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
 use crate::form::{self, Form};
-use crate::io::{credential_text, scrub_stack, Io, Text};
+use crate::io::{credential_text, scrub_stack, Io};
 use crate::token::{self, plain_word, GrantUse, Rejected};
 
 /// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
@@ -58,16 +58,16 @@ struct WireRef<'a> {
     scope: Option<&'a str>,
 }
 
-/// The encoded grant, borrowed from the input (an escaped member is decoded into a [`Text`], wiped when it drops).
+/// The encoded grant, borrowed from guarded input and the shared decoder's guarded arena.
 #[derive(Deserialize)]
 struct Wire<'a> {
     #[serde(borrow)]
-    access: Text<'a>,
+    access: &'a str,
     #[serde(default, borrow)]
-    refresh: Option<Text<'a>>,
+    refresh: Option<&'a str>,
     expires_at: u64,
     #[serde(default, borrow)]
-    scope: Option<Text<'a>>,
+    scope: Option<&'a str>,
 }
 
 /// The serialized JSON byte limit within the published host's 64 KiB record, after its 16-byte IV and 32-byte MAC.
@@ -102,7 +102,7 @@ impl Grant {
             scope: self.scope.as_deref(),
         };
         let mut writer = GrantWriter(SecureVec::new());
-        crate::io::to_json_writer(&mut writer, &wire).map_err(|err| {
+        sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
             if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
                 Fail::failed_because(
                     failed::F_LIMIT,
@@ -117,7 +117,8 @@ impl Grant {
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
-        let wire = sonic_rs::from_slice::<Wire<'_>>(bytes);
+        let mut decoded = SecureVec::zeroed(bytes.len());
+        let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, &mut decoded);
         // No stack scrub here: this runs on every proxied request and the grant already lives in core's
         // store and the request buffer (OAUTH-HOTPATH); the cold decodes scrub.
         let wire = wire.ok()?;
@@ -128,11 +129,10 @@ impl Grant {
             access: SecureVec::from(wire.access.as_bytes()),
             refresh: wire
                 .refresh
-                .as_deref()
                 .filter(|r| !r.is_empty())
                 .map(|r| SecureVec::from(r.as_bytes())),
             expires_at: wire.expires_at,
-            scope: wire.scope.as_deref().map(str::to_owned),
+            scope: wire.scope.map(str::to_owned),
         })
     }
 }
@@ -143,24 +143,23 @@ const VERIFIER_BYTES: usize = 32;
 const VERIFIER_LEN: usize = 43;
 
 /// STATE: what `login` needs of BEGIN at COMPLETE besides core's own values (the layout is in the module docs).
-/// Borrowed for both directions: encoded from BEGIN's values, decoded from the sealed input (an escaped member into
-/// a [`Text`], wiped when it drops).
+/// Borrowed for both directions: encoded from BEGIN's values, decoded from guarded input into a guarded arena.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State<'a> {
     #[serde(borrow)]
-    issuer: Text<'a>,
+    issuer: &'a str,
     #[serde(borrow)]
-    resource: Text<'a>,
+    resource: &'a str,
     #[serde(borrow)]
-    verifier: Text<'a>,
+    verifier: &'a str,
 }
 
 impl State<'_> {
     /// The STATE core seals.
     fn encode(&self) -> Result<SecureVec, Fail> {
         let mut encoded = SecureVec::new();
-        crate::io::to_json_writer(&mut encoded, self)
+        sonic_rs::to_writer_io(&mut encoded, self)
             .map_err(|_| internal("the login state could not be encoded"))?;
         Ok(encoded)
     }
@@ -342,9 +341,9 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
         .pair("resource", &conn.resource)
         .into_query();
     let state = State {
-        issuer: Text::from(conn.issuer.as_str()),
-        resource: Text::from(conn.resource.as_str()),
-        verifier: Text::from(credential_text(&verifier)),
+        issuer: &conn.issuer,
+        resource: &conn.resource,
+        verifier: credential_text(&verifier),
     }
     .encode()?;
     Ok(LoginAnswer::Redirect {
@@ -377,15 +376,16 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
         .state
         .as_deref()
         .ok_or_else(|| security("the login state is missing or unreadable"))?;
-    let state: State<'_> = sonic_rs::from_slice(sealed)
+    let mut arena = SecureVec::zeroed(sealed.len());
+    let state: State<'_> = sonic_rs::from_slice_borrowed(sealed, &mut arena)
         .map_err(|_| security("the login state is missing or unreadable"))?;
-    if !is_verifier(&state.verifier) {
+    if !is_verifier(state.verifier) {
         return Err(security("the login state holds no code verifier"));
     }
-    if *state.issuer != *conn.issuer || *state.resource != *conn.resource {
+    if state.issuer != conn.issuer || state.resource != conn.resource {
         return Err(security("the login state is not this connection's"));
     }
-    let verifier: &str = &state.verifier;
+    let verifier = state.verifier;
     // RFC 9207: a stated issuer must match the configured issuer, including on a provider refusal.
     // Providers that omit it still work.
     let issuer = form::query_issuer(query).map_err(security)?;
@@ -480,9 +480,9 @@ mod grant_tests {
     fn grant_writer_rejects_an_escape_before_writing_it() {
         let start = MAX_STORED_GRANT - 2;
         let mut writer = GrantWriter(SecureVec::zeroed(start));
-        let error = crate::io::to_json_writer(&mut writer, "\"").unwrap_err();
+        let error = sonic_rs::to_writer_io(&mut writer, "\"").unwrap_err();
         assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
-        // The string goes out as one quoted, escaped piece (four bytes), refused whole: nothing past the limit is written.
-        assert_eq!(writer.0.len(), start);
+        // The opening quote fits, then the two-byte escape exceeds the remaining byte.
+        assert_eq!(&writer.0[start..], b"\"");
     }
 }
