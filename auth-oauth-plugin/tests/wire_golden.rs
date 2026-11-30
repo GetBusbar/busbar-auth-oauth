@@ -66,9 +66,9 @@ fn server(secret: &'static [u8]) -> impl FnMut(&[u8]) -> Vec<u8> {
         if has(need, b"https://") {
             if has(need, b"/jwks") {
                 json(200, &keys())
-            } else if has(need, b"grant_type=authorization_code") && has(need, b"bad-code") {
-                json(400, r#"{"error":"invalid_grant"}"#)
-            } else if has(need, b"refresh_token") && has(need, b"revoked") {
+            } else if (has(need, b"grant_type=authorization_code") && has(need, b"bad-code"))
+                || (has(need, b"refresh_token") && has(need, b"revoked"))
+            {
                 json(400, r#"{"error":"invalid_grant"}"#)
             } else if has(need, b"refresh_token") {
                 json(
