@@ -31,8 +31,9 @@ const BANNED: &[&str] = &[
     "mcpoauthcfg",
 ];
 
-/// This file: it lists the words, so it is the one source not scanned.
-const SELF: &str = "tests/source_names_no_plane.rs";
+/// The word-list scans: this file lists the banned words, and the LR-185 abi-names scan lists the SDK wire
+/// paths (one of them the kind tag `plane::tag`), so these are the sources not scanned.
+const WORD_LISTS: &[&str] = &["tests/source_names_no_plane.rs", "tests/no_abi_names.rs"];
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -78,8 +79,8 @@ fn sources() -> Vec<PathBuf> {
         files_under(&dir, &mut files);
     }
     files.push(logic.join("schema.json"));
-    let self_path = logic.join(SELF);
-    files.retain(|f| f != &self_path);
+    let lists: Vec<PathBuf> = WORD_LISTS.iter().map(|l| logic.join(l)).collect();
+    files.retain(|f| !lists.contains(f));
     files
 }
 
@@ -148,7 +149,7 @@ fn the_dependency_sources_name_no_other_plugin_repository() {
         .map(|l| l.trim_end_matches(',').trim_matches('"'))
         .collect();
     assert!(
-        repos.contains(&"https://github.com/GetBusbar/busbar"),
+        repos.contains(&"https://github.com/GetBusbar/busbar.git"),
         "core is allowed"
     );
     let plugins: Vec<&&str> = repos
