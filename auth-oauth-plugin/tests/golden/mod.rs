@@ -217,7 +217,7 @@ pub fn auth(
     for (n, call) in calls.iter().enumerate() {
         let (label, slot, request, step) = match call {
             AuthCall::Verify {
-                method,
+                method: verb,
                 path,
                 authority,
                 headers,
@@ -236,7 +236,7 @@ pub fn auth(
                 let req = aw::AuthReq {
                     flags: *flags,
                     _r: 0,
-                    method: Str::new(method),
+                    method: Str::new(verb),
                     path: Str::new(path),
                     query: Str::new(""),
                     authority: Str::new(authority),
