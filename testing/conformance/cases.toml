@@ -149,6 +149,7 @@ secrets = [{ pointer = "/credential", value = "client:secret" }]
 
 [[open]]
 name = "a client credential without a colon is refused"
+call = "open"
 settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
 expect = "config"
 code = "R_CONFIG"
@@ -159,6 +160,7 @@ secrets = [{ pointer = "/credential", value = "no-colon-SECRET-MARK" }]
 
 [[open]]
 name = "a client credential with an empty id is refused"
+call = "open"
 settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
 expect = "config"
 code = "R_CONFIG"
@@ -169,6 +171,7 @@ secrets = [{ pointer = "/credential", value = ":SECRET-MARK" }]
 
 [[open]]
 name = "a client credential with an empty secret is refused"
+call = "open"
 settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
 expect = "config"
 code = "R_CONFIG"
@@ -179,6 +182,7 @@ secrets = [{ pointer = "/credential", value = "SECRET-MARK:" }]
 
 [[open]]
 name = "a service account whose key does not base64-decode is refused"
+call = "open"
 settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
 expect = "config"
 code = "R_CONFIG"
@@ -189,6 +193,7 @@ secrets = [{ pointer = "/credential", value = '{"client_email":"a@b","private_ke
 
 [[open]]
 name = "a service account naming no client_email is refused"
+call = "open"
 settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
 expect = "config"
 code = "R_CONFIG"
@@ -199,6 +204,7 @@ secrets = [{ pointer = "/credential", value = '{"client_email":"","private_key":
 
 [[open]]
 name = "a jwt-bearer credential that is not a service-account key is refused"
+call = "open"
 settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
 expect = "config"
 code = "R_CONFIG"
