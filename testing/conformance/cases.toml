@@ -149,6 +149,7 @@ secrets = [{ pointer = "/credential", value = "client:secret" }]
 
 [[open]]
 name = "a client credential without a colon is refused"
+call = "open"
 settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
 expect = "config"
 code = "R_CONFIG"
@@ -159,6 +160,7 @@ secrets = [{ pointer = "/credential", value = "no-colon-SECRET-MARK" }]
 
 [[open]]
 name = "a client credential with an empty id is refused"
+call = "open"
 settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
 expect = "config"
 code = "R_CONFIG"
@@ -169,6 +171,7 @@ secrets = [{ pointer = "/credential", value = ":SECRET-MARK" }]
 
 [[open]]
 name = "a client credential with an empty secret is refused"
+call = "open"
 settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
 expect = "config"
 code = "R_CONFIG"
@@ -179,6 +182,7 @@ secrets = [{ pointer = "/credential", value = "SECRET-MARK:" }]
 
 [[open]]
 name = "a service account whose key does not base64-decode is refused"
+call = "open"
 settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
 expect = "config"
 code = "R_CONFIG"
@@ -189,6 +193,7 @@ secrets = [{ pointer = "/credential", value = '{"client_email":"a@b","private_ke
 
 [[open]]
 name = "a service account naming no client_email is refused"
+call = "open"
 settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
 expect = "config"
 code = "R_CONFIG"
@@ -199,6 +204,7 @@ secrets = [{ pointer = "/credential", value = '{"client_email":"","private_key":
 
 [[open]]
 name = "a jwt-bearer credential that is not a service-account key is refused"
+call = "open"
 settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
 expect = "config"
 code = "R_CONFIG"
@@ -267,6 +273,7 @@ fetch = [{ method = "GET", url = "https://as.example/jwks", status = 200, body =
 # ---- the connection login: BEGIN redirects, COMPLETE decodes the grant (was the_host_decodes_the_redirect_and_grant_for_a_connection) ----
 [[login]]
 name = "the host decodes the redirect and the grant for a connection"
+pkce = true
 settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
 observe = { seen = [{ op = "fetch", dest = "https://as.example/token" }] }
 [login.needs]
@@ -274,7 +281,7 @@ fetch = [{ method = "POST", url = "https://as.example/token", status = 200, body
 
 [[login.steps]]
 begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
-expect = { redirect = { prefix = "https://as.example/authorize?", query = [["state", "test-state"]] } }
+expect = { redirect = { prefix = "https://as.example/authorize?", query = [["state", "test-state"], ["response_type", "code"], ["client_id", "cid"], ["redirect_uri", "https://busbar.example/cb"], ["resource", "https://rs.example"], ["scope", "a b"], ["code_challenge_method", "S256"]], present = ["code_challenge"] } }
 
 [[login.steps]]
 complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
@@ -295,3 +302,358 @@ expect = { redirect = { present = ["state"] } }
 [[login.steps]]
 complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
 expect = "cancelled"
+
+# Our login boundary cases: callback checks must finish before any token FETCH.
+
+[[login]]
+name = "foreign issuer"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c&iss=https%3A%2F%2Fevil.example", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "duplicate issuer"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c&iss=https%3A%2F%2Fas.example&iss=https%3A%2F%2Fas.example", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "empty issuer"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c&iss=", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "unreadable issuer"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c&iss=%FF", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "issuer before consent denial"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=access_denied&iss=https%3A%2F%2Fevil.example", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "provider refusal access_denied"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=access_denied", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "provider refusal provider_specific"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=provider_specific", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "provider refusal %FF"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=%FF", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "provider failure invalid_request"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=invalid_request", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure unauthorized_client"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=unauthorized_client", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure unsupported_response_type"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=unsupported_response_type", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure invalid_scope"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=invalid_scope", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure invalid_target"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=invalid_target", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure invalid_authorization_details"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=invalid_authorization_details", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure server_error"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=server_error", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "provider failure temporarily_unavailable"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=temporarily_unavailable", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { failed = "F_UPSTREAM" }
+
+[[login]]
+name = "invalid authorization code state=k"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "state=k", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "R_INVALID" }
+
+[[login]]
+name = "invalid authorization code code="
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "R_INVALID" }
+
+[[login]]
+name = "invalid authorization code code=%FF"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=%FF", redirect_uri = "https://busbar.example/cb", connect = "docs" }
+expect = { refused = "R_INVALID" }
+
+[[login]]
+name = "invalid sealed connection state 1"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c", redirect_uri = "https://busbar.example/cb", connect = "docs", state = 'not json' }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "invalid sealed connection state 2"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c", redirect_uri = "https://busbar.example/cb", connect = "docs", state = '{"issuer":"https://as.example","resource":"https://rs.example"}' }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "invalid sealed connection state 3"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c", redirect_uri = "https://busbar.example/cb", connect = "docs", state = '{"issuer":"https://as.example","resource":"https://rs.example","verifier":"short"}' }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "invalid sealed connection state 4"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", connect = "docs" }
+expect = { redirect = { present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=c", redirect_uri = "https://busbar.example/cb", connect = "docs", state = '{"issuer":"https://as.example","resource":"https://other.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}' }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "a matching RFC 9207 issuer completes the connection"
+pkce = true
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [{ op = "fetch", dest = "https://as.example/token" }] }
+[login.needs]
+fetch = [{ method = "POST", url = "https://as.example/token", status = 200, body = '{"access_token":"access","refresh_token":"refresh","expires_in":3600,"scope":"a b"}' }]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
+expect = { redirect = { prefix = "https://as.example/authorize?", query = [["state", "test-state"], ["response_type", "code"], ["client_id", "cid"], ["redirect_uri", "https://busbar.example/cb"], ["resource", "https://rs.example"], ["scope", "a b"], ["code_challenge_method", "S256"]], present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=test-code&state=test-state&iss=https%3A%2F%2Fas.example", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
+expect = "grant"
+
+[[login]]
+name = "an unusable authorization code is a security refusal"
+pkce = false
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [{ op = "fetch", dest = "https://as.example/token" }] }
+[login.needs]
+fetch = [{ method = "POST", url = "https://as.example/token", status = 400, body = '{"error":"invalid_grant"}' }]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
+expect = { redirect = { prefix = "https://as.example/authorize?", query = [["state", "test-state"], ["response_type", "code"], ["client_id", "cid"], ["redirect_uri", "https://busbar.example/cb"], ["resource", "https://rs.example"], ["scope", "a b"], ["code_challenge_method", "S256"]], present = ["code_challenge"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
+expect = { refused = "SECURITY_CHECK" }
+
+[[login]]
+name = "each begin draws fresh PKCE and honors the requested scope"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", connect = "docs", scope = "requested" }
+expect = { redirect = { query = [["scope", "requested"]], fresh = ["code_challenge"] } }
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", connect = "docs", scope = "requested" }
+expect = { redirect = { query = [["scope", "requested"]], fresh = ["code_challenge"] } }
+
+[[login]]
+name = "a connection does not serve a login without connect authority"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [] }
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb" }
+expect = { refused = "R_UNSUPPORTED" }
+[[login.steps]]
+credential = { username = "alice", password = "unused" }
+expect = { refused = "R_UNSUPPORTED" }

@@ -185,22 +185,32 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .rsplit_once('#')
         .expect("the locked ABI names its commit")
         .1;
-    let sdk = include_str!("../../Cargo.toml")
-        .lines()
-        .find(|line| line.starts_with("busbar-plugin-sdk = "))
-        .and_then(|line| line.split_once(r#"rev = ""#))
-        .and_then(|(_, tail)| tail.split_once('"'))
-        .expect("the workspace pins its ABI to a concrete revision")
-        .0;
-    assert_eq!(locked, sdk, "the lock must use the declared SDK revision");
+    // The runtime selector is the engine tag NAME (`engine-green`, docs/PLUGIN-PINNING.md) or, for a pinned
+    // build, a 40-hex revision. The SDK dependency and the lock's source must name that same selector.
     let resolved_host = std::env::var("BUSBAR_CORE_DEV_SHA")
         .ok()
         .filter(|sha| !sha.is_empty());
+    let by_rev = runtime.len() == 40 && runtime.bytes().all(|b| b.is_ascii_hexdigit());
+    let declared = include_str!("../../Cargo.toml")
+        .lines()
+        .find(|line| line.starts_with("busbar-plugin-sdk = "))
+        .expect("the workspace declares the plugin SDK");
     if runtime != "candidate" {
-        assert_eq!(
-            locked, runtime,
-            "the lock must match the declared host revision"
-        );
+        if by_rev {
+            assert_eq!(
+                locked, runtime,
+                "the lock must match the declared host revision"
+            );
+        } else {
+            assert!(
+                declared.contains(&format!(r#"tag = "{runtime}""#)),
+                "the SDK dependency must be selected by tag `{runtime}`: {declared}"
+            );
+            assert!(
+                source.contains(&format!("?tag={runtime}#")),
+                "the lock must select the SDK by tag `{runtime}`: {source}"
+            );
+        }
     }
     if let Some(host) = resolved_host {
         assert_eq!(

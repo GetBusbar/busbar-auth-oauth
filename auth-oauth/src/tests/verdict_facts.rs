@@ -1073,3 +1073,784 @@ fn an_audience_is_stated_up_to_512_bytes_and_none_beyond() {
         assert_eq!(live.audience.as_deref(), want, "{len}");
     }
 }
+
+// ---- the borrowed claim reader against the DOM reader it replaced ----
+
+/// A compact JWS over exactly these header and payload bytes, signed by `signer`.
+fn jws_bytes(signer: &Signer, header: &[u8], payload: &[u8]) -> String {
+    let input = format!("{}.{}", b64url(header), b64url(payload));
+    let signature = signer
+        .pair
+        .sign(&SystemRandom::new(), input.as_bytes())
+        .unwrap();
+    format!("{input}.{}", b64url(signature.as_ref()))
+}
+
+/// `judge` and the DOM oracle's `judge_dom` over the same request: the two answers must be the same, and it is
+/// returned.
+fn same_answer(resource: &Resource, headers: &[(&str, String)], label: &str) -> String {
+    let pairs: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| Header {
+            name,
+            value: value.as_bytes(),
+        })
+        .collect();
+    let req = request(&pairs);
+    let new = format!("{:?}", resource.judge(&TestCrypto, &req));
+    let old = format!("{:?}", resource.judge_dom(&TestCrypto, &req));
+    assert_eq!(new, old, "{label}");
+    new
+}
+
+fn object(members: &[(&str, &str)]) -> String {
+    let members: Vec<String> = members
+        .iter()
+        .map(|(k, v)| format!(r#""{k}":{v}"#))
+        .collect();
+    format!("{{{}}}", members.join(","))
+}
+
+const BASE_HEADER: [(&str, &str); 3] = [
+    ("typ", r#""at+jwt""#),
+    ("alg", r#""ES256""#),
+    ("kid", r#""as-1""#),
+];
+
+const BASE_PAYLOAD: [(&str, &str); 8] = [
+    ("iss", r#""https://as.example""#),
+    ("sub", r#""user-1""#),
+    ("client_id", r#""client-1""#),
+    ("aud", r#""https://rs.example/api""#),
+    ("exp", "1700000600"),
+    ("iat", "1699999990"),
+    ("jti", r#""t-1""#),
+    ("scope", r#""read write""#),
+];
+
+/// `base` with `name` set to `value` (or dropped when `None`), then `extra` appended as written.
+fn vary(
+    base: &[(&'static str, &'static str)],
+    name: &str,
+    value: Option<&str>,
+    extra: &[(&str, &str)],
+) -> String {
+    let mut members: Vec<(&str, &str)> = base.iter().filter(|(k, _)| *k != name).copied().collect();
+    if let Some(value) = value {
+        members.push((name, value));
+    }
+    members.extend_from_slice(extra);
+    object(&members)
+}
+
+const NUMBERS: &[&str] = &[
+    "1700000600",
+    "1700000600.0",
+    "1.7000006e9",
+    "1.7000006E9",
+    "17000006e2",
+    "1700000600e0",
+    "1700000600e-0",
+    "1700000600.5",
+    "1700000599",
+    "1700000000",
+    "1700000060",
+    "1700000061",
+    "1699999999",
+    "0",
+    "-0",
+    "-1",
+    "3",
+    "0.0",
+    "-0.5",
+    "1e999",
+    "-1e999",
+    "1e-999",
+    "1e30",
+    "18446744073709551615",
+    "18446744073709551616",
+    "9223372036854775807",
+    "9223372036854775808",
+    "-9223372036854775808",
+    "-9223372036854775809",
+    "340282366920938463463374607431768211456",
+    "-340282366920938463463374607431768211456",
+    "1234567890123456789012345678901234567890123456789012345678901234567890",
+    r#""1700000600""#,
+    r#""-1""#,
+    r#""""#,
+    "null",
+    "true",
+    "false",
+    "[1700000600]",
+    "{}",
+    "01",
+    "1.",
+    "+1",
+    ".5",
+    "1e",
+    "1e+",
+    "0x10",
+    "NaN",
+    "Infinity",
+    "-",
+    "--1",
+    "1 ",
+    " 1700000600",
+];
+
+const TEXTS: &[&str] = &[
+    r#""u""#,
+    r#""""#,
+    "5",
+    "null",
+    "true",
+    "[]",
+    r#"["u"]"#,
+    "{}",
+    r#""a\u0062""#,
+    r#""\ud800""#,
+    r#""\ud83d\ude00""#,
+    r#""\q""#,
+    r#""\/""#,
+    r#""tab\t\n\"quote\\""#,
+    r#""\u0000""#,
+    "\"caf\u{e9}\"",
+    "\"\u{1f600}\"",
+];
+
+const ISSUERS: &[&str] = &[
+    r#""https://as.example""#,
+    r#""https:\/\/as.example""#,
+    r#""https://as.exampl\u0065""#,
+    r#""https://as.example/""#,
+    r#""HTTPS://AS.EXAMPLE""#,
+    r#""other""#,
+    r#""""#,
+    "5",
+    "null",
+    r#"["https://as.example"]"#,
+];
+
+fn audiences() -> Vec<String> {
+    let long_ok = format!("\"{}\"", "a".repeat(512));
+    let long_bad = format!("\"{}\"", "a".repeat(513));
+    let mut all = vec![
+        long_ok,
+        long_bad,
+        r#""x""#.to_owned(),
+        r#"["x"]"#.to_owned(),
+        r#"["x","y"]"#.to_owned(),
+        r#"["x","x"]"#.to_owned(),
+        r#"["x",""]"#.to_owned(),
+        r#"["","x"]"#.to_owned(),
+        r#"["x",1]"#.to_owned(),
+        r#"[1,""]"#.to_owned(),
+        r#"[1]"#.to_owned(),
+        r#"[null]"#.to_owned(),
+        r#"[["x"]]"#.to_owned(),
+        r#"[{"a":1}]"#.to_owned(),
+        r#"[]"#.to_owned(),
+        r#"[""]"#.to_owned(),
+        r#"["",""]"#.to_owned(),
+        r#"["a\u0062","c"]"#.to_owned(),
+        r#"["a\u0062"]"#.to_owned(),
+        r#"["\ud800"]"#.to_owned(),
+        r#" [ "x" , "y" ] "#.to_owned(),
+        r#""""#.to_owned(),
+        "7".to_owned(),
+        "null".to_owned(),
+        "true".to_owned(),
+        "{}".to_owned(),
+        r#"{"a":"x"}"#.to_owned(),
+        "\"u\u{e9}\"".to_owned(),
+    ];
+    all.push(format!("[{}]", vec![r#""x""#; 300].join(",")));
+    all
+}
+
+const CONFIRMATIONS: &[&str] = &[
+    r#"{"jkt":"abc"}"#,
+    r#"{"jkt":"abc","x":1}"#,
+    r#"{"x":1,"jkt":"abc"}"#,
+    r#"{}"#,
+    r#"[]"#,
+    r#"null"#,
+    r#""s""#,
+    r#"5"#,
+    r#"true"#,
+    r#"{"jkt":""}"#,
+    r#"{"jkt":5}"#,
+    r#"{"jkt":null}"#,
+    r#"{"jkt":["abc"]}"#,
+    r#"{"jkt":{"a":1}}"#,
+    r#"{"jkt":"a","jkt":"a"}"#,
+    r#"{"jkt":"a","jkt":"b"}"#,
+    r#"{"jkt":"abc","jkt":1}"#,
+    r#"{"jkt":1,"jkt":"abc"}"#,
+    r#"{"j\u006bt":"abc"}"#,
+    r#"{"jkt":"a\u0062c"}"#,
+    r#"{"jkt":"a\u0062c","j\u006bt":"abc"}"#,
+    r#"{"x":{"jkt":"abc"}}"#,
+    r#"{ "jkt" : "abc" }"#,
+    r##"{"jkt":"abc","x5t#S256":"z"}"##,
+    r#"{"x":{"y":[1,2,{"z":null}]},"jkt":"abc"}"#,
+    r#"{"jkt":"\ud800"}"#,
+    r#"{"jkt":"abc"}x"#,
+];
+
+/// Every (header, payload) pair the readers are compared on, as bytes.
+fn corpus() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let header = object(&BASE_HEADER).into_bytes();
+    let payload = object(&BASE_PAYLOAD).into_bytes();
+    let mut all: Vec<(Vec<u8>, Vec<u8>)> = vec![(header.clone(), payload.clone())];
+    let mut payloads = |p: String| all.push((header.clone(), p.into_bytes()));
+    for n in NUMBERS.iter().copied() {
+        payloads(vary(&BASE_PAYLOAD, "exp", Some(n), &[]));
+        payloads(vary(&BASE_PAYLOAD, "nbf", Some(n), &[]));
+        payloads(vary(&BASE_PAYLOAD, "iat", Some(n), &[]));
+    }
+    payloads(vary(&BASE_PAYLOAD, "exp", None, &[]));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "nbf",
+        Some("1700000000"),
+        &[("nbf", "1")],
+    ));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "exp",
+        None,
+        &[("exp", "1700000600"), ("ex\\u0070", "5")],
+    ));
+    for t in TEXTS.iter().copied() {
+        for name in ["sub", "client_id", "scope"] {
+            payloads(vary(&BASE_PAYLOAD, name, Some(t), &[]));
+        }
+    }
+    for name in ["sub", "client_id", "scope"] {
+        payloads(vary(&BASE_PAYLOAD, name, None, &[]));
+        payloads(vary(
+            &BASE_PAYLOAD,
+            name,
+            Some(r#""first""#),
+            &[(name, r#""second""#)],
+        ));
+    }
+    for i in ISSUERS.iter().copied() {
+        payloads(vary(&BASE_PAYLOAD, "iss", Some(i), &[]));
+        payloads(vary(
+            &BASE_PAYLOAD,
+            "iss",
+            Some(i),
+            &[("iss", r#""https://as.example""#)],
+        ));
+        payloads(vary(
+            &BASE_PAYLOAD,
+            "iss",
+            Some(r#""https://as.example""#),
+            &[("iss", i)],
+        ));
+    }
+    payloads(vary(&BASE_PAYLOAD, "iss", None, &[]));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "iss",
+        None,
+        &[("\\u0069ss", r#""https://as.example""#)],
+    ));
+    for a in audiences() {
+        payloads(vary(&BASE_PAYLOAD, "aud", Some(a.as_str()), &[]));
+    }
+    payloads(vary(&BASE_PAYLOAD, "aud", None, &[]));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "aud",
+        Some(r#""x""#),
+        &[("aud", r#""y""#)],
+    ));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "aud",
+        Some(r#""x""#),
+        &[("a\\u0075d", r#""x""#)],
+    ));
+    for c in CONFIRMATIONS.iter().copied() {
+        payloads(vary(&BASE_PAYLOAD, "cnf", Some(c), &[]));
+    }
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "cnf",
+        Some(r#"{"jkt":"abc"}"#),
+        &[("cnf", "null")],
+    ));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "cnf",
+        Some(r#"{"jkt":"abc"}"#),
+        &[("c\\u006ef", r#"{"jkt":"abc"}"#)],
+    ));
+    for extra in [
+        ("unknown", r#"{"a":[1,2,{"b":null}],"a":2}"#),
+        ("unknown", "[[[[[[[[[[1]]]]]]]]]]"),
+        ("unknown", "1e999"),
+        ("unknown", "-"),
+        ("unknown", r#""\ud800""#),
+        ("unknown", r#""\q""#),
+        ("unknown", "\"\u{1}\""),
+        ("", "1"),
+        ("\\u0000", "1"),
+        ("x", "tru"),
+        ("x", "nul"),
+        ("x", "True"),
+    ] {
+        payloads(vary(&BASE_PAYLOAD, "none", None, &[extra]));
+    }
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "none",
+        None,
+        &[("unknown", "1"), ("unknown", "2")],
+    ));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "none",
+        None,
+        &[("unknown", "1"), ("unkn\\u006fwn", "2")],
+    ));
+    payloads(vary(
+        &BASE_PAYLOAD,
+        "none",
+        None,
+        &[("a", "1"), ("b", "2"), ("a", "3")],
+    ));
+
+    let mut headers = |h: String| all.push((h.into_bytes(), payload.clone()));
+    let value_sets: [(&str, &[&str]); 5] = [
+        (
+            "typ",
+            &[
+                r#""at+jwt""#,
+                r#""AT+JWT""#,
+                r#""application/at+jwt""#,
+                r#""Application/AT+JWT""#,
+                r#""application/""#,
+                r#""application/at+jwtx""#,
+                r#""at+jw""#,
+                r#""JWT""#,
+                r#""""#,
+                "5",
+                "null",
+                "true",
+                r#"["at+jwt"]"#,
+                r#""at\u002bjwt""#,
+                "\"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\"",
+                "\"application\u{e9}at+jwt\"",
+            ],
+        ),
+        (
+            "alg",
+            &[
+                r#""ES256""#,
+                r#""es256""#,
+                r#""none""#,
+                r#""HS256""#,
+                r#""RS256""#,
+                r#""EdDSA""#,
+                r#""ES384""#,
+                r#""""#,
+                "5",
+                "null",
+                r#"["ES256"]"#,
+                r#""ES\u0032\u0035\u0036""#,
+                r#""ES256\u0000""#,
+            ],
+        ),
+        (
+            "kid",
+            &[
+                r#""as-1""#,
+                r#""as\u002d1""#,
+                r#""zz""#,
+                r#""""#,
+                "5",
+                "null",
+                r#"["as-1"]"#,
+                r#""as-1 ""#,
+                r#""AS-1""#,
+            ],
+        ),
+        (
+            "crit",
+            &["[]", r#"["b64"]"#, "null", r#""x""#, "{}", "false", "0"],
+        ),
+        (
+            "b64",
+            &[
+                "true",
+                "false",
+                r#""true""#,
+                "null",
+                "1",
+                "0",
+                "[]",
+                "{}",
+                r#""#,
+            ],
+        ),
+    ];
+    for (name, values) in value_sets {
+        for value in values.iter().copied() {
+            headers(vary(&BASE_HEADER, name, Some(value), &[]));
+        }
+        headers(vary(&BASE_HEADER, name, None, &[]));
+    }
+    for extra in [
+        &[("typ", r#""at+jwt""#)][..],
+        &[("typ", r#""other""#)],
+        &[("t\\u0079p", r#""at+jwt""#)],
+        &[("t\\u0079p", r#""x""#)],
+        &[("unknown", "1"), ("unknown", "1")],
+        &[("unknown", "1"), ("unkn\\u006fwn", "1")],
+        &[("alg", r#""ES256""#), ("kid", r#""as-1""#)],
+        &[("jwk", r#"{"kty":"EC","kty":"EC"}"#)],
+        &[("x", r#"{"a":1,"a":2}"#)],
+        &[("crit", "[]"), ("cr\\u0069t", "[]")],
+        &[("b64", "true"), ("b64", "false")],
+        &[("", "1"), ("", "2")],
+    ] {
+        headers(vary(&BASE_HEADER, "none", None, extra));
+    }
+    all
+}
+
+/// Whole documents that are not objects, or not JSON, or not UTF-8, as the header and as the payload.
+fn malformed() -> Vec<Vec<u8>> {
+    let mut docs: Vec<Vec<u8>> = [
+        "[]",
+        "[{}]",
+        r#""x""#,
+        "1",
+        "null",
+        "true",
+        " {}",
+        "{} ",
+        "\t\r\n{}\n",
+        "{}x",
+        "{} {}",
+        "{}{}",
+        "{}\n\n",
+        r#"{"a":1,}"#,
+        "{,}",
+        r#"{"a"}"#,
+        r#"{"a":}"#,
+        r#"{'a':1}"#,
+        r#"{"a":1 "b":2}"#,
+        r#"{"a":1"#,
+        r#"{"a":"x"#,
+        "{",
+        "}",
+        "{\"a\":\"\n\"}",
+        "{\"a\":\"\t\"}",
+        "{\"a\":\"\\u00zz\"}",
+        "{\"a\":\"\\ud800\\u0041\"}",
+        r#"{"a":"\udc00"}"#,
+        r#"{"a":"\ud83d"}"#,
+        r#"{"a":"\ud83d\ude00"}"#,
+        r#"{"a":01}"#,
+        r#"{"a":1.}"#,
+        r#"{"a":.1}"#,
+        r#"{"a":1e}"#,
+        r#"{"a":-}"#,
+        r#"{"a":+1}"#,
+        r#"{"a":NaN}"#,
+        r#"{"a":1e999}"#,
+        r#"{"a":-1e999}"#,
+        r#"{"a":1e-999}"#,
+        r#"{"a":123456789012345678901234567890123456789012345678901234567890}"#,
+        r#"{"a":nul}"#,
+        r#"{"a":nulll}"#,
+        r#"{"a":tru}"#,
+        r#"{"a":True}"#,
+        r#"{"a":[1,]}"#,
+        r#"{"a":[,]}"#,
+        r#"{"a":{"b":}}"#,
+        "/* c */{}",
+        "{\"a\":1}//c",
+        r#"{"a":1}}"#,
+        r#"{"a":[}"#,
+        r#"{"a":"\x"}"#,
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    for raw in [
+        &b"\xef\xbb\xbf{}"[..],
+        b"{\"a\":\"\xff\"}",
+        b"{\"\xff\":1}",
+        b"{\"a\":\"\xc3\"}",
+        b"{\"a\":\"\xed\xa0\x80\"}",
+        b"{\"a\":\"\xf4\x90\x80\x80\"}",
+        b"{\"a\":\"\xc0\x80\"}",
+        b"{\"a\":\"\xe2\x82\"}",
+        b"{\"a\":1}\xff",
+        b"\xff{}",
+        b"{\"a\":\"\xf0\x9f\x98\x80\"}",
+        b"{\"a\":\"ok\"}\x00",
+        b"\x00",
+    ] {
+        docs.push(raw.to_vec());
+    }
+    for depth in [
+        1_usize, 10, 100, 150, 190, 199, 200, 201, 202, 256, 300, 1_000, 10_000,
+    ] {
+        docs.push(format!(r#"{{"a":{}{}}}"#, "[".repeat(depth), "]".repeat(depth)).into_bytes());
+        docs.push(format!(r#"{}"x"{}"#, r#"{"a":"#.repeat(depth), "}".repeat(depth)).into_bytes());
+    }
+    let wide: Vec<String> = (0..2_000).map(|i| format!(r#""k{i}":{i}"#)).collect();
+    docs.push(format!("{{{}}}", wide.join(",")).into_bytes());
+    docs.push(format!("{{{},\"k7\":0}}", wide.join(",")).into_bytes());
+    docs.push(format!("{{{},\"k\\u0037\":0}}", wide.join(",")).into_bytes());
+    docs
+}
+
+fn resource_and_signer() -> (Signer, Resource) {
+    let signer = Signer::new();
+    let resource = verifier(&signer);
+    (signer, resource)
+}
+
+#[test]
+fn the_borrowed_reader_judges_every_corpus_token_as_the_dom_reader_did() {
+    let (signer, resource) = resource_and_signer();
+    let mut answers = std::collections::BTreeSet::new();
+    let mut count = 0_usize;
+    for (header, payload) in corpus() {
+        let jwt = jws_bytes(&signer, &header, &payload);
+        let label = format!(
+            "{} . {}",
+            String::from_utf8_lossy(&header),
+            String::from_utf8_lossy(&payload)
+        );
+        let bearer = [("authorization", format!("Bearer {jwt}"))];
+        answers.insert(same_answer(&resource, &bearer, &label));
+        let dpop = [("authorization", format!("DPoP {jwt}"))];
+        answers.insert(same_answer(&resource, &dpop, &label));
+        count += 2;
+    }
+    let live = answers.iter().filter(|a| a.contains("Live(")).count();
+    println!(
+        "corpus: {count} requests, {} distinct answers, {live} live",
+        answers.len()
+    );
+    assert!(answers.len() >= 25, "{answers:#?}");
+    assert!(live >= 4);
+}
+
+#[test]
+fn the_borrowed_reader_judges_malformed_documents_as_the_dom_reader_did() {
+    let (signer, resource) = resource_and_signer();
+    let header = object(&BASE_HEADER).into_bytes();
+    let payload = object(&BASE_PAYLOAD).into_bytes();
+    let mut count = 0_usize;
+    for doc in malformed() {
+        for (h, p) in [(&doc, &payload), (&header, &doc), (&doc, &doc)] {
+            let jwt = jws_bytes(&signer, h, p);
+            let label = format!(
+                "{:?} . {:?}",
+                String::from_utf8_lossy(h),
+                String::from_utf8_lossy(p)
+            );
+            let bearer = [("authorization", format!("Bearer {jwt}"))];
+            same_answer(&resource, &bearer, &label);
+            count += 1;
+        }
+    }
+    println!("malformed: {count} requests");
+}
+
+#[test]
+fn the_borrowed_reader_judges_bound_tokens_and_their_proofs_as_the_dom_reader_did() {
+    let (signer, resource) = resource_and_signer();
+    let client = Signer::new();
+    let thumb = client.thumbprint();
+    let mut lives = 0_usize;
+    let escaped = format!("{}\\u0041{}", &thumb[..5], &thumb[6..]);
+    let cnfs = [
+        format!(r#"{{"jkt":"{thumb}"}}"#),
+        format!(r#"{{"j\u006bt":"{thumb}"}}"#),
+        format!(r#"{{ "jkt" : "{thumb}" }}"#),
+        format!(r#"{{"jkt":"{thumb}","x":1}}"#),
+        format!(r#"{{"jkt":"{thumb}","jkt":"{thumb}"}}"#),
+        format!(r#"{{"jkt":"{escaped}"}}"#),
+        format!(r#"{{"jkt":"{}"}}"#, "A".repeat(43)),
+        format!(r#"{{"jkt":{thumb:?}}}"#),
+    ];
+    for cnf in &cnfs {
+        let payload = vary(&BASE_PAYLOAD, "cnf", Some(cnf), &[]);
+        let jwt = jws_bytes(&signer, object(&BASE_HEADER).as_bytes(), payload.as_bytes());
+        let proofs = [
+            proof(&client, "GET", "https://rs.example/api/items", &jwt),
+            proof(&client, "POST", "https://rs.example/api/items", &jwt),
+            proof(&client, "GET", "https://rs.example/api/items", "other"),
+        ];
+        for p in &proofs {
+            let headers = [
+                ("authorization", format!("DPoP {jwt}")),
+                ("dpop", p.clone()),
+            ];
+            let answer = same_answer(&resource, &headers, cnf);
+            lives += usize::from(answer.contains("Live("));
+            let headers = [
+                ("authorization", format!("Bearer {jwt}")),
+                ("dpop", p.clone()),
+            ];
+            same_answer(&resource, &headers, cnf);
+        }
+    }
+    println!("bound: {lives} live");
+    assert!(lives >= 4);
+}
+
+#[test]
+fn the_borrowed_reader_judges_mutated_tokens_as_the_dom_reader_did() {
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % n as u64).unwrap()
+        }
+    }
+    const POOL: &[u8] = b"\"\\{}[],:0123456789-+.eE\xff\x00 tfnulu/";
+    const SNIPPETS: &[&[u8]] = &[
+        b",\"sub\":\"x\"",
+        b",\"aud\":[\"a\"]",
+        b",\"aud\":[\"a\",\"b\"]",
+        b",\"exp\":1",
+        b",\"nbf\":-5",
+        b",\"nbf\":1700000100",
+        b",\"cnf\":{\"jkt\":\"a\"}",
+        b",\"iss\":\"x\"",
+        b",\"crit\":[]",
+        b",\"b64\":false",
+        b",\"typ\":\"x\"",
+        b",\"kid\":\"\"",
+        b"\\u0073ub",
+        b"\\ud800",
+        b"\xe2\x82",
+        b"1e999",
+    ];
+    fn mutate(rng: &mut Xorshift, base: &[u8]) -> Vec<u8> {
+        let mut v = base.to_vec();
+        for _ in 0..=rng.below(3) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(5) {
+                0 if !v.is_empty() => {
+                    v.remove(at.min(v.len() - 1));
+                }
+                1 => v.insert(at, POOL[rng.below(POOL.len())]),
+                2 if !v.is_empty() => {
+                    let at = at.min(v.len() - 1);
+                    v[at] = POOL[rng.below(POOL.len())];
+                }
+                3 => {
+                    let end = (at + rng.below(40)).min(v.len());
+                    let chunk = v[at..end].to_vec();
+                    let tail = v.split_off(at);
+                    v.extend_from_slice(&chunk);
+                    v.extend_from_slice(&tail);
+                }
+                _ => {
+                    let snippet = SNIPPETS[rng.below(SNIPPETS.len())];
+                    let at = at.min(v.len().saturating_sub(1));
+                    let tail = v.split_off(at);
+                    v.extend_from_slice(snippet);
+                    v.extend_from_slice(&tail);
+                }
+            }
+        }
+        v
+    }
+    let (signer, resource) = resource_and_signer();
+    let header = object(&BASE_HEADER).into_bytes();
+    let payload = object(&BASE_PAYLOAD).into_bytes();
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    let mut answers = std::collections::BTreeSet::new();
+    for round in 0..6_000 {
+        let h = if rng.below(4) == 0 {
+            mutate(&mut rng, &header)
+        } else {
+            header.clone()
+        };
+        let p = if rng.below(8) == 0 {
+            payload.clone()
+        } else {
+            mutate(&mut rng, &payload)
+        };
+        let jwt = jws_bytes(&signer, &h, &p);
+        let scheme = if rng.below(5) == 0 { "DPoP" } else { "Bearer" };
+        let label = format!(
+            "round {round}: {:?} . {:?}",
+            String::from_utf8_lossy(&h),
+            String::from_utf8_lossy(&p)
+        );
+        let headers = [("authorization", format!("{scheme} {jwt}"))];
+        answers.insert(same_answer(&resource, &headers, &label));
+    }
+    println!("mutated: {} distinct answers", answers.len());
+    assert!(answers.len() >= 10, "{answers:#?}");
+}
+
+/// One verify of a valid token builds at most this many JSON DOMs or name sets: a per-request DOM must not return.
+const VERIFY_DOM_BUDGET: usize = 0;
+
+#[test]
+fn verifying_a_valid_token_builds_no_dom() {
+    let (signer, resource) = resource_and_signer();
+    let jwt = token(&signer, r#""https://rs.example/api""#, None);
+    let headers = [("authorization", format!("Bearer {jwt}"))];
+    let pairs: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| Header {
+            name,
+            value: value.as_bytes(),
+        })
+        .collect();
+    let req = request(&pairs);
+    live(resource.judge(&TestCrypto, &req).unwrap());
+    let before = crate::jwks::dom_work::count();
+    let verdict = resource.judge(&TestCrypto, &req).unwrap();
+    let used = crate::jwks::dom_work::count() - before;
+    live(verdict);
+    println!("oauth verify DOM work: {used} (budget {VERIFY_DOM_BUDGET})");
+    assert!(
+        used == VERIFY_DOM_BUDGET,
+        "oauth verify DOM work: {used} (budget {VERIFY_DOM_BUDGET})"
+    );
+}
+
+#[test]
+fn unescaped_claim_text_borrows_its_original_json_bytes() {
+    let json = br#""the-subject""#;
+    let mut arena = SecureVec::zeroed(json.len());
+    let raw = sonic_rs::from_slice_borrowed_native::<sonic_rs::BorrowedRaw<'_>>(json, &mut arena)
+        .unwrap();
+    let text = crate::jwks::text_of(raw).unwrap();
+    assert_eq!(text, "the-subject");
+    assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
+    let start = json.as_ptr() as usize;
+    let at = text.as_ptr() as usize;
+    assert!(at >= start && at + text.len() <= start + json.len());
+
+    let escaped = br#""the\u002dsubject""#;
+    let mut arena = SecureVec::zeroed(escaped.len());
+    let raw =
+        sonic_rs::from_slice_borrowed_native::<sonic_rs::BorrowedRaw<'_>>(escaped, &mut arena)
+            .unwrap();
+    assert_eq!(crate::jwks::text_of(raw).as_deref(), Some("the-subject"));
+}
