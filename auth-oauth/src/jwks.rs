@@ -9,11 +9,17 @@
 //! Only asymmetric algorithms exist here (RFC 9068 section 4, RFC 9449 section 4.3 (5)): `none` and the HMAC family
 //! are not algorithms a key of this module fits.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use busbar_plugin_sdk::host::{Key, Sig};
 use busbar_plugin_sdk::secure::SecureVec;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use sonic_rs::{
+    BorrowedRaw, JsonContainerTrait, JsonNumberTrait, JsonType, JsonValueTrait, Number, Value,
+};
 
 /// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).
 const RSA_MIN_MODULUS_BYTES: usize = 256;
@@ -123,12 +129,33 @@ fn is_b64url(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Work a verify spends on JSON DOMs (a `Jws::parse` builds two, a uniqueness check builds one name set), counted
+/// per thread so a guard can bound what one verify does.
+#[cfg(test)]
+pub(crate) mod dom_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump(by: usize) {
+        COUNT.with(|count| count.set(count.get() + by));
+    }
+
+    pub(crate) fn count() -> usize {
+        COUNT.with(Cell::get)
+    }
+}
+
 /// JOSE objects and JWT claims require unique member names. Sonic preserves the original members, including
 /// duplicates, so validate before looking up values by name.
 fn unique_object(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
+    #[cfg(test)]
+    dom_work::bump(1);
     let mut names = BTreeSet::new();
     object.iter().all(|(name, _)| names.insert(name))
 }
@@ -441,6 +468,177 @@ fn decode(part: &str) -> Option<SecureVec> {
     busbar_plugin_sdk::codec::base64url_decode(part.as_bytes())
 }
 
+/// A nonempty decoded signature of the length required by the selected algorithm.
+fn signature_of(segment: &str, alg: Alg) -> Option<SecureVec> {
+    decode(segment).filter(|signature| {
+        !signature.is_empty() && alg.signature_len().is_none_or(|len| signature.len() == len)
+    })
+}
+
+/// The members of one JSON object as their original raw tokens, in document order, duplicates kept. Read with
+/// [`sonic_rs::from_slice_borrowed_native`], so the whole document is validated as a native DOM parse would
+/// validate it, and no DOM is built.
+pub(crate) struct Members<'a> {
+    entries: Vec<(&'a str, BorrowedRaw<'a>)>,
+}
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = Members<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = Vec::new();
+                while let Some(name) = map.next_key::<&'de str>()? {
+                    entries.push((name, map.next_value::<BorrowedRaw<'de>>()?));
+                }
+                Ok(Members { entries })
+            }
+        }
+        decoder.deserialize_map(Entries)
+    }
+}
+
+impl<'a> Members<'a> {
+    /// The number of members, duplicates counted.
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The raw value of the first member named `name`.
+    pub(crate) fn get(&self, name: &str) -> Option<BorrowedRaw<'a>> {
+        self.entries
+            .iter()
+            .find(|(member, _)| *member == name)
+            .map(|(_, raw)| *raw)
+    }
+
+    /// Whether no member name repeats.
+    pub(crate) fn unique(&self) -> bool {
+        let mut names: Vec<&str> = self.entries.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names.windows(2).all(|pair| pair[0] != pair[1])
+    }
+
+    /// Whether some member named `name` is the string `want`.
+    pub(crate) fn any_text_is(&self, name: &str, want: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(member, raw)| *member == name && text_of(*raw).is_some_and(|text| text == want))
+    }
+
+    /// The string member named `name`.
+    pub(crate) fn text(&self, name: &str) -> Option<Cow<'a, str>> {
+        self.get(name).and_then(text_of)
+    }
+
+    /// Whether the member named `name`, when present, is the boolean `true`.
+    pub(crate) fn absent_or_true(&self, name: &str) -> bool {
+        self.get(name)
+            .is_none_or(|raw| raw.kind() == JsonType::Boolean && raw.as_json() == "true")
+    }
+}
+
+/// The decoded text of a raw JSON string token: borrowed when it holds no escape.
+pub(crate) fn text_of(raw: BorrowedRaw<'_>) -> Option<Cow<'_, str>> {
+    if raw.kind() != JsonType::String {
+        return None;
+    }
+    let json = raw.as_json();
+    let content = json.strip_prefix('"')?.strip_suffix('"')?;
+    if !content.contains('\\') {
+        return Some(Cow::Borrowed(content));
+    }
+    let mut arena = SecureVec::zeroed(json.len());
+    let text = sonic_rs::from_slice_borrowed::<&str>(json.as_bytes(), &mut arena).ok()?;
+    Some(Cow::Owned(text.to_owned()))
+}
+
+/// A raw JSON number token as a `u64`, as a native DOM number answers `as_u64`.
+pub(crate) fn u64_of(raw: BorrowedRaw<'_>) -> Option<u64> {
+    if raw.kind() != JsonType::Number {
+        return None;
+    }
+    sonic_rs::from_str::<Number>(raw.as_json()).ok()?.as_u64()
+}
+
+/// The three segments of a compact JWS, not yet decoded.
+pub(crate) struct Compact<'t> {
+    /// `<header>.<payload>` as presented: the bytes the signature covers.
+    pub signing_input: &'t str,
+    header: &'t str,
+    payload: &'t str,
+    signature: &'t str,
+}
+
+impl<'t> Compact<'t> {
+    /// Split `text` into exactly three dot-separated segments, the first two nonempty.
+    pub(crate) fn split(text: &'t str) -> Option<Compact<'t>> {
+        let mut parts = text.split('.');
+        let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() || header.is_empty() || payload.is_empty() {
+            return None;
+        }
+        Some(Compact {
+            signing_input: &text[..header.len() + 1 + payload.len()],
+            header,
+            payload,
+            signature,
+        })
+    }
+
+    /// The decoded header and payload, in guarded memory.
+    pub(crate) fn decode(&self) -> Option<Claims> {
+        let header = decode(self.header)?;
+        let payload = decode(self.payload)?;
+        Some(Claims {
+            header_arena: SecureVec::zeroed(header.len()),
+            payload_arena: SecureVec::zeroed(payload.len()),
+            header,
+            payload,
+        })
+    }
+
+    /// A nonempty decoded signature of the length required by the selected algorithm.
+    pub(crate) fn signature_for(&self, alg: Alg) -> Option<SecureVec> {
+        signature_of(self.signature, alg)
+    }
+}
+
+/// A JWS's decoded header and payload, and the arenas their escaped strings decode into.
+pub(crate) struct Claims {
+    header: SecureVec,
+    payload: SecureVec,
+    header_arena: SecureVec,
+    payload_arena: SecureVec,
+}
+
+impl Claims {
+    /// The members of the header and of the payload, both of which must be JSON objects.
+    pub(crate) fn read(&mut self) -> Option<(Members<'_>, Members<'_>)> {
+        let Claims {
+            header,
+            payload,
+            header_arena,
+            payload_arena,
+        } = self;
+        let header =
+            sonic_rs::from_slice_borrowed_native::<Members<'_>>(&header[..], &mut header_arena[..])
+                .ok()?;
+        let payload = sonic_rs::from_slice_borrowed_native::<Members<'_>>(
+            &payload[..],
+            &mut payload_arena[..],
+        )
+        .ok()?;
+        Some((header, payload))
+    }
+}
+
 /// A compact JWS with decoded claims and a borrowed signature segment.
 pub(crate) struct Jws<'t> {
     /// `<header>.<payload>` as presented: the bytes the signature covers.
@@ -461,6 +659,8 @@ impl<'t> Jws<'t> {
         if parts.next().is_some() || header.is_empty() || payload.is_empty() {
             return None;
         }
+        #[cfg(test)]
+        dom_work::bump(2);
         let header_value: Value = sonic_rs::from_slice(&decode(header)?).ok()?;
         let payload_value: Value = sonic_rs::from_slice(&decode(payload)?).ok()?;
         if !header_value.is_object() || !payload_value.is_object() {
@@ -474,6 +674,7 @@ impl<'t> Jws<'t> {
         })
     }
 
+    #[cfg(test)]
     /// Every `iss` is inspected before routing a credential, including one in an ambiguous claim set.
     pub(crate) fn names_issuer(&self, issuer: &str) -> bool {
         self.payload.as_object().is_some_and(|claims| {
@@ -512,8 +713,6 @@ impl<'t> Jws<'t> {
 
     /// A nonempty decoded signature of the length required by the selected algorithm.
     pub(crate) fn signature_for(&self, alg: Alg) -> Option<SecureVec> {
-        decode(self.signature).filter(|signature| {
-            !signature.is_empty() && alg.signature_len().is_none_or(|len| signature.len() == len)
-        })
+        signature_of(self.signature, alg)
     }
 }
