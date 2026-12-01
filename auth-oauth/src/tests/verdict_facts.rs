@@ -1073,3 +1073,24 @@ fn an_audience_is_stated_up_to_512_bytes_and_none_beyond() {
         assert_eq!(live.audience.as_deref(), want, "{len}");
     }
 }
+
+#[test]
+fn unescaped_claim_text_borrows_its_original_json_bytes() {
+    let json = br#""the-subject""#;
+    let mut arena = SecureVec::zeroed(json.len());
+    let raw = sonic_rs::from_slice_borrowed_native::<sonic_rs::BorrowedRaw<'_>>(json, &mut arena)
+        .unwrap();
+    let text = crate::jwks::text_of(raw).unwrap();
+    assert_eq!(text, "the-subject");
+    assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
+    let start = json.as_ptr() as usize;
+    let at = text.as_ptr() as usize;
+    assert!(at >= start && at + text.len() <= start + json.len());
+
+    let escaped = br#""the\u002dsubject""#;
+    let mut arena = SecureVec::zeroed(escaped.len());
+    let raw =
+        sonic_rs::from_slice_borrowed_native::<sonic_rs::BorrowedRaw<'_>>(escaped, &mut arena)
+            .unwrap();
+    assert_eq!(crate::jwks::text_of(raw).as_deref(), Some("the-subject"));
+}
