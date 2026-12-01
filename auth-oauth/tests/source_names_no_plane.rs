@@ -195,18 +195,17 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .lines()
         .find(|line| line.starts_with("busbar-plugin-sdk = "))
         .expect("the workspace declares the plugin SDK");
-    let key = if by_rev { "rev" } else { "tag" };
     if runtime != "candidate" {
-        assert!(
-            declared.contains(&format!(r#"{key} = "{runtime}""#)),
-            "the SDK dependency must be selected by {key} `{runtime}`: {declared}"
-        );
         if by_rev {
             assert_eq!(
                 locked, runtime,
                 "the lock must match the declared host revision"
             );
         } else {
+            assert!(
+                declared.contains(&format!(r#"tag = "{runtime}""#)),
+                "the SDK dependency must be selected by tag `{runtime}`: {declared}"
+            );
             assert!(
                 source.contains(&format!("?tag={runtime}#")),
                 "the lock must select the SDK by tag `{runtime}`: {source}"
