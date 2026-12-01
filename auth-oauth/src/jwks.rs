@@ -11,10 +11,8 @@
 
 use std::collections::BTreeSet;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use busbar_plugin_abi::host::{Key, Sig};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::{Key, Sig};
+use busbar_plugin_sdk::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 /// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).
@@ -149,9 +147,9 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
     if !is_b64url(text) {
         return Err("a key member is not base64url");
     }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(text)
-        .map_err(|_| "a key member is not base64url")?;
+    let bytes = busbar_plugin_sdk::codec::base64url_decode(text.as_bytes())
+        .ok_or("a key member is not base64url")?
+        .into_vec();
     Ok((text, bytes))
 }
 
@@ -436,10 +434,11 @@ fn is_public_encryption_key(entry: &Value) -> bool {
 
 /// Decode a compact JWS segment directly into guarded memory.
 fn decode(part: &str) -> Option<SecureVec> {
-    let mut buf = SecureVec::zeroed(base64::decoded_len_estimate(part.len()));
-    let len = URL_SAFE_NO_PAD.decode_slice(part, &mut buf).ok()?;
-    buf.truncate(len);
-    Some(buf)
+    // JWS segments are unpadded (RFC 7515 section 2); the sdk codec also reads a padded one, so refuse padding here.
+    if part.contains('=') {
+        return None;
+    }
+    busbar_plugin_sdk::codec::base64url_decode(part.as_bytes())
 }
 
 /// A compact JWS with decoded claims and a borrowed signature segment.

@@ -27,10 +27,9 @@ use std::io::{self, Write};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::records::{Full, Records, Writer};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::{Deny, LoginRecord, Step};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
@@ -197,8 +196,13 @@ pub(crate) enum LoginIn {
 }
 
 impl LoginIn {
-    /// The L_* records of `step`. A step other than BEGIN and COMPLETE (a credential login) is not served.
-    pub(crate) fn parse(step: u32, bytes: &[u8]) -> Result<LoginIn, Fail> {
+    /// The login records of `step`, walked in order: a framing fault or a text record that is not UTF-8 refuses
+    /// R_INVALID where the walk meets it, a record sent twice counts as the last one, a record this plugin does
+    /// not read is skipped unjudged. Only then is a step other than BEGIN and COMPLETE (a credential login) refused.
+    pub(crate) fn parse<'a>(
+        step: Step,
+        records: impl IntoIterator<Item = LoginRecord<'a>>,
+    ) -> Result<LoginIn, Fail> {
         let mut begin = Begin {
             connect: false,
             redirect_uri: None,
@@ -211,40 +215,42 @@ impl LoginIn {
             state: None,
             redirect_uri: None,
         };
-        let text = |rec: &busbar_plugin_abi::records::Rec<'_>| -> Result<String, Fail> {
-            Ok(rec.text()?.to_owned())
-        };
-        for rec in Records::new(bytes) {
-            let rec = rec?;
-            match rec.tag {
-                atag::L_CONNECT => {
+        for rec in records {
+            match rec {
+                LoginRecord::Malformed => return Err(Fail::refused(refused::R_INVALID)),
+                LoginRecord::Connect(_) => {
                     begin.connect = true;
                     complete.connect = true;
                 }
-                atag::L_REDIRECT_URI => {
-                    let uri = text(&rec)?;
+                LoginRecord::RedirectUri(body) => {
+                    let uri = text(body)?.to_owned();
                     complete.redirect_uri = Some(uri.clone());
                     begin.redirect_uri = Some(uri);
                 }
-                atag::L_STATE_KEY => begin.state_key = Some(text(&rec)?),
-                atag::L_SCOPE => begin.scope = Some(text(&rec)?),
-                atag::L_CALLBACK_QUERY => {
-                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()));
+                LoginRecord::StateKey(body) => begin.state_key = Some(text(body)?.to_owned()),
+                LoginRecord::Scope(body) => begin.scope = Some(text(body)?.to_owned()),
+                LoginRecord::CallbackQuery(body) => {
+                    complete.callback_query = Some(SecureVec::from(text(body)?.as_bytes()));
                 }
-                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
-                // Any other item falls here: this plugin mints its own PKCE pair.
+                LoginRecord::State(body) => complete.state = Some(SecureVec::from(body)),
+                // Any other record falls here: this plugin mints its own PKCE pair.
                 _ => {}
             }
         }
         match step {
-            kind::LOGIN_BEGIN => Ok(LoginIn::Begin(begin)),
-            kind::LOGIN_COMPLETE => Ok(LoginIn::Complete(complete)),
-            _ => Err(Fail::refused_because(
+            Step::Begin => Ok(LoginIn::Begin(begin)),
+            Step::Complete => Ok(LoginIn::Complete(complete)),
+            Step::Credential | Step::Other(_) => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
             )),
         }
     }
+}
+
+/// A text login record's body, refused R_INVALID when it is not UTF-8.
+fn text(body: &[u8]) -> Result<&str, Fail> {
+    core::str::from_utf8(body).map_err(|_| Fail::refused(refused::R_INVALID))
 }
 
 /// What `login` answers.
@@ -253,18 +259,6 @@ pub(crate) enum LoginAnswer {
     Redirect { url: String, state: SecureVec },
     /// COMPLETE: the caller's grant.
     Grant(SecureVec),
-}
-
-impl LoginAnswer {
-    pub(crate) fn write(&self, w: &mut impl Writer) -> Result<(), Full> {
-        match self {
-            LoginAnswer::Redirect { url, state } => {
-                w.put_text(atag::REDIRECT, url)?;
-                w.put(atag::STATE, state)
-            }
-            LoginAnswer::Grant(grant) => w.put(atag::GRANT, grant),
-        }
-    }
 }
 
 /// One login step of a `caller-connection` instance.
@@ -291,7 +285,7 @@ fn missing(what: &'static str) -> Fail {
 }
 
 fn security(what: &'static str) -> Fail {
-    Fail::refused_because(kind::SECURITY_CHECK, what)
+    Deny::SecurityCheck.because(what)
 }
 
 fn internal(what: &'static str) -> Fail {
@@ -312,7 +306,9 @@ fn new_verifier<I: Io>(io: &I) -> Result<SecureVec, Fail> {
 
 /// The S256 code_challenge of `verifier` (RFC 7636 section 4.2): base64url-no-pad of SHA-256, hashed by the host.
 fn challenge_of<I: Io>(io: &I, verifier: &[u8]) -> Result<String, Fail> {
-    Ok(URL_SAFE_NO_PAD.encode(io.sha256(verifier)?))
+    Ok(busbar_plugin_sdk::codec::base64url_encode(
+        &io.sha256(verifier)?,
+    ))
 }
 
 fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {

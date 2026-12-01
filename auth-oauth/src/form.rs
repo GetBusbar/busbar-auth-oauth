@@ -6,7 +6,7 @@
 //! start another. The body is built in a zeroized buffer: it carries client secrets, assertions, subject and
 //! refresh tokens and PKCE verifiers.
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 /// Everything but RFC 3986 `unreserved` (ALPHA / DIGIT / `-` / `.` / `_` / `~`) is encoded.
@@ -99,11 +99,8 @@ pub(crate) fn query_issuer(query: &str) -> Result<Option<SecureVec>, &'static st
         if value.is_some() {
             return Err("the authorization response repeats its issuer");
         }
-        // The decoder leaves malformed percent escapes untouched. A stated issuer must decode strictly.
-        let valid_escapes = encoded.split('%').skip(1).all(|tail| {
-            matches!(tail.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
-        });
-        if !valid_escapes {
+        // The lossy decoder leaves malformed percent escapes untouched. A stated issuer must decode strictly.
+        if busbar_plugin_sdk::codec::percent_decode(encoded.as_bytes(), true).is_none() {
             return Err("the authorization response has an unreadable issuer");
         }
         value = Some(
@@ -116,16 +113,7 @@ pub(crate) fn query_issuer(query: &str) -> Result<Option<SecureVec>, &'static st
 }
 
 pub(crate) fn decode(text: &str) -> Option<SecureVec> {
-    let mut spaced = SecureVec::new();
-    for byte in text.bytes() {
-        spaced
-            .push(if byte == b'+' { b' ' } else { byte })
-            .expect("query allocation");
-    }
-    let mut decoded = SecureVec::new();
-    for byte in percent_encoding::percent_decode(&spaced) {
-        decoded.push(byte).expect("query allocation");
-    }
+    let decoded = busbar_plugin_sdk::codec::percent_decode_lossy(text.as_bytes(), true);
     std::str::from_utf8(&decoded).ok()?;
     Some(decoded)
 }

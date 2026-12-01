@@ -16,12 +16,17 @@ workspace = true
 # sibling `busbar-auth-oauth-plugin` cdylib, which exports the same `PLUGIN` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY (MIN-3 closure, IF §15 rule 1a): busbar-plugin-abi is the one busbar dependency; the rest is what
-# the plugin needs to do its job: the RFC 7523 assertion's base64url and its PEM key's DER (`base64`; the host signs
-# it), the config, token responses and grants (`serde` + `sonic-rs`, AGREED 223), the form and URL encoding
+# DEPENDENCY POLICY (MIN-3 closure, IF §15 rule 1a): busbar-plugin-sdk is the one busbar dependency; the rest is what
+# the plugin needs to do its job: the RFC 7523 assertion's base64url and its PEM key's DER (`base64`: encoded straight into guarded memory, which the sdk's `codec` does not offer; the host signs
+# it), the sdk's `codec` and `date` features for the rest, the config, token responses and grants (`serde` + `sonic-rs`, AGREED 223), the form and URL encoding
 # (`percent-encoding`), and endpoint parsing (`url`). Outbound secret credentials, tokens, and grants use the ABI's guarded byte owner.
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["codec", "date"] }
 base64 = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }
@@ -30,8 +35,6 @@ url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.
-busbar-plugin-test = { workspace = true }
 # TESTS ONLY (fleet/deps.toml [plugin-deps.aws-lc-rs], PM ruling 2026-11-17): the jwt-bearer end-to-end mint test
 # generates its RSA service-account key at test time, signs with it as the host does and verifies the assertion at
 # the mock token endpoint. Never in the shipped image: the plugin signs only through `Host::sign`.
