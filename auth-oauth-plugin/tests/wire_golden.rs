@@ -91,8 +91,65 @@ fn server(secret: &'static [u8]) -> impl FnMut(&[u8]) -> Vec<u8> {
     }
 }
 
-fn down(_: &[u8]) -> Vec<u8> {
-    need_res(op::FETCH, need_status::DENIED, 0, b"", &[])
+/// The provider is down: the secret store answers (`id:sec`), every FETCH is UNAVAILABLE, so a mint is reached and fails.
+fn down(need: &[u8]) -> Vec<u8> {
+    if has(need, b"https://") {
+        need_res(op::FETCH, need_status::UNAVAILABLE, 0, b"", &[])
+    } else {
+        need_res(op::SECRET, 0, 0, b"id:sec", &[])
+    }
+}
+
+/// The secret store answers (`id:sec`) but egress refuses every FETCH.
+fn fetch_denied(need: &[u8]) -> Vec<u8> {
+    if has(need, b"https://") {
+        need_res(op::FETCH, need_status::DENIED, 0, b"", &[])
+    } else {
+        need_res(op::SECRET, 0, 0, b"id:sec", &[])
+    }
+}
+
+/// The token endpoint answers `status` with a Retry-After header; the secret store answers (`id:sec`).
+fn token_error(status: u64) -> impl FnMut(&[u8]) -> Vec<u8> {
+    move |need| {
+        if has(need, b"https://") {
+            need_res(
+                op::FETCH,
+                0,
+                status,
+                br#"{"error":"temporarily_unavailable"}"#,
+                &[
+                    ("content-type", &b"application/json"[..]),
+                    ("retry-after", &b"7"[..]),
+                ],
+            )
+        } else {
+            need_res(op::SECRET, 0, 0, b"id:sec", &[])
+        }
+    }
+}
+
+/// An authorization server whose key set gains kid "zz" after its first fetch (a key rotation): the first JWKS
+/// answers k1 only, every later one k1 and zz.
+fn rotating() -> impl FnMut(&[u8]) -> Vec<u8> {
+    let mut fetched = 0;
+    move |need| {
+        if has(need, b"https://") && has(need, b"/jwks") {
+            fetched += 1;
+            if fetched == 1 {
+                json(200, &keys())
+            } else {
+                json(
+                    200,
+                    &format!(
+                        r#"{{"keys":[{{"kty":"RSA","use":"sig","alg":"RS256","kid":"k1","n":"{MODULUS}","e":"AQAB"}},{{"kty":"RSA","use":"sig","alg":"RS256","kid":"zz","n":"{MODULUS}","e":"AQAB"}}]}}"#
+                    ),
+                )
+            }
+        } else {
+            need_res(op::FETCH, 0, 404, b"", &[])
+        }
+    }
 }
 
 fn records(fill: &[(u16, &[u8])]) -> Reply {
@@ -132,8 +189,12 @@ fn verify<'a>(headers: &'a [(&'a str, &'a [u8])]) -> AuthCall<'a> {
 }
 
 fn access(header: &str, iss: &str, exp: u64, extra: &str) -> Vec<u8> {
+    access_aud(header, iss, "https://rs.example/api", exp, extra)
+}
+
+fn access_aud(header: &str, iss: &str, aud: &str, exp: u64, extra: &str) -> Vec<u8> {
     let claims = format!(
-        r#"{{"iss":"{iss}","sub":"user-1","aud":"https://rs.example/api","exp":{exp},"iat":1799999000,"jti":"j1","client_id":"cid","scope":"read write"{extra}}}"#
+        r#"{{"iss":"{iss}","sub":"user-1","aud":"{aud}","exp":{exp},"iat":1799999000,"jti":"j1","client_id":"cid","scope":"read write"{extra}}}"#
     );
     format!("Bearer {}", jwt(header, &claims)).into_bytes()
 }
@@ -166,6 +227,14 @@ fn the_wire_is_the_recorded_golden() {
     let h_junk = [("authorization", &b"Bearer not-a-jwt"[..])];
     let h_other = [("authorization", &other[..])];
     let h_expired = [("authorization", &expired[..])];
+    let wrong_aud = access_aud(
+        rs,
+        ISSUER,
+        "https://elsewhere.example/api",
+        1_900_000_000,
+        "",
+    );
+    let h_aud = [("authorization", &wrong_aud[..])];
     let h_stale = [("authorization", &stale[..])];
     let h_plain = [("authorization", &plain[..])];
     let h_forged = [("authorization", &forged[..])];
@@ -206,6 +275,19 @@ fn the_wire_is_the_recorded_golden() {
         server(b"id:sec"),
     );
     wire += &golden::auth(plugin, CLIENT, &[outbound(None, None, 30)], down);
+    wire += &golden::auth(plugin, CLIENT, &[outbound(None, None, 30)], fetch_denied);
+    wire += &golden::auth(
+        plugin,
+        CLIENT,
+        &[outbound(None, None, 30)],
+        token_error(429),
+    );
+    wire += &golden::auth(
+        plugin,
+        CLIENT,
+        &[outbound(None, None, 30)],
+        token_error(503),
+    );
     wire += &golden::auth(plugin, CLIENT, &[outbound(None, None, 30)], |_| {
         need_res(op::SECRET, need_status::DENIED, 0, b"", &[])
     });
@@ -227,6 +309,23 @@ fn the_wire_is_the_recorded_golden() {
         &[outbound(None, None, 30)],
         server(b"not a service account"),
     );
+
+    // The key set rotates: KEYS_STALE, refresh (still without kid zz), KEYS_STALE, refresh (now with it), verified.
+    wire += &golden::auth(
+        plugin,
+        VERIFIER,
+        &[
+            verify(&g),
+            AuthCall::Refresh,
+            verify(&h_stale),
+            AuthCall::Refresh,
+            verify(&h_stale),
+            verify(&g),
+        ],
+        rotating(),
+    );
+    // A token whose audience is not the resource: the audience is stated as a fact, never judged.
+    wire += &golden::auth(plugin, VERIFIER, &[verify(&g), verify(&h_aud)], server(b""));
 
     // The caller connection: a login, its callback in each outcome, and an outbound over a held grant.
     let begin = records(&[
@@ -290,6 +389,16 @@ fn the_wire_is_the_recorded_golden() {
             AuthCall::Refresh,
         ],
         server(b""),
+    );
+    // The login completes while the token endpoint is unreachable.
+    wire += &golden::auth(
+        plugin,
+        CONNECTION,
+        &[AuthCall::Login(
+            aw::LOGIN_COMPLETE,
+            complete(b"code=abc&state=state-key", STATE),
+        )],
+        down,
     );
     // Refused settings, and an older shape.
     for bad in [&br#"{}"#[..], br#"{"style":"nope"}"#, br#"{"verify":{"issuer":"x"}}"#, br#"not json"#, br#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"},"style":null,"settings":null,"credential":null}"#] {
