@@ -4,6 +4,7 @@
 //! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
 //! image (describe, check, open of each instance kind, every verify, login, outbound and refresh, with their NEED
 //! steps) was recorded from baseline pipeline 67332, job 282294, against engine-green 64b59aaf after the typed port.
+//! Runner continuation framing was removed and bytes reconfirmed against pipeline 68297, job 286525.
 //! The image must answer exactly that transcript; it is a regression record, not a byte match to 1.5.5.
 //! A changed byte fails here with the transcript.
 
