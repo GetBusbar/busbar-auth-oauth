@@ -24,15 +24,13 @@
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt, Key, Sig};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::{Deny, Header, Identity, Request as Sent, Sink};
 use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Full};
-use sonic_rs::{BorrowedRaw, JsonType};
+use sonic_rs::{BorrowedRaw, JsonType, JsonValueTrait};
 #[cfg(test)]
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, Value};
 
 use crate::config::AccessCfg;
 use crate::io::KeysIo;
@@ -840,6 +838,8 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 #[cfg(test)]
 mod oracle {
     use std::borrow::Cow;
+
+    use sonic_rs::JsonValueTrait;
 
     use busbar_plugin_sdk::fail::{failed, Fail};
     use busbar_plugin_sdk::typed::auth::Deny;

@@ -12,8 +12,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use busbar_plugin_sdk::host::{Key, Sig};
 use busbar_plugin_sdk::secure::SecureVec;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
