@@ -1,0 +1,297 @@
+format = "busbar.conformance.cases/1"
+kind = "auth"
+
+# R131: no unsafe or raw back door in any test-reachable file of the repository (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
+[image]
+former_names = ["oauth"]
+
+# The admitted describe states no retired item (admission refuses one), the error list is the documented catalog
+# (docs/diagnostics.json: errors 1, 2, 3) and the endpoint positions are the fixed list: the token and key-set URLs core may
+# dial are FETCH positions (purpose 1) and the authorization endpoint is a BROWSER_REDIRECT position (purpose 2).
+# (The runner checks each item is present; that no other D_ENDPOINT_PATH item is stated stays a unit-test gap, see the MR list.)
+[describe]
+name = "busbar-auth-oauth"
+
+[[describe.items]]
+tag = 76
+body = { hex = "010002000300" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f73657474696e67732f746f6b656e5f75726c" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f73657474696e67732f746f6b656e5f757269" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f73657474696e67732f746f6b656e5f656e64706f696e74" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "01000000 00000000 2f7665726966792f6a776b735f75726c" }
+
+[[describe.items]]
+tag = 79
+body = { hex = "02000000 00000000 2f73657474696e67732f617574686f72697a6174696f6e5f656e64706f696e74" }
+
+[[auth]]
+name = "the client-credentials image"
+settings = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}'
+[auth.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[auth]]
+name = "the caller-connection image"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}'
+
+[[migrate]]
+name = "a legacy provider key the style does not read is dropped and handed back"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read","subject":"x","token_uri":"https://old.example/t"}}'
+expect = { settled = { config = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}' } }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "an absent settings object is filled in"
+bag = '{"style":"jwt-bearer","credential":{"env":"SA_KEY"}}'
+expect = { settled = { config = '{"style":"jwt-bearer","credential":{"env":"SA_KEY"},"settings":{}}' } }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = '{"type":"service_account","client_email":"sa@p.iam","private_key":"-----BEGIN PRIVATE KEY-----\nS0VZLUJZVEVT\n-----END PRIVATE KEY-----\n"}' }]
+
+[[migrate]]
+name = "the canonical client bag is current"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"OAUTH_CLIENT"},"settings":{"token_url":"https://idp.example/token","scope":"read"}}'
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "the canonical connection bag is current"
+bag = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a"]}}'
+expect = { settled = {} }
+
+[[migrate]]
+name = "refused: flat 1.x settings name no style"
+bag = '{"token_url":"https://idp.example/token"}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: an unknown style is not defaulted"
+bag = '{"style":"basic","settings":{}}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: a connection with a credential"
+bag = '{"style":"caller-connection","credential":{"env":"X"},"settings":{}}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: a key the style does not read"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/t","resource":"r"}}'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[migrate]]
+name = "refused: a null bag"
+bag = 'null'
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+# LEGACY-KEYFILE-MARKER: core marks a 1.5.5 jwt-bearer credential; the plugin classifies the slot only when marked.
+[[migrate]]
+name = "a marked credential that resolves to an inline key is not converted"
+bag = '{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{}}'
+legacy = ["/credential"]
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = { hex = "20 0d 0a 7b2274797065223a22736572766963655f6163636f756e74222c22636c69656e745f656d61696c223a22736140702e69616d222c22707269766174655f6b6579223a222d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d5c6e5330565a4c554a5a564556545c6e2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d5c6e227d" } }]
+
+[[migrate]]
+name = "a marked empty credential is refused"
+bag = '{"style":"jwt-bearer","credential":{"env":"SA_PATH"},"settings":{}}'
+legacy = ["/credential"]
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "" }]
+
+[[migrate]]
+name = "a marker on a style with no 1.5.5 key file is refused"
+bag = '{"style":"oauth-client-credentials","credential":{"env":"X"},"settings":{"token_url":"https://idp.example/token"}}'
+legacy = ["/credential"]
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "/abs/key.json" }]
+
+# ---- open: settings the plugin accepts and refuses ----
+
+# ---- open: a credential no mint could use is refused at open ----
+
+[[open]]
+name = "a client-credentials binding opens"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "ok"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+[[open]]
+name = "a client credential without a colon is refused"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "config"
+code = "R_CONFIG"
+text = "client_id:client_secret"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "no-colon-SECRET-MARK" }]
+
+[[open]]
+name = "a client credential with an empty id is refused"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "config"
+code = "R_CONFIG"
+text = "client_id:client_secret"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = ":SECRET-MARK" }]
+
+[[open]]
+name = "a client credential with an empty secret is refused"
+settings = { style = "oauth-client-credentials", credential = { env = "OAUTH_CLIENT" }, settings = { token_url = "https://idp.example/token", scope = "read" } }
+expect = "config"
+code = "R_CONFIG"
+text = "client_id:client_secret"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "SECRET-MARK:" }]
+
+[[open]]
+name = "a service account whose key does not base64-decode is refused"
+settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
+expect = "config"
+code = "R_CONFIG"
+text = "private_key does not base64-decode"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = '{"client_email":"a@b","private_key":"SECRET-MARK"}' }]
+
+[[open]]
+name = "a service account naming no client_email is refused"
+settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
+expect = "config"
+code = "R_CONFIG"
+text = "names no client_email"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = '{"client_email":"","private_key":"AAEC"}' }]
+
+[[open]]
+name = "a jwt-bearer credential that is not a service-account key is refused"
+settings = { style = "jwt-bearer", credential = { env = "SA_KEY" }, settings = {} }
+expect = "config"
+code = "R_CONFIG"
+text = "not a service-account key"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "client-id:SECRET-MARK" }]
+
+
+# ---- check: each FETCH URL and its egress class (was check_declares_each_fetch_url_and_its_egress_class); CHECK performs no FETCH ----
+
+[[open]]
+name = "check declares the client token url and its egress class"
+settings = '{"style":"oauth-client-credentials","credential":{"env":"CLIENT"},"settings":{"token_url":"https://idp.example/token"}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://idp.example/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the exchange token url and its egress class"
+settings = '{"style":"token-exchange","credential":{"env":"SUBJECT"},"settings":{"token_url":"https://sts.example/token","resource":"https://api.example"}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://sts.example/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the connection token url and its egress class"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://as.example/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the jwt-bearer google token url and its egress class"
+settings = '{"style":"jwt-bearer","credential":{"env":"SERVICE_ACCOUNT"},"settings":{}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://oauth2.googleapis.com/token", flags = 0x10001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+[[open]]
+name = "check declares the verifier key-set url (open web) and its egress class"
+settings = '{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://as.example/jwks", flags = 0x30001 }] }
+[open.needs]
+secrets = [{ pointer = "/credential", value = "not read by check" }]
+
+# ---- the verifier requests the JWKS media type (was the_verifier_requests_the_jwks_media_type_at_fetch) ----
+[[open]]
+name = "the verifier asks for the JWKS media type and an identity encoding"
+settings = '{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}'
+expect = "ok"
+observe = { fetches = [{ method = "GET", url = "https://as.example/jwks", headers = [["accept", "application/jwk-set+json, application/json"], ["accept-encoding", "identity"]] }] }
+[open.needs]
+fetch = [{ method = "GET", url = "https://as.example/jwks", status = 200, body = '{"keys":[]}' }]
+
+# ---- the connection login: BEGIN redirects, COMPLETE decodes the grant (was the_host_decodes_the_redirect_and_grant_for_a_connection) ----
+[[login]]
+name = "the host decodes the redirect and the grant for a connection"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"]}}'
+observe = { seen = [{ op = "fetch", dest = "https://as.example/token" }] }
+[login.needs]
+fetch = [{ method = "POST", url = "https://as.example/token", status = 200, body = '{"access_token":"access","refresh_token":"refresh","expires_in":3600,"scope":"a b"}' }]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
+expect = { redirect = { prefix = "https://as.example/authorize?", query = [["state", "test-state"]] } }
+
+[[login.steps]]
+complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
+expect = "grant"
+
+# ---- a cancelled token exchange: the request the plugin made (was the_configured_token_response_limit_reaches_fetch; max_body is not observable) ----
+[[login]]
+name = "a cancelled token exchange made the one token POST"
+settings = '{"style":"caller-connection","settings":{"issuer":"https://as.example","resource":"https://rs.example","client_id":"cid","redirect_uri":"https://busbar.example/cb","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token","scopes":["a","b"],"max_response_bytes":4096}}'
+observe = { fetches = [{ method = "POST", url = "https://as.example/token" }] }
+[login.needs]
+park = { method = "POST", url = "https://as.example/token" }
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "test-state", nonce = "test-nonce", connect = "docs" }
+expect = { redirect = { present = ["state"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=test-code&state=test-state", redirect_uri = "https://busbar.example/cb", nonce = "test-nonce", connect = "docs" }
+expect = "cancelled"

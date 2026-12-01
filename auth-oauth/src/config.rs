@@ -15,9 +15,9 @@
 //! server issues (RFC 9068), sender-constrained ones (RFC 9449) included. It names no style, credential or
 //! settings. [`Instance`] is either.
 
-use busbar_plugin_abi::auth::{STYLE_CALLER, STYLE_SCOPE};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::need::SecretHandle;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::need::SecretHandle;
+use busbar_plugin_sdk::typed::auth::Style as Consumes;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -65,26 +65,13 @@ impl Style {
         Style::ALL.into_iter().find(|s| s.word() == word)
     }
 
-    /// What the style consumes (`STYLE_*`), 0 for none.
-    const fn flags(self) -> u64 {
+    /// What the style consumes (D_STYLE_FLAGS), None for nothing (absent = 0).
+    pub(crate) const fn flags(self) -> Option<Consumes> {
         match self {
-            Style::TokenExchange => STYLE_SCOPE,
-            Style::Connection => STYLE_CALLER,
-            Style::JwtBearer | Style::ClientCredentials => 0,
+            Style::TokenExchange => Some(Consumes::SCOPE),
+            Style::Connection => Some(Consumes::CALLER),
+            Style::JwtBearer | Style::ClientCredentials => None,
         }
-    }
-
-    /// The D_STYLE_FLAGS body for this style: a `MaskRec` (one little-endian u64) then the style word. None when
-    /// the style consumes nothing (absent = 0).
-    pub(crate) fn flags_item(self) -> Option<Vec<u8>> {
-        let mask = self.flags();
-        if mask == 0 {
-            return None;
-        }
-        let mut body = Vec::with_capacity(8 + self.word().len());
-        body.extend_from_slice(&mask.to_le_bytes());
-        body.extend_from_slice(self.word().as_bytes());
-        Some(body)
     }
 
     /// The JSON Schema of this style's binding `settings` (D_STYLE_SCHEMA): the keys the style reads, plus the 1.5.5
@@ -351,7 +338,7 @@ impl Instance {
     /// ([`Binding::endpoints`], the class of a dial to an upstream data source) and a verifier's key set (a public
     /// document of the authorization server, the open-web class).
     pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
-        use busbar_plugin_abi::need::egress;
+        use busbar_plugin_sdk::need::egress;
         match self {
             Instance::Outbound(binding) => binding
                 .endpoints()

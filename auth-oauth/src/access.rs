@@ -24,13 +24,9 @@
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use busbar_plugin_abi::auth::{self as kind, tag as atag, AuthReq, ReplayRec};
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
-use busbar_plugin_abi::records::{tag, Full, Writer};
-use busbar_plugin_abi::types::Pair;
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt, Key, Sig};
+use busbar_plugin_sdk::typed::auth::{Deny, Header, Identity, Request as Sent, Sink};
+use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Full};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::config::AccessCfg;
@@ -48,7 +44,7 @@ pub(crate) const CLOCK_SKEW_S: u64 = 60;
 pub(crate) const MAX_PROOF_BYTES: usize = 4_096;
 /// The longest proof `jti` accepted (oauth-as `dpop::MAX_JTI_BYTES`).
 pub(crate) const MAX_JTI_BYTES: usize = 128;
-/// The longest VF_AUDIENCE text (busbar-plugin-abi auth `VF_AUDIENCE`: at most 512 bytes).
+/// The longest VF_AUDIENCE text (busbar-plugin-sdk auth `VF_AUDIENCE`: at most 512 bytes).
 const VF_AUDIENCE_MAX: usize = 512;
 
 /// The request line a token arrives on, and the proof's (lowercase).
@@ -70,7 +66,7 @@ pub(crate) trait Crypto {
 }
 
 /// The production crypto: the host's.
-pub(crate) struct HostCrypto<'h>(pub &'h Host);
+pub(crate) struct HostCrypto<'h>(pub Ctx<'h>);
 
 impl Crypto for HostCrypto<'_> {
     fn verify(
@@ -80,12 +76,14 @@ impl Crypto for HostCrypto<'_> {
         msg: &[u8],
         signature: &[u8],
     ) -> Result<bool, CryptoErr> {
-        self.0.verify(sig, key, msg, signature)
+        self.0.services().verify(sig, key, msg, signature)
     }
 
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
         let mut digest = Digest::empty();
-        self.0.digest_into(Hash::Sha256, data, &mut digest)?;
+        self.0
+            .services()
+            .digest_into(Hash::Sha256, data, &mut digest)?;
         <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| CryptoErr::Rng)
     }
 }
@@ -98,28 +96,47 @@ pub(crate) struct Request<'r> {
     /// The path, without the query.
     pub path: &'r str,
     /// Header names lowercase.
-    pub headers: &'r [Pair<'r>],
+    pub headers: Headers<'r>,
     /// The one clock reading of this verify (core's).
     pub now_s: u64,
 }
 
+/// Where a request's headers are read: the request core sent, or (the unit tests) a list.
+#[derive(Clone, Copy)]
+pub(crate) struct Headers<'r> {
+    sent: Option<Sent<'r>>,
+    list: &'r [Header<'r>],
+}
+
+#[cfg(test)]
+impl<'r> Headers<'r> {
+    pub(crate) fn list(list: &'r [Header<'r>]) -> Self {
+        Headers { sent: None, list }
+    }
+}
+
 impl<'r> Request<'r> {
-    pub(crate) fn of(req: &'r AuthReq<'_>) -> Request<'r> {
+    pub(crate) fn of(req: &Sent<'r>) -> Request<'r> {
         Request {
-            method: req.method.get(),
-            authority: req.authority.get(),
-            path: req.path.get(),
-            headers: req.headers.get(),
+            method: req.method,
+            authority: req.authority,
+            path: req.path,
+            headers: Headers {
+                sent: Some(*req),
+                list: &[],
+            },
             now_s: req.now_s,
         }
     }
 
     /// Every field value of header `name` before text decoding.
     fn raw_values(&self, name: &'static str) -> impl Iterator<Item = &'r [u8]> + '_ {
-        self.headers
-            .iter()
-            .filter(move |pair| pair.name.get().eq_ignore_ascii_case(name))
-            .map(|pair| pair.value.get())
+        let Headers { sent, list } = self.headers;
+        sent.into_iter()
+            .flat_map(|sent| sent.headers())
+            .chain(list.iter().copied())
+            .filter(move |header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value)
     }
 }
 
@@ -200,27 +217,54 @@ pub(crate) struct Live {
     pub bound: Option<Replay>,
 }
 
+/// Where a live answer is written after its subject: core's identity sink, or (the unit tests) a recorder.
+pub(crate) trait Admit {
+    fn claim(&mut self, name: &str, value: &[u8]) -> Result<(), Full>;
+    fn expires_at_s(&mut self, epoch_s: u64) -> Result<(), Full>;
+    fn live_until_s(&mut self, epoch_s: u64) -> Result<(), Full>;
+    fn audience(&mut self, audience: &str) -> Result<(), Full>;
+    fn bound(&mut self) -> Result<(), Full>;
+    fn replay(&mut self, key: &str, ttl_s: u64) -> Result<(), Full>;
+}
+
+impl<W: Sink> Admit for Identity<'_, W> {
+    fn claim(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
+        Identity::claim(self, name, value)
+    }
+    fn expires_at_s(&mut self, epoch_s: u64) -> Result<(), Full> {
+        Identity::expires_at_s(self, epoch_s)
+    }
+    fn live_until_s(&mut self, epoch_s: u64) -> Result<(), Full> {
+        Identity::live_until_s(self, epoch_s)
+    }
+    fn audience(&mut self, audience: &str) -> Result<(), Full> {
+        Identity::audience(self, audience)
+    }
+    fn bound(&mut self) -> Result<(), Full> {
+        Identity::bound(self)
+    }
+    fn replay(&mut self, key: &str, ttl_s: u64) -> Result<(), Full> {
+        Identity::replay(self, key, ttl_s)
+    }
+}
+
 impl Live {
-    /// ID_SUBJECT, ID_CLAIM*, then the facts (F_EXPIRES_AT_S, VF_LIVE_UNTIL, VF_AUDIENCE?, VF_BOUND?), then REPLAY?.
-    pub(crate) fn write(&self, w: &mut impl Writer) -> Result<(), Full> {
-        w.put_text(tag::ID_SUBJECT, &self.subject)?;
+    /// After the subject: the claims, then the facts (expiry, live-until, audience?, bound?), then the replay claim?.
+    pub(crate) fn write(&self, id: &mut impl Admit) -> Result<(), Full> {
         if let Some(client_id) = &self.client_id {
-            w.put_pair(tag::ID_CLAIM, "client_id", client_id.as_bytes())?;
+            id.claim("client_id", client_id.as_bytes())?;
         }
         if let Some(scope) = &self.scope {
-            w.put_pair(tag::ID_CLAIM, "scope", scope.as_bytes())?;
+            id.claim("scope", scope.as_bytes())?;
         }
-        w.put_fact(kind::F_EXPIRES_AT_S, self.expires_at)?;
-        w.put_fact(kind::VF_LIVE_UNTIL, self.expires_at)?;
+        id.expires_at_s(self.expires_at)?;
+        id.live_until_s(self.expires_at)?;
         if let Some(audience) = &self.audience {
-            w.put_fact_text(kind::VF_AUDIENCE, audience)?;
+            id.audience(audience)?;
         }
         if let Some(replay) = &self.bound {
-            w.put_fact(kind::VF_BOUND, 1)?;
-            let claim = ReplayRec {
-                ttl_s: replay.ttl_s,
-            };
-            w.put_pod_tail(atag::REPLAY, &claim, replay.key.as_bytes())?;
+            id.bound()?;
+            id.replay(&replay.key, replay.ttl_s)?;
         }
         Ok(())
     }
@@ -234,7 +278,7 @@ pub(crate) enum Verdict {
     NotMine(Cow<'static, str>),
     /// This issuer's token, and it fails: the refusal code and the words a log line gives it (never a token).
     Refused {
-        code: u32,
+        code: Deny,
         why: String,
     },
     /// The host should refresh the issuer's key set before trying again.
@@ -243,7 +287,7 @@ pub(crate) enum Verdict {
 
 fn bad(why: impl Into<String>) -> Verdict {
     Verdict::Refused {
-        code: kind::BAD_CREDENTIAL,
+        code: Deny::BadCredential,
         why: why.into(),
     }
 }
@@ -417,7 +461,7 @@ impl Resource {
         };
         if now >= exp {
             return Ok(Verdict::Refused {
-                code: kind::EXPIRED,
+                code: Deny::Expired,
                 why: String::from("the token has expired"),
             });
         }
@@ -547,12 +591,15 @@ impl Resource {
         else {
             return Ok(Err("the DPoP proof's jti is missing, empty or too long"));
         };
-        let ath = URL_SAFE_NO_PAD.encode(crypto.sha256(token.as_bytes()).map_err(Fail::from)?);
+        let ath = busbar_plugin_sdk::codec::base64url_encode(
+            &crypto.sha256(token.as_bytes()).map_err(Fail::from)?,
+        );
         if proof.claim_str("ath") != Some(ath.as_str()) {
             return Ok(Err("the DPoP proof's ath is not this token's hash"));
         }
-        let thumbprint =
-            URL_SAFE_NO_PAD.encode(crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?);
+        let thumbprint = busbar_plugin_sdk::codec::base64url_encode(
+            &crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?,
+        );
         if thumbprint != jkt {
             return Ok(Err(
                 "the DPoP proof's key is not the key the token is bound to",
@@ -687,9 +734,11 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use busbar_plugin_abi::types::{Bytes, Pair, Str};
+    use busbar_plugin_sdk::typed::auth::Header;
 
-    use super::{audience_of, check_not_before, proof_ttl, Request, CLOCK_SKEW_S, MAX_PROOF_AGE_S};
+    use super::{
+        audience_of, check_not_before, proof_ttl, Headers, Request, CLOCK_SKEW_S, MAX_PROOF_AGE_S,
+    };
 
     #[test]
     fn not_before_accepts_whole_pre_epoch_dates_and_observes_clock_skew() {
@@ -759,24 +808,24 @@ mod tests {
     #[test]
     fn header_count_includes_fields_that_cannot_be_read_as_text() {
         let headers = [
-            Pair {
-                name: Str::new("x-example"),
-                value: Bytes::new(b"first"),
+            Header {
+                name: "x-example",
+                value: b"first",
             },
-            Pair {
-                name: Str::new("x-example"),
-                value: Bytes::new(b"second\xff"),
+            Header {
+                name: "x-example",
+                value: b"second\xff",
             },
-            Pair {
-                name: Str::new("x-other"),
-                value: Bytes::new(b"unrelated"),
+            Header {
+                name: "x-other",
+                value: b"unrelated",
             },
         ];
         let req = Request {
             method: "",
             authority: "",
             path: "",
-            headers: &headers,
+            headers: Headers::list(&headers),
             now_s: 0,
         };
         assert_eq!(req.raw_values("x-example").count(), 2);

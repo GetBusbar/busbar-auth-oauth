@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The mint, login and settings conversion use a scripted [`Io`]. The host tests exercise the linked image
-//! through the SDK harness.
+//! The mint, login and settings conversion use a scripted [`Io`]. The image-level cases (describe, open, migrate)
+//! run in CI from testing/conformance/cases.toml.
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -10,13 +10,14 @@ use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 
-use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::need::need::NeedErr;
-use busbar_plugin_abi::need::SecretHandle;
-use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::auth::{self as kind, tag as atag};
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::need::SecretHandle;
+use busbar_plugin_sdk::records::{tag, FactRec, Full, Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::{LoginRecord, Step, Style as Consumes};
+use busbar_plugin_sdk::types::Status;
 
 use crate::config::{Binding, Style};
 use crate::connect::{self, Grant, LoginAnswer, LoginIn};
@@ -27,7 +28,6 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
-mod host;
 mod verdict_facts;
 
 #[test]
@@ -316,10 +316,27 @@ fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
     block_on(mint::outbound(script, &binding(config), ask.clone()))
 }
 
+/// Core's outbound sink as records: what an answer writes through it, in order.
+struct Recorded(Reply);
+
+impl mint::Present for Recorded {
+    fn reserve(&mut self, _bytes: usize) {}
+    fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
+        self.0.put_pair(atag::SET_HEADER, name, value)
+    }
+    fn grant_update(&mut self, grant: &[u8]) -> Result<(), Full> {
+        self.0.put(atag::GRANT_UPDATE, grant)
+    }
+    fn cache_s(&mut self, seconds: u64) -> Result<(), Full> {
+        self.0.put_fact(kind::F_CACHE_S, seconds)
+    }
+}
+
 /// What an answer wrote: (tag, body) of every record.
 fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
-    let reply = answer.reply().unwrap();
-    Records::new(reply.as_bytes())
+    let mut out = Recorded(Reply::new());
+    answer.write(&mut out).unwrap();
+    Records::new(out.0.as_bytes())
         .map(|r| {
             let r = r.unwrap();
             (r.tag, r.body.to_vec())
@@ -327,10 +344,26 @@ fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
         .collect()
 }
 
+/// An outbound request's ask from its records, read as core's typed view reads them (the first of each).
+fn ask_of(binding: &Binding, bytes: &[u8]) -> Result<Ask, Fail> {
+    let find = |want: u16| {
+        Records::new(bytes)
+            .map_while(Result::ok)
+            .find(|r| r.tag == want)
+            .map(|r| r.body)
+    };
+    let min_valid_s = Records::new(bytes)
+        .map_while(Result::ok)
+        .filter(|r| r.tag == tag::FACT)
+        .filter_map(|r| r.pod::<FactRec>().ok())
+        .find(|f| f.key == kind::F_MIN_VALID_S)
+        .map_or(0, |f| f.value);
+    let scope = find(atag::O_SCOPE).and_then(|b| core::str::from_utf8(b).ok());
+    Ask::new(binding, scope, find(atag::O_CALLER_GRANT), min_valid_s)
+}
+
 #[test]
 fn outbound_bearer_reply_matches_the_sdk_pair_encoding() {
-    use busbar_plugin_abi::records::Fixed;
-
     for grant_update in [None, Some(grant("minted", Some("refresh"), 120))] {
         let answer = Answer {
             token: SecureVec::from(b"minted".as_slice()),
@@ -341,21 +374,14 @@ fn outbound_bearer_reply_matches_the_sdk_pair_encoding() {
         canonical
             .put_pair(atag::SET_HEADER, "authorization", b"Bearer minted")
             .unwrap();
-        let header_size = canonical.len();
         if let Some(grant) = &answer.grant_update {
             canonical.put(atag::GRANT_UPDATE, grant).unwrap();
         }
         canonical.put_fact(kind::F_CACHE_S, 120).unwrap();
 
-        let mut storage = vec![0; canonical.len()];
-        let mut generic = Fixed::new(&mut storage);
-        answer.write(&mut generic).unwrap();
-        assert_eq!(generic.as_bytes(), canonical.as_bytes());
-        assert_eq!(answer.reply().unwrap().as_bytes(), canonical.as_bytes());
-
-        let mut short = Fixed::new(&mut storage[..header_size - 1]);
-        assert!(answer.write(&mut short).is_err());
-        assert!(short.is_empty());
+        let mut out = Recorded(Reply::new());
+        answer.write(&mut out).unwrap();
+        assert_eq!(out.0.as_bytes(), canonical.as_bytes());
     }
 }
 
@@ -551,7 +577,7 @@ fn retry_after_accepts_the_obsolete_http_date_forms() {
         "Sun Nov  6 08:49:37 1994",
     ] {
         assert_eq!(
-            token::retry_after_at(text.as_bytes(), at - 7),
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), at - 7),
             Some(7),
             "{text}"
         );
@@ -559,11 +585,11 @@ fn retry_after_accepts_the_obsolete_http_date_forms() {
     // A two-digit year more than 50 years ahead of now is the last century's.
     let in_2026 = 1_780_000_000;
     assert_eq!(
-        token::retry_after_at(b"Saturday, 01-Jan-77 00:00:00 GMT", in_2026),
+        busbar_plugin_sdk::date::retry_after(b"Saturday, 01-Jan-77 00:00:00 GMT", in_2026),
         Some(0)
     );
     assert_eq!(
-        token::retry_after_at(b"Friday, 01-Jan-27 00:00:00 GMT", in_2026),
+        busbar_plugin_sdk::date::retry_after(b"Friday, 01-Jan-27 00:00:00 GMT", in_2026),
         Some(1_798_761_600 - in_2026)
     );
     for text in [
@@ -575,18 +601,22 @@ fn retry_after_accepts_the_obsolete_http_date_forms() {
         "Sun Feb 30 08:49:37 1994",
         "Xyz Nov  6 08:49:37 1994",
     ] {
-        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
+        assert_eq!(
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), 0),
+            None,
+            "{text}"
+        );
     }
 }
 
 #[test]
 fn retry_after_dates_require_a_four_digit_year() {
     assert_eq!(
-        token::retry_after_at(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
+        busbar_plugin_sdk::date::retry_after(b"Sat, 01 Jan 2000 00:00:00 GMT", 0),
         Some(946_684_800)
     );
     assert_eq!(
-        token::retry_after_at(b"Sat, 01 Jan 10000 00:00:00 GMT", 0),
+        busbar_plugin_sdk::date::retry_after(b"Sat, 01 Jan 10000 00:00:00 GMT", 0),
         None
     );
 }
@@ -599,7 +629,7 @@ fn retry_after_dates_require_valid_calendar_and_syntax() {
         ("Wed, 31 Dec 1969 23:59:59 GMT", 1, 0),
     ] {
         assert_eq!(
-            token::retry_after_at(text.as_bytes(), now),
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), now),
             Some(delay),
             "{text}"
         );
@@ -617,7 +647,11 @@ fn retry_after_dates_require_valid_calendar_and_syntax() {
         "Sat, 01 Jan 2000 00:00:00:00 GMT",
         "Sat, 01 Jan 2000 00:00:00 GMT extra",
     ] {
-        assert_eq!(token::retry_after_at(text.as_bytes(), 0), None, "{text}");
+        assert_eq!(
+            busbar_plugin_sdk::date::retry_after(text.as_bytes(), 0),
+            None,
+            "{text}"
+        );
     }
 }
 
@@ -701,7 +735,7 @@ fn token_exchange_sends_the_per_call_scope_only_when_one_is_stated() {
     with_scope
         .put_text(atag::O_SCOPE, "items.read items.write")
         .unwrap();
-    let ask = Ask::parse(&binding(EXCHANGE), with_scope.as_bytes()).unwrap();
+    let ask = ask_of(&binding(EXCHANGE), with_scope.as_bytes()).unwrap();
     mint_with(&io, EXCHANGE, &ask).unwrap();
     mint_with(&io, EXCHANGE, &Ask::default()).unwrap();
     let posts = io.posts();
@@ -720,7 +754,7 @@ fn token_exchange_refuses_a_stated_blank_scope_before_io() {
     for scope in ["", " ", " \t\n "] {
         let mut request = Reply::new();
         request.put_text(atag::O_SCOPE, scope).unwrap();
-        let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
+        let ask = ask_of(&binding(EXCHANGE), request.as_bytes()).unwrap();
         let io = Script::new(1, "subject-token").reply(200, &[], OK_TOKEN);
 
         let fail = fail_of(mint_with(&io, EXCHANGE, &ask));
@@ -739,7 +773,7 @@ fn token_exchange_refuses_a_stated_blank_scope_before_io() {
 fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
     let mut request = Reply::new();
     request.put_text(atag::O_SCOPE, "read write").unwrap();
-    let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
+    let ask = ask_of(&binding(EXCHANGE), request.as_bytes()).unwrap();
     for (issued, accepted) in [
         ("write read", true),
         ("read", true),
@@ -761,7 +795,7 @@ fn scoped_exchange_accepts_only_permissions_within_the_requested_scope() {
 fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
     let mut request = Reply::new();
     request.put_text(atag::O_SCOPE, "read").unwrap();
-    let ask = Ask::parse(&binding(EXCHANGE), request.as_bytes()).unwrap();
+    let ask = ask_of(&binding(EXCHANGE), request.as_bytes()).unwrap();
     let omitted = Script::new(1, "s").reply(200, &[], r#"{"access_token":"t"}"#);
     assert!(mint_with(&omitted, EXCHANGE, &ask).is_ok());
     let duplicate = Script::new(1, "s").reply(
@@ -1192,7 +1226,7 @@ fn grant_records(grants: &[&[u8]], min_valid_s: u64) -> Reply {
 
 fn ask_with(grant: &[u8], min_valid_s: u64) -> Ask {
     let records = grant_records(&[grant], min_valid_s);
-    Ask::parse(&binding(CONNECTION), records.as_bytes()).unwrap()
+    ask_of(&binding(CONNECTION), records.as_bytes()).unwrap()
 }
 
 #[test]
@@ -1212,7 +1246,7 @@ fn a_connection_without_a_grant_asks_to_connect() {
 #[test]
 fn a_connection_with_an_unreadable_grant_asks_to_connect_again() {
     let records = grant_records(&[b"junk"], 0);
-    let garbled = fail_of(Ask::parse(&binding(CONNECTION), records.as_bytes()));
+    let garbled = fail_of(ask_of(&binding(CONNECTION), records.as_bytes()));
     assert_eq!(
         (garbled.status(), garbled.code(), garbled.text()),
         (
@@ -1224,49 +1258,11 @@ fn a_connection_with_an_unreadable_grant_asks_to_connect_again() {
 }
 
 #[test]
-fn only_the_last_caller_grant_is_decoded_for_a_connection() {
-    let connection = binding(CONNECTION);
-    let held = grant("held", None, 1_300);
-    let records = grant_records(&[b"junk", &held], 300);
-    let ask = Ask::parse(&connection, records.as_bytes()).unwrap();
-    let io = Script::new(1_000, "");
-    let answer = block_on(mint::outbound(&io, &connection, ask)).unwrap();
-    assert_eq!(
-        (credential_text(&answer.token), answer.cache_s),
-        ("held", 300)
-    );
-    assert!(io.posts().is_empty());
-
-    let records = grant_records(&[&held, b"junk"], 300);
-    let fail = fail_of(Ask::parse(&connection, records.as_bytes()));
-    assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
-    assert_eq!(fail.text(), "the held connection could not be read");
-}
-
-#[test]
 fn other_bindings_ignore_an_unreadable_caller_grant() {
     let records = grant_records(&[b"junk"], 0);
     for config in [CLIENT, JWT, EXCHANGE] {
-        let ask = Ask::parse(&binding(config), records.as_bytes()).unwrap();
+        let ask = ask_of(&binding(config), records.as_bytes()).unwrap();
         assert!(ask.grant.is_none());
-    }
-}
-
-#[test]
-fn malformed_trailing_records_take_precedence_over_an_unreadable_grant() {
-    let connection = binding(CONNECTION);
-    for (tag, body) in [(atag::O_SCOPE, b"\xff".as_slice()), (tag::FACT, b"bad")] {
-        let mut records = grant_records(&[b"junk"], 0);
-        records.put(tag, body).unwrap();
-        let bytes = records.as_bytes();
-        // Full records with invalid bodies and the same records with missing padding.
-        for request in [bytes, &bytes[..bytes.len() - 1]] {
-            let fail = fail_of(Ask::parse(&connection, request));
-            assert_eq!(
-                (fail.status(), fail.code()),
-                (Status::REFUSED, refused::R_INVALID)
-            );
-        }
     }
 }
 
@@ -1402,8 +1398,52 @@ fn login_records(records: &[(u16, &str)]) -> Reply {
     reply
 }
 
+/// A login request's records as core's typed view walks them (`LoginIn::records`): every record in order,
+/// duplicates included, `Malformed` once at a framing fault, which ends the walk.
+fn login_walk(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
+    let mut walked = Vec::new();
+    for rec in Records::new(bytes) {
+        let Ok(rec) = rec else {
+            walked.push(LoginRecord::Malformed);
+            break;
+        };
+        let b = rec.body;
+        walked.push(match rec.tag {
+            atag::L_RETURN_TO => LoginRecord::ReturnTo(b),
+            atag::L_REDIRECT_URI => LoginRecord::RedirectUri(b),
+            atag::L_STATE_KEY => LoginRecord::StateKey(b),
+            atag::L_NONCE => LoginRecord::Nonce(b),
+            atag::L_CALLBACK_QUERY => LoginRecord::CallbackQuery(b),
+            atag::L_STATE => LoginRecord::State(b),
+            atag::L_USERNAME => LoginRecord::Username(b),
+            atag::L_PASSWORD => LoginRecord::Password(b),
+            atag::L_CONNECT => LoginRecord::Connect(b),
+            atag::L_SCOPE => LoginRecord::Scope(b),
+            _ => LoginRecord::Other,
+        });
+    }
+    walked
+}
+
+fn step_of(step: u32) -> Step {
+    match step {
+        kind::LOGIN_BEGIN => Step::Begin,
+        kind::LOGIN_COMPLETE => Step::Complete,
+        _ => Step::Credential,
+    }
+}
+
+/// A login step's input from its request bytes, parsed by the plugin over the typed walk.
+fn login_parse_bytes(step: u32, bytes: &[u8]) -> Result<LoginIn, Fail> {
+    LoginIn::parse(step_of(step), login_walk(bytes))
+}
+
+fn login_parse(step: u32, reply: &Reply) -> Result<LoginIn, Fail> {
+    login_parse_bytes(step, reply.as_bytes())
+}
+
 fn login_in(step: u32, reply: &Reply) -> LoginIn {
-    LoginIn::parse(step, reply.as_bytes()).unwrap()
+    login_parse(step, reply).unwrap()
 }
 
 fn connection_cfg(config: &str) -> Binding {
@@ -1546,8 +1586,91 @@ fn login_without_l_connect_or_with_a_credential_step_is_unsupported() {
         login_in(kind::LOGIN_BEGIN, &plain),
     )));
     assert_eq!(fail.code(), refused::R_UNSUPPORTED);
-    let fail = fail_of(LoginIn::parse(kind::LOGIN_CREDENTIAL, plain.as_bytes()));
+    let fail = fail_of(login_parse(kind::LOGIN_CREDENTIAL, &plain));
     assert_eq!(fail.code(), refused::R_UNSUPPORTED);
+}
+
+/// The login input is judged as the legacy parse judged it, walking every record in order before the step: a
+/// framing fault, or a redirect URI, state key, scope or callback query that is not UTF-8, refuses R_INVALID
+/// (no text) at any step, a credential one included, even after a readable record of the same kind; the STATE
+/// and the records this plugin does not read are taken as bytes, unjudged; a record sent twice counts as the last.
+#[test]
+fn login_input_is_judged_record_by_record_as_the_legacy_parse_judged_it() {
+    let steps = [
+        kind::LOGIN_BEGIN,
+        kind::LOGIN_COMPLETE,
+        kind::LOGIN_CREDENTIAL,
+    ];
+    let invalid = |fail: Fail| {
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (Status::REFUSED, refused::R_INVALID, "")
+        );
+    };
+    let begin = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+    ]);
+    let bytes = begin.as_bytes();
+    for step in steps {
+        // The last record without its padding.
+        invalid(fail_of(login_parse_bytes(step, &bytes[..bytes.len() - 1])));
+    }
+    for text in [
+        atag::L_REDIRECT_URI,
+        atag::L_STATE_KEY,
+        atag::L_SCOPE,
+        atag::L_CALLBACK_QUERY,
+    ] {
+        let mut request = login_records(&[(atag::L_CONNECT, "docs"), (text, "fine")]);
+        request.put(text, b"\xff").unwrap();
+        for step in steps {
+            invalid(fail_of(login_parse(step, &request)));
+        }
+    }
+    let mut raw = login_records(&[(atag::L_REDIRECT_URI, "u")]);
+    for t in [
+        atag::L_CONNECT,
+        atag::L_STATE,
+        atag::L_RETURN_TO,
+        atag::L_NONCE,
+        atag::L_USERNAME,
+        atag::L_PASSWORD,
+    ] {
+        raw.put(t, b"\xff").unwrap();
+    }
+    login_parse(kind::LOGIN_BEGIN, &raw).unwrap();
+    login_parse(kind::LOGIN_COMPLETE, &raw).unwrap();
+    let fail = fail_of(login_parse(kind::LOGIN_CREDENTIAL, &raw));
+    assert_eq!(fail.code(), refused::R_UNSUPPORTED);
+
+    let b = connection_cfg(CONNECTION);
+    let io = Script::new(1, "").draw([1; 32]);
+    let twice = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, "first-uri"),
+        (atag::L_STATE_KEY, "first-key"),
+        (atag::L_SCOPE, "first.scope"),
+        (atag::L_REDIRECT_URI, "u"),
+        (atag::L_STATE_KEY, "k"),
+        (atag::L_SCOPE, "only.this"),
+    ]);
+    let LoginAnswer::Redirect { url, .. } = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &twice),
+    ))
+    .unwrap() else {
+        panic!("redirect");
+    };
+    assert!(
+        url.contains("redirect_uri=u&")
+            && url.contains("scope=only.this&")
+            && url.contains("&state=k&"),
+        "{url}"
+    );
+    assert!(!url.contains("first"), "{url}");
 }
 
 fn complete_input(query: &str, state: &str) -> Reply {
@@ -1804,21 +1927,15 @@ fn complete_preserves_the_host_policy_refusal() {
 
 #[test]
 fn every_style_declares_what_it_consumes() {
-    let flags: Vec<(&str, Option<Vec<u8>>)> = Style::ALL
-        .iter()
-        .map(|s| (s.word(), s.flags_item()))
-        .collect();
-    let mut scope = kind::STYLE_SCOPE.to_le_bytes().to_vec();
-    scope.extend_from_slice(b"token-exchange");
-    let mut caller = kind::STYLE_CALLER.to_le_bytes().to_vec();
-    caller.extend_from_slice(b"caller-connection");
+    let flags: Vec<(&str, Option<Consumes>)> =
+        Style::ALL.iter().map(|s| (s.word(), s.flags())).collect();
     assert_eq!(
         flags,
         vec![
             ("jwt-bearer", None),
             ("oauth-client-credentials", None),
-            ("token-exchange", Some(scope)),
-            ("caller-connection", Some(caller)),
+            ("token-exchange", Some(Consumes::SCOPE)),
+            ("caller-connection", Some(Consumes::CALLER)),
         ]
     );
 }
@@ -2182,7 +2299,7 @@ fn the_form_encodes_everything_outside_the_unreserved_set() {
 
 #[test]
 fn credential_results_keep_the_shared_sdk_custody_type() {
-    use busbar_plugin_abi::secure::SecureVec;
+    use busbar_plugin_sdk::secure::SecureVec;
 
     let token = token::parse(br#"{"access_token":"a\u0062c","refresh_token":"r\u0031"}"#).unwrap();
     let access: SecureVec = token.access;
@@ -2236,8 +2353,10 @@ const JWT_MARKED: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"se
 
 /// `open` over a scripted host: the instance `config` opens as, and the report lines of its conversion.
 fn open_with<I: Io>(io: &I, config: &str) -> Result<(crate::OAuth, Vec<String>), Fail> {
-    let settled = migrate::settle(config.as_bytes())?;
-    block_on(crate::OAuth::from_settled(io, settled))
+    let mut oauth = crate::OAuth::settle(config.as_bytes())?;
+    block_on(oauth.prepare(io))?;
+    let notes = core::mem::take(&mut oauth.migrated.notes);
+    Ok((oauth, notes))
 }
 
 #[test]
@@ -2281,7 +2400,13 @@ fn a_marked_key_file_path_converts_and_the_instance_waits_for_the_restart() {
     ] {
         let io = Script::new(1_000, path);
         let (oauth, notes) = open_with(&io, JWT_MARKED).unwrap();
-        let settled = String::from_utf8(oauth.settled.clone().expect("the converted bag")).unwrap();
+        let settled = String::from_utf8(
+            oauth
+                .converted()
+                .map(<[u8]>::to_vec)
+                .expect("the converted bag"),
+        )
+        .unwrap();
         assert_eq!(
             settled,
             format!(r#"{{"style":"jwt-bearer","credential":{{"file":{file}}},"settings":{{}}}}"#)
@@ -2308,7 +2433,7 @@ fn a_marked_inline_key_is_not_converted_and_mints() {
     let io = Script::new(1_000, &format!(" \r\n{SERVICE_ACCOUNT}")).reply(200, &[], OK_TOKEN);
     let (oauth, notes) = open_with(&io, JWT_MARKED).unwrap();
     assert!(
-        oauth.settled.is_none(),
+        oauth.converted().is_none(),
         "dropping core's marker is not a change: no CONFIG is answered"
     );
     assert!(notes.is_empty());
@@ -2395,7 +2520,7 @@ fn only_a_marked_jwt_bearer_credential_is_classified() {
     ] {
         let io = Script::new(1, resolved);
         let (oauth, notes) = open_with(&io, config).unwrap();
-        assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert!(oauth.converted().is_none() && notes.is_empty(), "{config}");
         assert!(oauth.serving().is_ok(), "{config}");
     }
     // An unmarked jwt-bearer path is not converted: it is not a service-account JSON, so `open` refuses it.
@@ -2456,7 +2581,7 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
     for (config, resolved) in [(CLIENT, "id:sec:ret"), (JWT, SERVICE_ACCOUNT)] {
         let io = Script::new(1, resolved);
         let (oauth, notes) = open_with(&io, config).unwrap();
-        assert!(oauth.settled.is_none() && notes.is_empty(), "{config}");
+        assert!(oauth.converted().is_none() && notes.is_empty(), "{config}");
         assert_eq!(io.secret_reads.load(Ordering::Relaxed), 1);
         assert!(io.posts().is_empty() && io.signed.lock().unwrap().is_empty());
     }
@@ -2471,7 +2596,7 @@ fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
     let first = Script::new(1_700_000_000, "/abs/key.json");
     let (converted, _) = open_with(&first, JWT_MARKED).unwrap();
     assert!(converted.serving().is_err());
-    let written = String::from_utf8(converted.settled.clone().unwrap()).unwrap();
+    let written = String::from_utf8(converted.converted().map(<[u8]>::to_vec).unwrap()).unwrap();
     // Core's binder replaces the reference at D_SECRET_PATH `/credential` with its handle, as on every open.
     let rebound = written.replace(r#"{"file":"/abs/key.json"}"#, r#"{"$secret":1}"#);
     assert_eq!(
@@ -2480,7 +2605,7 @@ fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
     );
     let restarted = RsaHost::generate(1_700_000_000);
     let (oauth, notes) = open_with(&restarted, &rebound).unwrap();
-    assert!(oauth.settled.is_none() && notes.is_empty());
+    assert!(oauth.converted().is_none() && notes.is_empty());
     let answer = block_on(mint::outbound(
         &restarted,
         oauth.serving().unwrap(),
@@ -2713,4 +2838,22 @@ fn a_mint_reads_the_bound_handle_and_a_failed_secret_read_fails_the_mint() {
         assert_eq!(*io.secret_handles.lock().unwrap(), [7], "{config}");
         assert!(io.posts().is_empty(), "{config}");
     }
+}
+
+/// D_ERRORS states exactly the numbers `docs/diagnostics.json` documents for this plugin (C-ERRORS).
+#[test]
+fn the_declared_error_numbers_are_the_documented_ones() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let catalog: sonic_rs::Value =
+        sonic_rs::from_slice(include_bytes!("../../docs/diagnostics.json"))
+            .expect("a diagnostics catalog");
+    let documented: Vec<u16> = catalog
+        .as_array()
+        .expect("a list of entries")
+        .iter()
+        .filter(|entry| entry.get("plugin").and_then(|p| p.as_str()) == Some("oauth"))
+        .filter_map(|entry| entry.get("number").and_then(|n| n.as_u64()))
+        .map(|n| u16::try_from(n).expect("a u16 error number"))
+        .collect();
+    assert_eq!(crate::ERRORS, documented.as_slice());
 }

@@ -11,14 +11,10 @@
 //! `F_MIN_VALID_S` (core's margin, a fact core states), and otherwise refreshes it (one FETCH) and answers the new
 //! grant as `GRANT_UPDATE`.
 
-use core::mem::size_of;
-
-use busbar_plugin_abi::auth::{self as kind, tag as atag};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::records::{
-    record_size, tag, FactRec, Full, PairRec, Pod, Records, Reply, Writer,
-};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::Outbound;
+use busbar_plugin_sdk::typed::Full;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
 use crate::connect::Grant;
@@ -37,14 +33,7 @@ const EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 /// RFC 7523 section 2.1.
 const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-const AUTHORIZATION_NAME: &[u8] = b"authorization";
 const BEARER_PREFIX: &[u8] = b"Bearer ";
-const AUTHORIZATION_PAIR_PREFIX_LEN: usize =
-    size_of::<PairRec>() + AUTHORIZATION_NAME.len() + BEARER_PREFIX.len();
-
-fn pod_bytes<T: Pod>(value: &T) -> &[u8] {
-    value.as_bytes()
-}
 
 /// What one `outbound` call asks: the per-call down-scope (O_SCOPE, only for a STYLE_SCOPE style), the caller's
 /// stored grant (O_CALLER_GRANT, only for a STYLE_CALLER style) and core's margin (`F_MIN_VALID_S`).
@@ -57,33 +46,52 @@ pub(crate) struct Ask {
 }
 
 impl Ask {
-    /// The O_* records of one outbound request. Records this plugin does not read (the method, the URL, the
-    /// headers) are skipped.
-    pub(crate) fn parse(binding: &Binding, bytes: &[u8]) -> Result<Ask, Fail> {
-        let mut ask = Ask::default();
-        let mut grant = None;
-        for rec in Records::new(bytes) {
-            let rec = rec?;
-            match rec.tag {
-                atag::O_SCOPE => ask.scope = Some(rec.text()?.to_owned()),
-                atag::O_CALLER_GRANT => grant = Some(rec.body),
-                tag::FACT => {
-                    let fact: FactRec = rec.pod()?;
-                    if fact.key == kind::F_MIN_VALID_S {
-                        ask.min_valid_s = fact.value;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Decode only the last grant, after every record has been checked.
-        if let (Binding::Connection(_), Some(blob)) = (binding, grant) {
-            ask.grant = Some(
+    /// One outbound request's ask, as core sent it. A caller grant is decoded only for a connection.
+    pub(crate) fn new(
+        binding: &Binding,
+        scope: Option<&str>,
+        grant: Option<&[u8]>,
+        min_valid_s: u64,
+    ) -> Result<Ask, Fail> {
+        let grant = match (binding, grant) {
+            (Binding::Connection(_), Some(blob)) => Some(
                 Grant::decode(blob)
                     .ok_or_else(|| connect_required("the held connection could not be read"))?,
-            );
-        }
-        Ok(ask)
+            ),
+            _ => None,
+        };
+        Ok(Ask {
+            scope: scope.map(str::to_owned),
+            grant,
+            min_valid_s,
+        })
+    }
+}
+
+/// Room for the answer's record headers and the cache fact beyond the token and the grant.
+const RESERVE_SLACK: usize = 128;
+
+/// Where an outbound answer is written: core's outbound sink, or (the unit tests) a recorder.
+pub(crate) trait Present {
+    fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full>;
+    fn grant_update(&mut self, grant: &[u8]) -> Result<(), Full>;
+    /// Size the whole answer once, before the first write.
+    fn reserve(&mut self, bytes: usize);
+    fn cache_s(&mut self, seconds: u64) -> Result<(), Full>;
+}
+
+impl Present for Outbound<'_> {
+    fn reserve(&mut self, bytes: usize) {
+        Outbound::reserve(self, bytes);
+    }
+    fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
+        Outbound::header(self, name, value)
+    }
+    fn grant_update(&mut self, grant: &[u8]) -> Result<(), Full> {
+        Outbound::grant_update(self, grant)
+    }
+    fn cache_s(&mut self, seconds: u64) -> Result<(), Full> {
+        Outbound::cache_s(self, seconds)
     }
 }
 
@@ -104,45 +112,22 @@ impl Answer {
         }
     }
 
-    /// Size the terminal reply for all records before writing any of them.
-    pub(crate) fn reply(&self) -> Result<Reply, Full> {
-        let header_size = AUTHORIZATION_PAIR_PREFIX_LEN
-            .checked_add(self.token.len())
-            .and_then(record_size)
-            .ok_or(Full)?;
-        let grant_size = match &self.grant_update {
-            Some(grant) => record_size(grant.len()).ok_or(Full)?,
-            None => 0,
-        };
-        let cache_size = record_size(size_of::<FactRec>()).ok_or(Full)?;
-        let capacity = header_size
-            .checked_add(grant_size)
-            .and_then(|size| size.checked_add(cache_size))
-            .ok_or(Full)?;
-        let mut reply = Reply::with_capacity(capacity);
-        self.write(&mut reply)?;
-        Ok(reply)
-    }
-
-    /// SET_HEADER, GRANT_UPDATE? and FACT(F_CACHE_S), in the frozen order.
-    pub(crate) fn write(&self, w: &mut impl Writer) -> Result<(), Full> {
-        let pair = PairRec {
-            name_len: u32::try_from(AUTHORIZATION_NAME.len()).map_err(|_| Full)?,
-            _r: 0,
-        };
-        w.put_parts(
-            atag::SET_HEADER,
-            &[
-                pod_bytes(&pair),
-                AUTHORIZATION_NAME,
-                BEARER_PREFIX,
-                &self.token,
-            ],
-        )?;
+    /// `authorization: Bearer <token>`, the updated grant?, then the cache lifetime, in the frozen order. The
+    /// header line is assembled in guarded memory.
+    pub(crate) fn write(&self, out: &mut impl Present) -> Result<(), Full> {
+        let mut line = SecureVec::zeroed(BEARER_PREFIX.len() + self.token.len());
+        let (prefix, token) = line.split_at_mut(BEARER_PREFIX.len());
+        prefix.copy_from_slice(BEARER_PREFIX);
+        token.copy_from_slice(&self.token);
+        // One allocation for the whole answer, so the token is never left in a grown-out copy.
+        out.reserve(
+            line.len() + self.grant_update.as_ref().map_or(0, |grant| grant.len()) + RESERVE_SLACK,
+        );
+        out.header("authorization", &line)?;
         if let Some(grant) = &self.grant_update {
-            w.put(atag::GRANT_UPDATE, grant)?;
+            out.grant_update(grant)?;
         }
-        w.put_fact(kind::F_CACHE_S, self.cache_s)
+        out.cache_s(self.cache_s)
     }
 }
 

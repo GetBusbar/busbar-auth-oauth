@@ -13,7 +13,7 @@ workspace = true
 
 [lib]
 # cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin` (`export!`).
-# rlib: the Rust library form. The SDK suites exercise the linked PLUGIN from busbar-auth-oauth.
+# rlib: the Rust library form. testing/conformance/cases.toml drives the built image.
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -26,9 +26,9 @@ dropped-in = []
 
 [dependencies]
 busbar-auth-oauth = { path = "../auth-oauth" }
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency. Every test here drives the image through
-# `busbar_plugin_test` (suites, FakeNeeds, C-ERRORS) and holds no `unsafe` (`tests/abi_scan.rs`, R131).
-busbar-plugin-test = { workspace = true }
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-oauth = { path = "../auth-oauth", features = ["golden"] }
+base64 = { workspace = true }

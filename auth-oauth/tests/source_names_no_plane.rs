@@ -31,15 +31,19 @@ const BANNED: &[&str] = &[
     "mcpoauthcfg",
 ];
 
-/// This file: it lists the words, so it is the one source not scanned.
-const SELF: &str = "tests/source_names_no_plane.rs";
+/// The word-list scans: this file lists the banned words, and the LR-185 abi-names scan lists the SDK wire
+/// paths (one of them the kind tag `plane::tag`), so these are the sources not scanned.
+const WORD_LISTS: &[&str] = &["tests/source_names_no_plane.rs", "tests/no_abi_names.rs"];
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every file under `dir` (recursively), sorted.
+/// Every file under `dir` (recursively), sorted. A crate with no `tests` directory has none to scan.
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !dir.exists() {
+        return;
+    }
     let entries =
         std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     let mut paths: Vec<PathBuf> = entries
@@ -75,8 +79,8 @@ fn sources() -> Vec<PathBuf> {
         files_under(&dir, &mut files);
     }
     files.push(logic.join("schema.json"));
-    let self_path = logic.join(SELF);
-    files.retain(|f| f != &self_path);
+    let lists: Vec<PathBuf> = WORD_LISTS.iter().map(|l| logic.join(l)).collect();
+    files.retain(|f| !lists.contains(f));
     files
 }
 
@@ -145,7 +149,7 @@ fn the_dependency_sources_name_no_other_plugin_repository() {
         .map(|l| l.trim_end_matches(',').trim_matches('"'))
         .collect();
     assert!(
-        repos.contains(&"https://github.com/GetBusbar/busbar"),
+        repos.contains(&"https://github.com/GetBusbar/busbar.git"),
         "core is allowed"
     );
     let plugins: Vec<&&str> = repos
@@ -169,7 +173,7 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .find(|entry| {
             entry
                 .lines()
-                .any(|line| line == r#"name = "busbar-plugin-abi""#)
+                .any(|line| line == r#"name = "busbar-plugin-sdk""#)
         })
         .expect("the lockfile includes the plugin ABI");
     let source = abi
@@ -183,7 +187,7 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .1;
     let sdk = include_str!("../../Cargo.toml")
         .lines()
-        .find(|line| line.starts_with("busbar-plugin-abi = "))
+        .find(|line| line.starts_with("busbar-plugin-sdk = "))
         .and_then(|line| line.split_once(r#"rev = ""#))
         .and_then(|(_, tail)| tail.split_once('"'))
         .expect("the workspace pins its ABI to a concrete revision")
