@@ -79,7 +79,29 @@ impl HostCrypto for Fixed {
     }
 }
 
-static HOST: Host = host::<Fixed>();
+/// The host clock a transcript reads: fixed, so every time the plugin derives from it (`expires_at` is now plus
+/// `expires_in`; the outbound record's time-derived word) is the same on every run. `now` is UTC nanoseconds at
+/// the transcript's `NOW` seconds (1_800_000_000, the `now_s` every request carries); `mono` is 1e9.
+extern "C" fn fixed_now(_: busbar_plugin_sdk::ffi::Ctx<'_>) -> u64 {
+    1_800_000_000 * 1_000_000_000
+}
+
+extern "C" fn fixed_mono(_: busbar_plugin_sdk::ffi::Ctx<'_>) -> u64 {
+    1_000_000_000
+}
+
+/// The host a transcript runs on: `host::<Fixed>()`'s table with both clocks fixed.
+static HOST: Host = {
+    let base = host::<Fixed>();
+    Host::new(
+        0,
+        busbar_plugin_sdk::ffi::HostFns {
+            now: Some(fixed_now),
+            mono: Some(fixed_mono),
+            ..*base.fns()
+        },
+    )
+};
 
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
