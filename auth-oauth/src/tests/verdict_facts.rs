@@ -1829,7 +1829,7 @@ fn verifying_a_valid_token_builds_no_dom() {
     live(verdict);
     println!("oauth verify DOM work: {used} (budget {VERIFY_DOM_BUDGET})");
     assert!(
-        used <= VERIFY_DOM_BUDGET,
+        used == VERIFY_DOM_BUDGET,
         "oauth verify DOM work: {used} (budget {VERIFY_DOM_BUDGET})"
     );
 }
