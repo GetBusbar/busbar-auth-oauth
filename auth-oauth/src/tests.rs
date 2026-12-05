@@ -30,6 +30,8 @@ use crate::{errors, migrate, token};
 mod custody;
 mod verdict_facts;
 
+mod rc1_promises;
+
 #[test]
 fn rsa_jwk_modulus_requires_at_least_2048_bits() {
     // A 256-byte modulus needs the top bit of its first byte set to reach 2048 bits.
