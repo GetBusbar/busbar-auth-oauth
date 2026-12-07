@@ -15,12 +15,46 @@ use busbar_plugin_sdk::host::{Digest, Hash, HostExt, SignAlg};
 use busbar_plugin_sdk::need::{egress, SecretHandle, TrustHandle};
 use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Fetch, Fetched, NeedErr, SecureVec};
 
-/// One token-endpoint request: always a POST of an `application/x-www-form-urlencoded` body (RFC 6749 §3.2).
+/// One FETCH this plugin makes: a token-endpoint POST of an `application/x-www-form-urlencoded` body (RFC 6749
+/// §3.2, [`TokenCall::token`]), and, for a discovered connection's login, the GET of a metadata document (RFC 9728,
+/// RFC 8414) or the POST of a client registration (RFC 7591).
 pub(crate) struct TokenCall<'a> {
     pub url: &'a str,
     pub body: &'a [u8],
     pub max_body: u64,
+    /// `GET` or `POST`.
+    pub method: &'a str,
+    /// The request headers. A confidential client's `authorization` value is guarded by its caller.
+    pub headers: &'a [(&'a str, &'a [u8])],
+    /// The egress class of the dial; core's guard judges the destination.
+    pub egress: u32,
 }
+
+impl<'a> TokenCall<'a> {
+    /// A token-endpoint POST of the form `body` (the class of a dial to an upstream data source).
+    pub(crate) fn token(
+        url: &'a str,
+        body: &'a [u8],
+        max_body: u64,
+        headers: &'a [(&'a str, &'a [u8])],
+    ) -> Self {
+        TokenCall {
+            url,
+            body,
+            max_body,
+            method: "POST",
+            headers,
+            egress: egress::PROVIDER,
+        }
+    }
+}
+
+/// The request headers of every token call. FETCH passes encoded response bodies through unchanged.
+pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
+    ("content-type", b"application/x-www-form-urlencoded"),
+    ("accept", b"application/json"),
+    ("accept-encoding", b"identity"),
+];
 
 /// A token endpoint's answer, as the FETCH returned it: header names lowercase (the host's), the body (it holds
 /// the access and refresh tokens) zeroized on drop.
@@ -42,7 +76,8 @@ pub(crate) trait Io: Sync {
         &self,
         handle: SecretHandle,
     ) -> impl Future<Output = Result<SecureVec, NeedErr>> + Send;
-    /// One POST to a token endpoint (the FETCH Need, egress class PROVIDER, the policy roots).
+    /// One FETCH (the FETCH Need, the policy roots): a token-endpoint POST (egress class PROVIDER), or a discovered
+    /// connection's metadata GET or registration POST (the class the call names).
     fn post(
         &self,
         call: &TokenCall<'_>,
@@ -69,13 +104,6 @@ impl HostIo {
         HostIo { cx }
     }
 }
-
-/// The request headers of every token call. FETCH passes encoded response bodies through unchanged.
-const FORM_HEADERS: &[(&str, &[u8])] = &[
-    ("content-type", b"application/x-www-form-urlencoded"),
-    ("accept", b"application/json"),
-    ("accept-encoding", b"identity"),
-];
 
 impl Io for HostIo {
     fn now_s(&self) -> u64 {
@@ -112,16 +140,16 @@ impl Io for HostIo {
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
         let fetch = Fetch {
-            method: "POST",
+            method: call.method,
             url: call.url,
-            headers: FORM_HEADERS,
+            headers: call.headers,
             body: call.body,
             max_body: call.max_body,
             trust: TrustHandle::NONE,
             cert: None,
-            // The class of a dial to an upstream data source (core's generic providers library); core's guard
-            // judges the destination.
-            egress: egress::PROVIDER,
+            // The call's class (a token endpoint: an upstream data source, core's generic providers library; a
+            // metadata document: the open web); core's guard judges the destination.
+            egress: call.egress,
         };
         self.cx.need(&fetch).await
     }
