@@ -12,12 +12,13 @@
 //! grant as `GRANT_UPDATE`.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::need::egress;
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::Outbound;
 use busbar_plugin_sdk::typed::Full;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
-use crate::connect::Grant;
+use crate::connect::{self, Found, Grant};
 use crate::errors;
 use crate::form::Form;
 use crate::io::{credential_text, Io};
@@ -42,6 +43,8 @@ const BEARER_PREFIX: &[u8] = b"Bearer ";
 pub(crate) struct Ask {
     pub scope: Option<String>,
     pub grant: Option<Grant>,
+    /// A discovered connection's grant: the server and client its refresh presents.
+    pub found: Option<Found>,
     pub min_valid_s: u64,
 }
 
@@ -53,16 +56,18 @@ impl Ask {
         grant: Option<&[u8]>,
         min_valid_s: u64,
     ) -> Result<Ask, Fail> {
-        let grant = match (binding, grant) {
-            (Binding::Connection(_), Some(blob)) => Some(
-                Grant::decode(blob)
-                    .ok_or_else(|| connect_required("the held connection could not be read"))?,
-            ),
-            _ => None,
+        let (grant, found) = match (binding, grant) {
+            (Binding::Connection(_), Some(blob)) => {
+                let (grant, found) = Grant::decode_found(blob)
+                    .ok_or_else(|| connect_required("the held connection could not be read"))?;
+                (Some(grant), found)
+            }
+            _ => (None, None),
         };
         Ok(Ask {
             scope: scope.map(str::to_owned),
             grant,
+            found,
             min_valid_s,
         })
     }
@@ -289,6 +294,16 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     let Some(grant) = ask.grant else {
         return Err(connect_required("no connection is held for this upstream"));
     };
+    // A grant is presented only by the form that made it, and a discovered one only for this resource.
+    match (&ask.found, cfg.discovered) {
+        (Some(found), true) if crate::discover::covers(&found.resource, &cfg.resource) => {}
+        (None, false) => {}
+        _ => {
+            return Err(connect_required(
+                "the held connection was made for another resource or authorization server form",
+            ));
+        }
+    }
     let now = io.now_s();
     let remaining = grant.expires_at.saturating_sub(now);
     if remaining > 0 && remaining >= ask.min_valid_s {
@@ -307,18 +322,54 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     };
     let form = Form::new()
         .pair("grant_type", "refresh_token")
-        .pair("refresh_token", credential_text(refresh))
-        .pair("client_id", &cfg.client_id)
-        .pair("resource", &cfg.resource);
-    let token = match token::exchange(
-        io,
-        &cfg.token_endpoint,
-        form,
-        cfg.max_response,
-        GrantUse::Outbound,
-    )
-    .await
-    {
+        .pair("refresh_token", credential_text(refresh));
+    // A discovered grant refreshes at the server it came from, with the client it was issued to; a configured one
+    // at the configured server. A configured connection never takes a discovered grant's server, nor the reverse.
+    let exchange = match (&ask.found, cfg.discovered) {
+        (Some(found), true) if !crate::discover::covers(&found.resource, &cfg.resource) => {
+            return Err(connect_required(
+                "the held connection was made for another resource",
+            ));
+        }
+        (Some(found), true) => {
+            let (form, basic) = connect::client_auth(
+                form,
+                &found.client_id,
+                found.auth,
+                found.client_secret.as_deref(),
+            )?;
+            let form = form.pair("resource", &found.resource);
+            token::exchange_as(
+                io,
+                &found.token_endpoint,
+                form,
+                basic,
+                egress::OPEN_WEB,
+                cfg.max_response,
+                GrantUse::Outbound,
+            )
+            .await
+        }
+        (None, false) => {
+            let form = form
+                .pair("client_id", &cfg.client_id)
+                .pair("resource", &cfg.resource);
+            token::exchange(
+                io,
+                &cfg.token_endpoint,
+                form,
+                cfg.max_response,
+                GrantUse::Outbound,
+            )
+            .await
+        }
+        _ => {
+            return Err(connect_required(
+                "the held connection was made with another authorization server form",
+            ));
+        }
+    };
+    let token = match exchange {
         Ok(token) => token,
         Err(Rejected::InvalidGrant) => {
             return Err(connect_required(
@@ -334,7 +385,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         expires_at: io.now_s().saturating_add(expires_in),
         scope: token.scope.or(grant.scope),
     };
-    let update = next.encode()?;
+    let update = next.encode_with(ask.found.as_ref())?;
     Ok(Answer {
         token: next.access,
         cache_s: expires_in,

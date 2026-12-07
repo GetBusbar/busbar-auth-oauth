@@ -17,11 +17,20 @@
 //! Core mints the state key and the nonce and keeps STATE in a sealed server-side row, so the verifier never
 //! reaches the user agent. Core sends no PKCE of its own; this plugin mints the pair.
 //!
-//! **STATE layout.** One JSON object with exactly the named members `issuer`, `resource` and `verifier` (all
-//! strings; `verifier` is the 43-character base64url code_verifier). JSON members are self-delimiting and named, so
-//! no value can run into another; a duplicate or missing member, a verifier of another length or alphabet, or bytes
-//! that are not this object are REFUSED SECURITY_CHECK at COMPLETE. The encoded STATE and its decode arena are held
-//! in the shared guarded byte owner, wiped on drop.
+//! **Discovered connections.** A connection that configures no authorization server finds it at each BEGIN
+//! ([`crate::discover`]: the member's challenge, L_CHALLENGE, and the caller's prior grant, L_PRIOR_GRANT, are
+//! read there) and seals what it found in STATE: the issuer, the resource indicator it sent, the token endpoint,
+//! the client and how that client authenticates, and whether the server promised RFC 9207 `iss`. COMPLETE
+//! exchanges the code with exactly that, and the GRANT carries the same so a refresh reaches the same server with
+//! the same client. A confidential client (a configured credential, or a registration that issued a secret)
+//! authenticates with HTTP Basic or in the form body (RFC 6749 section 2.3.1), as it was registered.
+//!
+//! **STATE layout.** One JSON object with the named members `issuer`, `resource` and `verifier` (all strings;
+//! `verifier` is the 43-character base64url code_verifier), and for a discovered connection also
+//! `token_endpoint`, `client_id`, `auth`, and the optional `client_secret`, `scope` and `iss_required`. JSON
+//! members are self-delimiting and named, so no value can run into another; a duplicate, unknown or missing member,
+//! a verifier of another length or alphabet, or bytes that are not this object are REFUSED SECURITY_CHECK at
+//! COMPLETE. The encoded STATE and its decode arena are held in the shared guarded byte owner, wiped on drop.
 
 use std::io::{self, Write};
 
@@ -33,6 +42,7 @@ use busbar_plugin_sdk::typed::auth::{Deny, LoginRecord, Step};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
+use crate::discover::{self, TokenAuth};
 use crate::form::{self, Form};
 use crate::io::{credential_text, scrub_stack, Io};
 use crate::token::{self, plain_word, GrantUse, Rejected};
@@ -47,6 +57,17 @@ pub(crate) struct Grant {
     pub scope: Option<String>,
 }
 
+/// Where a discovered connection's grant came from: what its refresh presents, to whom.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Found {
+    pub issuer: String,
+    pub resource: String,
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub client_secret: Option<SecureVec>,
+    pub auth: TokenAuth,
+}
+
 /// The encoded grant, borrowed.
 #[derive(Serialize)]
 struct WireRef<'a> {
@@ -56,6 +77,18 @@ struct WireRef<'a> {
     expires_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_endpoint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<&'a str>,
 }
 
 /// The encoded grant, borrowed from guarded input and the shared decoder's guarded arena.
@@ -68,6 +101,18 @@ struct Wire<'a> {
     expires_at: u64,
     #[serde(default, borrow)]
     scope: Option<&'a str>,
+    #[serde(default, borrow)]
+    issuer: Option<&'a str>,
+    #[serde(default, borrow)]
+    resource: Option<&'a str>,
+    #[serde(default, borrow)]
+    token_endpoint: Option<&'a str>,
+    #[serde(default, borrow)]
+    client_id: Option<&'a str>,
+    #[serde(default, borrow)]
+    client_secret: Option<&'a str>,
+    #[serde(default, borrow)]
+    auth: Option<&'a str>,
 }
 
 /// The serialized JSON byte limit within the published host's 64 KiB record, after its 16-byte IV and 32-byte MAC.
@@ -94,12 +139,26 @@ impl Write for GrantWriter {
 
 impl Grant {
     /// Encode the grant within the JSON byte limit of the host's sealed record.
+    #[cfg(test)]
     pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
+        self.encode_with(None)
+    }
+
+    /// Encode the grant within the host's sealed record limit, with a discovered connection's server and client beside the tokens.
+    pub(crate) fn encode_with(&self, found: Option<&Found>) -> Result<SecureVec, Fail> {
         let wire = WireRef {
             access: credential_text(&self.access),
             refresh: self.refresh.as_deref().map(credential_text),
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
+            issuer: found.map(|f| f.issuer.as_str()),
+            resource: found.map(|f| f.resource.as_str()),
+            token_endpoint: found.map(|f| f.token_endpoint.as_str()),
+            client_id: found.map(|f| f.client_id.as_str()),
+            client_secret: found
+                .and_then(|f| f.client_secret.as_deref())
+                .map(credential_text),
+            auth: found.map(|f| f.auth.word()),
         };
         let mut writer = GrantWriter(SecureVec::new());
         sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
@@ -116,7 +175,13 @@ impl Grant {
     }
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
+        Grant::decode_found(bytes).map(|(grant, _)| grant)
+    }
+
+    /// The grant `bytes` hold, or None when they are not one this plugin wrote, with a discovered connection's server and client when the grant states them.
+    pub(crate) fn decode_found(bytes: &[u8]) -> Option<(Grant, Option<Found>)> {
         let mut decoded = SecureVec::zeroed(bytes.len());
         let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, &mut decoded);
         // No stack scrub here: this runs on every proxied request and the grant already lives in core's
@@ -125,15 +190,50 @@ impl Grant {
         if wire.access.is_empty() {
             return None;
         }
-        Some(Grant {
-            access: SecureVec::from(wire.access.as_bytes()),
-            refresh: wire
-                .refresh
-                .filter(|r| !r.is_empty())
-                .map(|r| SecureVec::from(r.as_bytes())),
-            expires_at: wire.expires_at,
-            scope: wire.scope.map(str::to_owned),
-        })
+        // A discovered grant states its server and client whole, or it is not one this plugin wrote.
+        let found = match (
+            wire.issuer,
+            wire.resource,
+            wire.token_endpoint,
+            wire.client_id,
+            wire.auth,
+        ) {
+            (None, None, None, None, None) if wire.client_secret.is_none() => None,
+            (Some(issuer), Some(resource), Some(token_endpoint), Some(client_id), Some(auth)) => {
+                let auth = TokenAuth::from_word(auth)?;
+                let client_secret = wire
+                    .client_secret
+                    .filter(|s| !s.is_empty())
+                    .map(|s| SecureVec::from(s.as_bytes()));
+                if (auth == TokenAuth::None) != client_secret.is_none()
+                    || client_id.is_empty()
+                    || token_endpoint.is_empty()
+                {
+                    return None;
+                }
+                Some(Found {
+                    issuer: issuer.to_owned(),
+                    resource: resource.to_owned(),
+                    token_endpoint: token_endpoint.to_owned(),
+                    client_id: client_id.to_owned(),
+                    client_secret,
+                    auth,
+                })
+            }
+            _ => return None,
+        };
+        Some((
+            Grant {
+                access: SecureVec::from(wire.access.as_bytes()),
+                refresh: wire
+                    .refresh
+                    .filter(|r| !r.is_empty())
+                    .map(|r| SecureVec::from(r.as_bytes())),
+                expires_at: wire.expires_at,
+                scope: wire.scope.map(str::to_owned),
+            },
+            found,
+        ))
     }
 }
 
@@ -153,6 +253,23 @@ struct State<'a> {
     resource: &'a str,
     #[serde(borrow)]
     verifier: &'a str,
+    // A discovered connection's server and client (absent for a configured one).
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    token_endpoint: Option<&'a str>,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    client_id: Option<&'a str>,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    auth: Option<&'a str>,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    iss_required: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl State<'_> {
@@ -179,6 +296,10 @@ pub(crate) struct Begin {
     redirect_uri: Option<String>,
     state_key: Option<String>,
     scope: Option<String>,
+    /// L_CHALLENGE: the member's `Bearer` challenge (auth revision 2).
+    challenge: Option<String>,
+    /// L_PRIOR_GRANT: the caller's stored grant (auth revision 2), guarded.
+    prior_grant: Option<SecureVec>,
 }
 
 /// COMPLETE's inputs.
@@ -208,6 +329,8 @@ impl LoginIn {
             redirect_uri: None,
             state_key: None,
             scope: None,
+            challenge: None,
+            prior_grant: None,
         };
         let mut complete = Complete {
             connect: false,
@@ -229,6 +352,8 @@ impl LoginIn {
                 }
                 LoginRecord::StateKey(body) => begin.state_key = Some(text(body)?.to_owned()),
                 LoginRecord::Scope(body) => begin.scope = Some(text(body)?.to_owned()),
+                LoginRecord::Challenge(body) => begin.challenge = Some(text(body)?.to_owned()),
+                LoginRecord::PriorGrant(body) => begin.prior_grant = Some(SecureVec::from(body)),
                 LoginRecord::CallbackQuery(body) => {
                     complete.callback_query = Some(SecureVec::from(text(body)?.as_bytes()));
                 }
@@ -268,7 +393,7 @@ pub(crate) async fn login<I: Io>(
     step: LoginIn,
 ) -> Result<LoginAnswer, Fail> {
     match step {
-        LoginIn::Begin(input) => begin(io, conn, &input),
+        LoginIn::Begin(input) => begin(io, conn, &input).await,
         LoginIn::Complete(input) => complete(io, conn, input).await,
     }
 }
@@ -311,7 +436,16 @@ fn challenge_of<I: Io>(io: &I, verifier: &[u8]) -> Result<String, Fail> {
     ))
 }
 
-fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
+/// The authorization server and client one login runs against: configured, or found at BEGIN.
+struct Server<'a> {
+    issuer: &'a str,
+    authorization_endpoint: &'a str,
+    resource: &'a str,
+    client_id: &'a str,
+    scope: Option<String>,
+}
+
+async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer, Fail> {
     if !input.connect {
         return Err(only_connect());
     }
@@ -323,41 +457,101 @@ fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginAnswer,
         .state_key
         .as_deref()
         .ok_or_else(|| missing("the login carries no L_STATE_KEY"))?;
+    let core_scope = input.scope.as_deref().filter(|s| !s.trim().is_empty());
+    let found = if conn.discovered {
+        let prior = input.prior_grant.as_deref().and_then(Grant::decode_found);
+        let found = discover::discover(
+            io,
+            conn,
+            &discover::Ask {
+                redirect_uri,
+                scope: core_scope,
+                challenge: input.challenge.as_deref(),
+                prior_scope: prior.as_ref().and_then(|(grant, _)| grant.scope.as_deref()),
+                prior_found: prior.as_ref().and_then(|(_, found)| found.as_ref()),
+            },
+        )
+        .await;
+        // The prior grant's decode and a registration's have returned: their dead frames held token lanes.
+        scrub_stack();
+        Some(found?)
+    } else {
+        None
+    };
     let verifier = new_verifier(io)?;
     let challenge = challenge_of(io, &verifier)?;
-    let scope = match input.scope.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) => Some(s.to_owned()),
-        None if conn.scopes.is_empty() => None,
-        None => Some(conn.scopes.join(" ")),
+    let server = match &found {
+        Some(found) => Server {
+            issuer: &found.issuer,
+            authorization_endpoint: &found.authorization_endpoint,
+            resource: &found.resource,
+            client_id: &found.client.id,
+            scope: found.scope.clone(),
+        },
+        None => Server {
+            issuer: &conn.issuer,
+            authorization_endpoint: &conn.authorization_endpoint,
+            resource: &conn.resource,
+            client_id: &conn.client_id,
+            scope: match core_scope {
+                Some(s) => Some(s.to_owned()),
+                None if conn.scopes.is_empty() => None,
+                None => Some(conn.scopes.join(" ")),
+            },
+        },
     };
     let query = Form::new()
         .pair("response_type", "code")
-        .pair("client_id", &conn.client_id)
+        .pair("client_id", server.client_id)
         .pair("redirect_uri", redirect_uri)
-        .pair_opt("scope", scope.as_deref())
+        .pair_opt("scope", server.scope.as_deref())
         .pair("state", state_key)
         .pair("code_challenge", &challenge)
         .pair("code_challenge_method", "S256")
-        .pair("resource", &conn.resource)
+        .pair("resource", server.resource)
         .into_query();
     let state = State {
-        issuer: &conn.issuer,
-        resource: &conn.resource,
+        issuer: server.issuer,
+        resource: server.resource,
         verifier: credential_text(&verifier),
+        token_endpoint: found.as_ref().map(|f| f.token_endpoint.as_str()),
+        client_id: found.as_ref().map(|f| f.client.id.as_str()),
+        client_secret: found
+            .as_ref()
+            .and_then(|f| f.client.secret.as_deref())
+            .map(credential_text),
+        auth: found.as_ref().map(|f| f.client.auth.word()),
+        scope: found.as_ref().and_then(|f| f.scope.as_deref()),
+        iss_required: found.as_ref().is_some_and(|f| f.iss_required),
     }
     .encode()?;
-    Ok(LoginAnswer::Redirect {
-        url: form::with_query(&conn.authorization_endpoint, &query).ok_or_else(|| {
+    let url = form::with_query(server.authorization_endpoint, &query).ok_or_else(|| {
+        if found.is_some() {
+            Fail::failed_because(
+                failed::F_UPSTREAM,
+                "the authorization server's authorization_endpoint repeats a login parameter",
+            )
+        } else {
             crate::config::config_refusal(
                 "settings.authorization_endpoint: query repeats a login parameter",
             )
-        })?,
-        state,
-    })
+        }
+    })?;
+    Ok(LoginAnswer::Redirect { url, state })
+}
+
+/// What COMPLETE sends the token endpoint, checked against the sealed STATE.
+struct Exchange {
+    form: Form,
+    token_endpoint: String,
+    /// A client authenticating with HTTP Basic: the guarded `authorization` value.
+    basic: Option<SecureVec>,
+    /// The discovered server and client the grant records, with the scope the login asked for.
+    found: Option<(Found, Option<String>)>,
 }
 
 /// Check the sealed state and build the request before releasing the callback, state and decoded code.
-fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, Fail> {
+fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchange, Fail> {
     if !input.connect {
         return Err(only_connect());
     }
@@ -382,20 +576,58 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
     if !is_verifier(state.verifier) {
         return Err(security("the login state holds no code verifier"));
     }
-    if state.issuer != conn.issuer || state.resource != conn.resource {
-        return Err(security("the login state is not this connection's"));
-    }
+    // A configured connection's STATE names its configured server; a discovered one's names the server BEGIN
+    // found for this connection's resource, and the client it presented there.
+    let found = if conn.discovered {
+        let (Some(token_endpoint), Some(client_id), Some(auth)) =
+            (state.token_endpoint, state.client_id, state.auth)
+        else {
+            return Err(security("the login state is not this connection's"));
+        };
+        let auth = TokenAuth::from_word(auth)
+            .ok_or_else(|| security("the login state is not this connection's"))?;
+        let client_secret = state.client_secret.map(|s| SecureVec::from(s.as_bytes()));
+        if !discover::covers(state.resource, &conn.resource)
+            || client_id.is_empty()
+            || !discover::usable(token_endpoint)
+            || (auth == TokenAuth::None) != client_secret.is_none()
+        {
+            return Err(security("the login state is not this connection's"));
+        }
+        Some(Found {
+            issuer: state.issuer.to_owned(),
+            resource: state.resource.to_owned(),
+            token_endpoint: token_endpoint.to_owned(),
+            client_id: client_id.to_owned(),
+            client_secret,
+            auth,
+        })
+    } else {
+        if state.issuer != conn.issuer
+            || state.resource != conn.resource
+            || state.token_endpoint.is_some()
+            || state.client_id.is_some()
+        {
+            return Err(security("the login state is not this connection's"));
+        }
+        None
+    };
     let verifier = state.verifier;
-    // RFC 9207: a stated issuer must match the configured issuer, including on a provider refusal.
-    // Providers that omit it still work.
+    // RFC 9207: a stated issuer must match the login's issuer, including on a provider refusal. Providers that
+    // omit it still work, unless their metadata promised it.
     let issuer = form::query_issuer(query).map_err(security)?;
-    if issuer
-        .as_deref()
-        .is_some_and(|issuer| issuer != conn.issuer.as_bytes())
-    {
-        return Err(security(
-            "the authorization response names an issuer other than the configured one",
-        ));
+    match issuer.as_deref() {
+        Some(stated) if stated != state.issuer.as_bytes() => {
+            return Err(security(
+                "the authorization response names an issuer other than the configured one",
+            ));
+        }
+        None if state.iss_required => {
+            return Err(security(
+                "the authorization response names no issuer, which its authorization server promised",
+            ));
+        }
+        _ => {}
     }
     if let Some(raw) = form::query_field(query, "error") {
         let decoded = form::decode(raw);
@@ -437,39 +669,100 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Form, F
                 },
             )
         })?;
-    Ok(Form::new()
+    let (client_id, token_endpoint) = match &found {
+        Some(found) => (found.client_id.as_str(), found.token_endpoint.clone()),
+        None => (conn.client_id.as_str(), conn.token_endpoint.clone()),
+    };
+    let form = Form::new()
         .pair("grant_type", "authorization_code")
         .pair("code", credential_text(&code))
-        .pair("redirect_uri", redirect_uri)
-        .pair("client_id", &conn.client_id)
+        .pair("redirect_uri", redirect_uri);
+    let (form, basic) = match &found {
+        Some(found) => client_auth(form, client_id, found.auth, found.client_secret.as_deref())?,
+        None => (form.pair("client_id", client_id), None),
+    };
+    let form = form
         .pair("code_verifier", verifier)
-        .pair("resource", &conn.resource))
+        .pair("resource", state.resource);
+    let scope = state.scope.map(str::to_owned);
+    Ok(Exchange {
+        form,
+        token_endpoint,
+        basic,
+        found: found.map(|found| (found, scope)),
+    })
+}
+
+/// The client's authentication on a token request (RFC 6749 section 2.3.1): a public client names its
+/// `client_id` in the form; `client_secret_post` adds its secret there; `client_secret_basic` sends both in
+/// HTTP Basic instead.
+pub(crate) fn client_auth(
+    form: Form,
+    client_id: &str,
+    auth: TokenAuth,
+    secret: Option<&[u8]>,
+) -> Result<(Form, Option<SecureVec>), Fail> {
+    match (auth, secret) {
+        (TokenAuth::None, _) => Ok((form.pair("client_id", client_id), None)),
+        (TokenAuth::Secret(crate::config::ClientAuth::Post), Some(secret)) => Ok((
+            form.pair("client_id", client_id)
+                .pair("client_secret", credential_text(secret)),
+            None,
+        )),
+        (TokenAuth::Secret(crate::config::ClientAuth::Basic), Some(secret)) => {
+            Ok((form, Some(discover::basic(client_id, secret)?)))
+        }
+        (TokenAuth::Secret(_), None) => Err(security("the connection's client holds no secret")),
+    }
 }
 
 async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
-    let body = authorization_code_form(conn, input);
+    let exchange = authorization_code_form(conn, input);
     // The STATE decode has returned (success or refusal): its dead frames held lanes of the verifier.
     scrub_stack();
-    let body = body?;
-    let token = token::exchange(
+    let exchange = exchange?;
+    let token = token::exchange_as(
         io,
-        &conn.token_endpoint,
-        body,
+        &exchange.token_endpoint,
+        exchange.form,
+        exchange.basic,
+        if exchange.found.is_some() {
+            // A discovered token endpoint is a public document's host: the open web.
+            busbar_plugin_sdk::need::egress::OPEN_WEB
+        } else {
+            busbar_plugin_sdk::need::egress::PROVIDER
+        },
         conn.max_response,
         GrantUse::Complete,
     )
     .await
-    .map_err(|rejected| match rejected {
-        Rejected::InvalidGrant => security("the authorization code or its binding was rejected"),
-        Rejected::Fail(fail) => fail,
+    .map_err(|rejected| {
+        // A public client this instance remembered that the server no longer takes is forgotten: the next
+        // login registers again.
+        if let (Rejected::Fail(_), Some((found, _))) = (&rejected, &exchange.found) {
+            if found.auth == TokenAuth::None {
+                discover::forget(conn, &found.issuer, &found.client_id);
+            }
+        }
+        match rejected {
+            Rejected::InvalidGrant => {
+                security("the authorization code or its binding was rejected")
+            }
+            Rejected::Fail(fail) => fail,
+        }
     })?;
+    let (found, asked) = match exchange.found {
+        Some((found, asked)) => (Some(found), asked),
+        None => (None, None),
+    };
     let grant = Grant {
         access: token.access,
         refresh: token.refresh,
         expires_at: io.now_s().saturating_add(token.expires_in),
-        scope: token.scope,
+        // An authorization server that grants exactly what was asked may state no scope (RFC 6749 section 5.1).
+        scope: token.scope.or(asked),
     };
-    Ok(LoginAnswer::Grant(grant.encode()?))
+    Ok(LoginAnswer::Grant(grant.encode_with(found.as_ref())?))
 }
 
 #[cfg(test)]

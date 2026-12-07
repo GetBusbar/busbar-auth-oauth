@@ -11,7 +11,8 @@
 //! * `oauth-client-credentials` (RFC 6749 §4.4): the credential is `client_id:client_secret`.
 //! * `token-exchange` (RFC 8693): the credential is busbar's own subject token; the per-call down-scope comes
 //!   as O_SCOPE (`STYLE_SCOPE`).
-//! * `caller-connection` (§8.3 caller connections): a public PKCE client. `login` with L_CONNECT runs the
+//! * `caller-connection` (§8.3 caller connections): a PKCE client of an authorization server the operator
+//!   configures, or one each login discovers from the upstream's challenge and metadata (`discover`). `login` with L_CONNECT runs the
 //!   authorization-code flow with a PKCE pair it mints itself (host `random` and `digest`; the verifier rides in
 //!   the STATE core seals) and answers the caller's GRANT; `outbound` presents the
 //!   caller's grant (O_CALLER_GRANT, `STYLE_CALLER`), refreshing it when its remaining validity is below
@@ -48,6 +49,7 @@
 mod access;
 mod config;
 mod connect;
+mod discover;
 mod form;
 mod io;
 mod jwks;
