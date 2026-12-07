@@ -58,6 +58,10 @@ rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
 
+# No `unsafe` in first-party source (the plugin `export!` macro compiles under forbid).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 # busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by git rev; heal re-renders the rev.
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "fd5897400cf0f475968dfe7fbc53606b5c8ed672", version = "=1.6.0-rc.2", features = ["json"] }
