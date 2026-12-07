@@ -9,6 +9,7 @@
 //! Provider response bodies and secret values stay out of Fail text, logs, and error context.
 
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::need::egress;
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::NeedErr;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -79,12 +80,29 @@ pub(crate) async fn exchange<I: Io>(
     max_body: u64,
     grant_use: GrantUse,
 ) -> Result<Token, Rejected> {
-    let call = TokenCall {
-        url,
-        body: form.bytes(),
-        max_body,
-    };
+    exchange_as(io, url, form, None, egress::PROVIDER, max_body, grant_use).await
+}
+
+/// [`exchange`] for a client that authenticates with HTTP Basic (RFC 6749 section 2.3.1): `basic` is the guarded
+/// `authorization` header value. The form and the header are wiped before the reply is interpreted.
+pub(crate) async fn exchange_as<I: Io>(
+    io: &I,
+    url: &str,
+    form: Form,
+    basic: Option<SecureVec>,
+    egress: u32,
+    max_body: u64,
+    grant_use: GrantUse,
+) -> Result<Token, Rejected> {
+    let mut headers: Vec<(&str, &[u8])> = crate::io::FORM_HEADERS.to_vec();
+    if let Some(value) = basic.as_deref() {
+        headers.push(("authorization", value));
+    }
+    let mut call = TokenCall::token(url, form.bytes(), max_body, &headers);
+    call.egress = egress;
     let reply = io.post(&call).await;
+    drop(headers);
+    drop(basic);
     drop(form);
     let reply = reply.map_err(|e| Rejected::Fail(unreached(e)))?;
     if !(200..300).contains(&reply.status) {
