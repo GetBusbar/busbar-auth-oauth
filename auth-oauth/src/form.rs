@@ -146,3 +146,9 @@ pub(crate) fn with_query(base: &str, query: &str) -> Option<String> {
     url.push_str(query);
     Some(url)
 }
+
+/// Appends `text` form-encoded (every byte outside the unreserved set percent-encoded) to `out`, a guarded buffer:
+/// a secret is never copied out.
+pub(crate) fn encode_into(out: &mut SecureVec, text: &str) {
+    extend(out, text);
+}

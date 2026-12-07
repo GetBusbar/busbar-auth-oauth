@@ -69,7 +69,9 @@ impl Style {
     pub(crate) const fn flags(self) -> Option<Consumes> {
         match self {
             Style::TokenExchange => Some(Consumes::SCOPE),
-            Style::Connection => Some(Consumes::CALLER),
+            // STYLE_CHALLENGE (IF §12.12 C1-C6): core dials the member once without a grant and hands the
+            // member's `Bearer` challenge to BEGIN (L_CHALLENGE), which a discovered connection reads.
+            Style::Connection => Some(Consumes::CALLER.and(Consumes::CHALLENGE)),
             Style::JwtBearer | Style::ClientCredentials => None,
         }
     }
@@ -103,6 +105,8 @@ impl Style {
                 r#""client_id":{"type":["string","null"]},"redirect_uri":{"type":["string","null"]},"#,
                 r#""authorization_endpoint":{"type":["string","null"]},"token_endpoint":{"type":["string","null"]},"#,
                 r#""scopes":{"type":["array","null"],"items":{"type":"string"}},"#,
+                r#""client_id_metadata_document":{"type":["string","null"]},"#,
+                r#""token_endpoint_auth_method":{"enum":["client_secret_basic","client_secret_post",null]},"#,
                 r#""token_url":{"type":["string","null"]},"token_uri":{"type":["string","null"]},"#,
                 r#""scope":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
                 r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
@@ -129,6 +133,8 @@ impl Style {
                 "authorization_endpoint",
                 "token_endpoint",
                 "scopes",
+                "client_id_metadata_document",
+                "token_endpoint_auth_method",
                 "max_response_bytes",
             ],
         }
@@ -169,6 +175,10 @@ pub(crate) struct Settings {
     pub token_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_metadata_document: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
 }
 
 impl Settings {
@@ -196,6 +206,14 @@ impl Settings {
         );
         note("token_endpoint", self.token_endpoint.is_some());
         note("scopes", self.scopes.is_some());
+        note(
+            "client_id_metadata_document",
+            self.client_id_metadata_document.is_some(),
+        );
+        note(
+            "token_endpoint_auth_method",
+            self.token_endpoint_auth_method.is_some(),
+        );
         keys
     }
 
@@ -340,11 +358,18 @@ impl Instance {
     pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
         use busbar_plugin_sdk::need::egress;
         match self {
-            Instance::Outbound(binding) => binding
-                .endpoints()
-                .into_iter()
-                .map(|url| (url, egress::PROVIDER))
-                .collect(),
+            Instance::Outbound(binding) => {
+                // A discovered connection's metadata documents are public documents (the open-web class).
+                let class = match binding.connection() {
+                    Some(c) if c.discovered => egress::OPEN_WEB,
+                    _ => egress::PROVIDER,
+                };
+                binding
+                    .endpoints()
+                    .into_iter()
+                    .map(|url| (url, class))
+                    .collect()
+            }
             Instance::Verify(cfg) => vec![(cfg.jwks_url.as_str(), egress::OPEN_WEB)],
         }
     }
@@ -500,6 +525,36 @@ fn optional_nonblank(value: &Option<String>, key: &str) -> Result<Option<String>
     }
 }
 
+/// The `resource` of a discovered connection: the protected resource's canonical URI, which the login dials for its
+/// protected resource metadata (RFC 9728) and states as the resource indicator (RFC 8707). An http(s) URL with an
+/// authority and no fragment, plaintext only toward loopback.
+fn discovered_resource(resource: &str) -> Result<String, Fail> {
+    validate_endpoint_setting(resource, "resource")?;
+    Ok(resource.to_owned())
+}
+
+/// A Client ID Metadata Document URL: `https` with a path other than `/`, no fragment and no user information.
+fn client_metadata_url(url: &str) -> Result<(), Fail> {
+    let refuse = || {
+        config_refusal(
+            "settings.client_id_metadata_document: must be an https URL with a path, no fragment and no \
+             user information",
+        )
+    };
+    let parsed = Url::parse(url).map_err(|_| refuse())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || parsed.path().is_empty()
+        || parsed.path() == "/"
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
 /// The validated binding: the style, its credential handle and its settings.
 pub(crate) enum Binding {
     /// `jwt-bearer`.
@@ -540,14 +595,60 @@ pub(crate) struct Exchange {
 }
 
 /// `caller-connection` settings: one upstream authorization server a caller consents to.
+///
+/// Two forms. **Configured**: the operator names the authorization server (`issuer`, `authorization_endpoint`,
+/// `token_endpoint`) and its `client_id`. **Discovered** (the protected-resource authorization profile: RFC 9728, RFC 8414, RFC 7591, RFC 8707): the operator names
+/// none of the three, and each login finds the authorization server of `resource` itself, from the member's
+/// challenge or the RFC 9728 metadata, registering with it when no `client_id` is configured
+/// ([`crate::discover`]). In the discovered form `issuer`, `authorization_endpoint` and `token_endpoint` are empty
+/// and never read: the login's sealed STATE and the caller's grant carry what was found.
 pub(crate) struct Connection {
     pub issuer: String,
     pub resource: String,
+    /// The pre-registered client; empty in the discovered form when none is configured (the login registers).
     pub client_id: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub scopes: Vec<String>,
     pub max_response: u64,
+    /// The discovered form: the authorization server is found per login.
+    pub discovered: bool,
+    /// A pre-registered confidential client's secret (the instance's `credential`), with how the token endpoint
+    /// takes it. None: a public client.
+    pub client_secret: Option<(SecretHandle, ClientAuth)>,
+    /// The HTTPS URL of this client's metadata document (a Client ID Metadata Document), used as its `client_id`
+    /// with an authorization server that states `client_id_metadata_document_supported`.
+    pub client_id_metadata_document: Option<String>,
+    /// The public clients this instance registered (RFC 7591), by authorization server: a login re-uses one
+    /// instead of registering again. Bounded; a confidential registration's secret is never kept here.
+    pub registered: std::sync::Mutex<Vec<crate::discover::Remembered>>,
+}
+
+/// How a confidential client authenticates at the token endpoint (RFC 6749 section 2.3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientAuth {
+    /// HTTP Basic with the form-encoded client id and secret.
+    Basic,
+    /// `client_id` and `client_secret` in the form body.
+    Post,
+}
+
+impl ClientAuth {
+    /// The RFC 7591 `token_endpoint_auth_method` word.
+    pub(crate) const fn word(self) -> &'static str {
+        match self {
+            ClientAuth::Basic => "client_secret_basic",
+            ClientAuth::Post => "client_secret_post",
+        }
+    }
+
+    pub(crate) fn from_word(word: &str) -> Option<ClientAuth> {
+        match word {
+            "client_secret_basic" => Some(ClientAuth::Basic),
+            "client_secret_post" => Some(ClientAuth::Post),
+            _ => None,
+        }
+    }
 }
 
 impl Binding {
@@ -583,9 +684,16 @@ impl Binding {
                 style.word()
             ))),
         };
-        if style == Style::Connection && bag.credential.is_some() {
+        if style == Style::Connection
+            && bag.credential.is_some()
+            && settings
+                .client_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
             return Err(config_refusal(
-                "credential: the caller-connection style is a public client and takes none",
+                "credential: the caller-connection style takes a client secret only beside the pre-registered \
+                 client_id it belongs to",
             ));
         }
         Ok(match style {
@@ -619,12 +727,102 @@ impl Binding {
                 max_response,
             }),
             Style::Connection => {
-                let issuer = required(&settings.issuer, "issuer")?.to_owned();
                 let resource = required(&settings.resource, "resource")?.to_owned();
-                let client_id = required(&settings.client_id, "client_id")?.to_owned();
                 // Required of the operator, never read here: each login carries the redirect URI core serves
                 // (L_REDIRECT_URI).
                 required(&settings.redirect_uri, "redirect_uri")?;
+                let scopes = match settings.scopes.clone() {
+                    Some(scopes) if scopes.iter().any(|scope| scope.trim().is_empty()) => {
+                        return Err(config_refusal("settings.scopes: entries must not be blank"));
+                    }
+                    scopes => scopes.unwrap_or_default(),
+                };
+                let client_secret = match bag.credential {
+                    None => {
+                        if settings.token_endpoint_auth_method.is_some() {
+                            return Err(config_refusal(
+                                "settings.token_endpoint_auth_method: a public client (no credential) \
+                                 authenticates with its client_id alone",
+                            ));
+                        }
+                        None
+                    }
+                    Some(c) => {
+                        let method = match settings.token_endpoint_auth_method.as_deref() {
+                            None => ClientAuth::Basic,
+                            Some(word) => ClientAuth::from_word(word).ok_or_else(|| {
+                                config_refusal(
+                                    "settings.token_endpoint_auth_method: one of client_secret_basic, \
+                                     client_secret_post",
+                                )
+                            })?,
+                        };
+                        Some((SecretHandle(c.secret), method))
+                    }
+                };
+                let client_id_metadata_document = match optional_nonblank(
+                    &settings.client_id_metadata_document,
+                    "client_id_metadata_document",
+                )? {
+                    Some(url) => {
+                        client_metadata_url(&url)?;
+                        Some(url)
+                    }
+                    None => None,
+                };
+                let endpoints = [
+                    settings.authorization_endpoint.is_some(),
+                    settings.token_endpoint.is_some(),
+                ];
+                if endpoints.iter().all(|stated| !stated) {
+                    // The discovered form: no endpoint is configured; each login finds the authorization server.
+                    // `issuer` is then a pin: a login that finds another server is a security check. A
+                    // pre-registered client belongs to one server, so it is presented only to the pinned one.
+                    let pin = optional_nonblank(&settings.issuer, "issuer")?;
+                    if let Some(pin) = &pin {
+                        validate_endpoint_setting(pin, "issuer")?;
+                    }
+                    let client_id = optional_nonblank(&settings.client_id, "client_id")?;
+                    if client_id.is_some() && pin.is_none() {
+                        return Err(config_refusal(
+                            "settings.issuer: required beside a pre-registered client_id when the authorization \
+                             server is discovered: the client and its secret are presented only to that issuer",
+                        ));
+                    }
+                    return Ok(Binding::Connection(Connection {
+                        issuer: pin.unwrap_or_default(),
+                        resource: discovered_resource(&resource)?,
+                        client_id: client_id.unwrap_or_default(),
+                        authorization_endpoint: String::new(),
+                        token_endpoint: String::new(),
+                        scopes,
+                        max_response,
+                        discovered: true,
+                        client_secret,
+                        client_id_metadata_document,
+                        registered: std::sync::Mutex::default(),
+                    }));
+                }
+                if endpoints.iter().any(|stated| !stated) {
+                    return Err(config_refusal(
+                        "settings.authorization_endpoint: authorization_endpoint and token_endpoint are configured \
+                         together with issuer, or neither is and each login discovers the authorization server",
+                    ));
+                }
+                if client_secret.is_some() {
+                    return Err(config_refusal(
+                        "credential: a caller-connection that configures its authorization server is a public \
+                         client; a client secret is read only when the server is discovered",
+                    ));
+                }
+                if client_id_metadata_document.is_some() {
+                    return Err(config_refusal(
+                        "settings.client_id_metadata_document: read only when the authorization server is \
+                         discovered",
+                    ));
+                }
+                let issuer = required(&settings.issuer, "issuer")?.to_owned();
+                let client_id = required(&settings.client_id, "client_id")?.to_owned();
                 let authorization_endpoint =
                     url_of(&settings.authorization_endpoint, "authorization_endpoint")?;
                 if let Some((_, query)) = authorization_endpoint.split_once('?') {
@@ -666,15 +864,12 @@ impl Binding {
                     client_id,
                     authorization_endpoint: authorization_endpoint.to_owned(),
                     token_endpoint: url_of(&settings.token_endpoint, "token_endpoint")?.to_owned(),
-                    scopes: match settings.scopes {
-                        Some(scopes) if scopes.iter().any(|scope| scope.trim().is_empty()) => {
-                            return Err(config_refusal(
-                                "settings.scopes: entries must not be blank",
-                            ));
-                        }
-                        scopes => scopes.unwrap_or_default(),
-                    },
+                    scopes,
                     max_response,
+                    discovered: false,
+                    client_secret,
+                    client_id_metadata_document,
+                    registered: std::sync::Mutex::default(),
                 })
             }
         })
@@ -696,6 +891,9 @@ impl Binding {
             Binding::Jwt(j) => vec![j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI)],
             Binding::Client(c) => vec![c.token_url.as_str()],
             Binding::Exchange(e) => vec![e.token_url.as_str()],
+            // A discovered connection dials the resource's origin for its metadata; every other URL it dials is
+            // found per login and judged by its own egress class.
+            Binding::Connection(c) if c.discovered => vec![c.resource.as_str()],
             Binding::Connection(c) => vec![c.token_endpoint.as_str()],
         }
     }

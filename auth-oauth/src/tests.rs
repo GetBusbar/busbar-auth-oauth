@@ -28,6 +28,7 @@ use crate::{errors, migrate, token};
 
 #[path = "custody_tests.rs"]
 mod custody;
+mod discovery;
 mod verdict_facts;
 
 mod rc1_promises;
@@ -1421,6 +1422,8 @@ fn login_walk(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
             atag::L_PASSWORD => LoginRecord::Password(b),
             atag::L_CONNECT => LoginRecord::Connect(b),
             atag::L_SCOPE => LoginRecord::Scope(b),
+            atag::L_CHALLENGE => LoginRecord::Challenge(b),
+            atag::L_PRIOR_GRANT => LoginRecord::PriorGrant(b),
             _ => LoginRecord::Other,
         });
     }
@@ -1937,7 +1940,10 @@ fn every_style_declares_what_it_consumes() {
             ("jwt-bearer", None),
             ("oauth-client-credentials", None),
             ("token-exchange", Some(Consumes::SCOPE)),
-            ("caller-connection", Some(Consumes::CALLER)),
+            (
+                "caller-connection",
+                Some(Consumes::CALLER.and(Consumes::CHALLENGE))
+            ),
         ]
     );
 }
