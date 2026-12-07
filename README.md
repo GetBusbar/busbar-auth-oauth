@@ -38,7 +38,7 @@ A token whose `cnf` names a `jkt` (RFC 9449 DPoP) is accepted only under the `DP
 
 ## Token endpoint egress
 
-Both token endpoint needs are in the `provider` egress class, the class of a dial to an upstream data source. A token endpoint on a private, loopback, link-local or other non-public address is refused by the host connector unless `advanced.allow_destinations` names it (an in-cluster identity provider, for example); once named, it mints over `https`. Plaintext `http` is refused at config for any token endpoint (a service account's own `token_uri` included) whose host is not `localhost` or a loopback address literal, and a URL carrying userinfo is refused. A public endpoint needs no entry.
+Both token endpoint needs are in the `provider` egress class, the class of a dial to an upstream data source. A token endpoint on a private, loopback, link-local or other non-public address is refused by the host's destination guard by default; setting the global `outbound.block_private_addresses` to `false` lifts that block (an in-cluster identity provider, for example). Busbar 1.6 removed `advanced.allow_destinations`. Plaintext `http` is refused at config for any token endpoint (a service account's own `token_uri` included) whose host is not `localhost` or a loopback address literal, and a URL carrying userinfo is refused. A public endpoint needs no entry.
 
 ## Differences from 1.5.5
 
