@@ -1189,6 +1189,99 @@ fn a_client_the_token_endpoint_refuses_is_forgotten_and_an_unreached_one_kept() 
     }
 }
 
+#[test]
+fn a_step_up_replaces_a_refused_public_client_even_with_a_prior_grant() {
+    let b = binding(DISCOVERED);
+    let first = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = begin_on(&first, &b, &begin_with(&[])).unwrap();
+    let callback = complete_input("code=first", &state);
+    let answer = block_on(connect::login(
+        &first,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &callback),
+    ))
+    .unwrap();
+    let LoginAnswer::Grant(prior) = answer else {
+        panic!("COMPLETE answers a grant");
+    };
+    let step_up = begin_with(&[(atag::L_PRIOR_GRANT, std::str::from_utf8(&prior).unwrap())]);
+    let refused = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .draw([4; 32])
+        .reply(400, &[], r#"{"error":"invalid_client"}"#);
+    let (_, state) = begin_on(&refused, &b, &step_up).unwrap();
+    assert!(complete_on(&refused, &b, "code=step-up", &state).is_err());
+
+    let retry = registering(Script::new(5_000, ""), "dyn-2");
+    let (url, _) = begin_on(&retry, &b, &step_up).unwrap();
+    assert_eq!(registrations(&retry), 1);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-2")
+    );
+}
+
+#[test]
+fn a_step_up_replaces_a_public_client_refused_during_refresh() {
+    let first = registering(Script::new(5_000, ""), "dyn-1").reply(
+        200,
+        &[],
+        r#"{"access_token":"tok","token_type":"Bearer","expires_in":120,"refresh_token":"ref"}"#,
+    );
+    let (_, state) = run_begin(&first, DISCOVERED, &begin_with(&[])).unwrap();
+    let prior = run_complete(&first, DISCOVERED, "code=first", &state).unwrap();
+    let b = binding(DISCOVERED);
+    let ask = ask_of(&b, grant_records(&[prior.as_bytes()], 121).as_bytes()).unwrap();
+    let refused = Script::new(5_000, "").reply(400, &[], r#"{"error":"invalid_client"}"#);
+    let fail = fail_of(block_on(mint::outbound(&refused, &b, ask)));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_DENIED)
+    );
+
+    let retry = registering(Script::new(5_000, ""), "dyn-2");
+    let step_up = begin_with(&[(atag::L_PRIOR_GRANT, &prior)]);
+    let (url, _) = begin_on(&retry, &b, &step_up).unwrap();
+    assert_eq!(registrations(&retry), 1);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-2")
+    );
+}
+
+#[test]
+fn a_changed_discovery_issuer_pin_applies_to_pending_logins() {
+    let io = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    let pinned = discovered_with(r#""issuer":"http://localhost:7003""#);
+    let fail = fail_of(run_complete(&io, &pinned, "code=c", &state));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, kind::SECURITY_CHECK)
+    );
+    assert_eq!(io.posts().len(), 3);
+}
+
+#[test]
+fn a_changed_discovery_issuer_pin_applies_to_stored_grants() {
+    let io = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    let grant = run_complete(&io, DISCOVERED, "code=c", &state).unwrap();
+    let pinned = discovered_with(r#""issuer":"http://localhost:7003""#);
+    let ask = ask_of(
+        &binding(&pinned),
+        grant_records(&[grant.as_bytes()], 0).as_bytes(),
+    )
+    .unwrap();
+    let fail = fail_of(mint_with(&io, &pinned, &ask));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONNECT_REQUIRED)
+    );
+    assert_eq!(io.posts().len(), 4);
+}
+
 /// The scope a discovered login asks for: core's L_SCOPE over the challenge's; the challenge's joined with the
 /// prior grant's, each once; configured `scopes` over the metadata's `scopes_supported`. A protected resource that
 /// names several authorization servers is served by the first.
