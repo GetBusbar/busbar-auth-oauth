@@ -26,6 +26,8 @@
 //! is a public document of the open web (core's guard judges it; an instance's `private_reach` is the only lift).
 //! Nothing here is logged; a refusal names what failed, never a URL or a value.
 
+use std::collections::BTreeSet;
+
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::need::egress;
 use busbar_plugin_sdk::secure::SecureVec;
@@ -220,44 +222,95 @@ pub(crate) fn covers(published: &str, configured: &str) -> bool {
 }
 
 /// The `Bearer` challenge's auth-params (RFC 9110 section 11.2: `name = token | quoted-string`, comma separated),
-/// names lower case; `None` when it is not a `Bearer` challenge. A malformed tail ends the walk.
+/// names lower case; `None` when the value holds no `Bearer` challenge. A value may hold several challenges
+/// (RFC 9110 section 11.6.1): the `Bearer` one is found wherever its scheme stands (at the start or after a comma,
+/// never inside a quoted string), and its parameters end where the next challenge's scheme begins. A malformed
+/// tail ends the walk.
 pub(crate) fn bearer_params(challenge: &str) -> Option<Vec<(String, String)>> {
-    let text = challenge.trim_start();
-    let end = text
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(text.len());
-    if !text[..end].eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let mut rest = &text[end..];
-    let mut out = Vec::new();
+    let space = |c: char| c.is_ascii_whitespace();
+    let mut rest = challenge;
+    let mut bearer: Option<Vec<(String, String)>> = None;
     loop {
-        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
-        let Some(eq) = rest.find('=') else { break };
-        let name = rest[..eq].trim();
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        rest = rest.trim_start_matches(|c: char| c == ',' || space(c));
+        let end = rest.find(|c: char| !is_tchar(c)).unwrap_or(rest.len());
+        if end == 0 {
             break;
         }
-        rest = rest[eq + 1..].trim_start();
-        let (value, next) = if let Some(quoted) = rest.strip_prefix('"') {
-            let Some((value, after)) = quoted_string(quoted) else {
+        let name = &rest[..end];
+        let Some(value) = rest[end..].trim_start_matches(space).strip_prefix('=') else {
+            // An auth-scheme: a challenge begins, and the one before it ends.
+            if bearer.is_some() {
+                break;
+            }
+            if name.eq_ignore_ascii_case("bearer") {
+                bearer = Some(Vec::new());
+            }
+            rest = &rest[end..];
+            // A token68 credential after the scheme is no auth-param.
+            let next = rest.trim_start_matches(space);
+            if !next.starts_with(',') {
+                if let Some(len) = token68_len(next) {
+                    rest = &next[len..];
+                }
+            }
+            continue;
+        };
+        let value = value.trim_start_matches(space);
+        let (text, next) = if let Some(quoted) = value.strip_prefix('"') {
+            let Some((text, after)) = quoted_string(quoted) else {
                 break;
             };
-            (value, after)
+            (text, after)
         } else {
-            let stop = rest
-                .find(|c: char| c == ',' || c.is_ascii_whitespace())
-                .unwrap_or(rest.len());
-            (rest[..stop].to_owned(), &rest[stop..])
+            let stop = value
+                .find(|c: char| c == ',' || space(c))
+                .unwrap_or(value.len());
+            (value[..stop].to_owned(), &value[stop..])
         };
         rest = next;
-        out.push((name.to_ascii_lowercase(), value));
+        if let Some(params) = bearer.as_mut() {
+            params.push((name.to_ascii_lowercase(), text));
+        }
     }
-    Some(out)
+    bearer
+}
+
+/// An RFC 9110 section 5.6.2 `tchar`: a character of a token (an auth-scheme or an auth-param name).
+fn is_tchar(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+/// The length of the RFC 9110 section 11.2 `token68` that `text` starts with, when one stands there alone (the
+/// value ends, or a comma follows it).
+fn token68_len(text: &str) -> Option<usize> {
+    let body = text
+        .find(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '+' | '/'))
+        })
+        .unwrap_or(text.len());
+    if body == 0 {
+        return None;
+    }
+    let padded = text.len() - text[body..].trim_start_matches('=').len();
+    let tail = text[padded..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    (tail.is_empty() || tail.starts_with(',')).then_some(padded)
 }
 
 /// One quoted-string's text after its opening quote (RFC 9110 section 5.6.4: `\` escapes the next octet), and
@@ -290,7 +343,8 @@ fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// One metadata GET. `Ok(None)`: the server answered 4xx (no document here; the next candidate is tried).
+/// One metadata GET. `Ok(None)`: the server answered 4xx (no document here; the next candidate is tried). A 408
+/// or 429 is transient (the document may be there): it fails the login rather than reading as absent.
 async fn get<I: Io, T: for<'de> Deserialize<'de>>(
     io: &I,
     url: &str,
@@ -314,21 +368,30 @@ async fn get<I: Io, T: for<'de> Deserialize<'de>>(
             .map_err(|_| {
                 upstream("a metadata document is not the JSON object its specification defines")
             }),
-        400..=499 => Ok(None),
+        // A 408 or 429 is transient (the document may be there): a failure, as a 5xx is, never "no document".
+        400..=499 if !matches!(reply.status, 408 | 429) => Ok(None),
         _ => Err(upstream("a metadata document could not be fetched")),
     }
 }
 
 /// The protected resource metadata locations for `resource` when no challenge names one (RFC 9728 section 3.1):
-/// path-inserted first, then the root.
+/// path-inserted first, then the root. The suffix goes between the host and the resource's path and query, and only
+/// a terminating slash directly after the host is removed: the path keeps its own trailing slash.
 fn resource_metadata_urls(resource: &Url) -> Vec<String> {
     let Some(origin) = origin(resource) else {
         return Vec::new();
     };
-    let path = path_of(resource);
+    let path = match resource.path() {
+        "/" => "",
+        path => path,
+    };
+    let query = resource
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
     let mut urls = Vec::with_capacity(2);
-    if !path.is_empty() {
-        urls.push(format!("{origin}{PRM}{path}"));
+    if !path.is_empty() || !query.is_empty() {
+        urls.push(format!("{origin}{PRM}{path}{query}"));
     }
     urls.push(format!("{origin}{PRM}"));
     urls
@@ -353,15 +416,17 @@ fn server_metadata_urls(issuer: &Url) -> Vec<String> {
 
 /// Every non-blank scope of `lists`, de-duplicated in first-seen order, space joined; `None` when there is none.
 fn join_scopes<'a>(lists: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let mut seen: Vec<&str> = Vec::new();
+    // The server's list may be long (up to the response cap): membership is a set lookup, not a scan.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut joined: Vec<&str> = Vec::new();
     for list in lists {
         for scope in list.split_ascii_whitespace() {
-            if !seen.contains(&scope) {
-                seen.push(scope);
+            if seen.insert(scope) {
+                joined.push(scope);
             }
         }
     }
-    (!seen.is_empty()).then(|| seen.join(" "))
+    (!joined.is_empty()).then(|| joined.join(" "))
 }
 
 /// Find the authorization server of `conn`'s resource and the client to present to it (the module docs).
@@ -575,9 +640,24 @@ async fn client<I: Io>(
         });
     }
     // The client the caller's prior grant registered with this same authorization server (SEP-2352: a client is
-    // never presented to another one).
+    // never presented to another one). A client the server may not hold alone (a Client ID Metadata Document: the
+    // configured one, or any client id that is an https URL; or a client with a secret) is re-used only while the
+    // server's current metadata states `iss`; otherwise the client is chosen as a fresh login chooses it.
     if let Some(found) = ask.prior_found {
-        if found.issuer == issuer && found.token_endpoint == token_endpoint {
+        let shared_client = conn.client_id_metadata_document.as_deref()
+            == Some(found.client_id.as_str())
+            || found
+                .client_id
+                .get(..8)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+            // A confidential client: this instance remembers only public registrations, so one with a secret may
+            // be a formerly configured client the server does not hold alone.
+            || found.auth != TokenAuth::None
+            || found.client_secret.is_some();
+        if found.issuer == issuer
+            && found.token_endpoint == token_endpoint
+            && (states_iss || !shared_client)
+        {
             return Ok(Client {
                 id: found.client_id.clone(),
                 secret: found.client_secret.clone(),
@@ -620,18 +700,36 @@ async fn client<I: Io>(
     let client = register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await?;
     if client.auth == TokenAuth::None {
         if let Ok(mut held) = conn.registered.lock() {
-            if held.len() >= REMEMBERED_MAX {
-                held.remove(0);
-            }
-            held.push(Remembered {
-                issuer: issuer.to_owned(),
-                token_endpoint: token_endpoint.to_owned(),
-                redirect_uri: ask.redirect_uri.to_owned(),
-                client_id: client.id.clone(),
-            });
+            remember(
+                &mut held,
+                Remembered {
+                    issuer: issuer.to_owned(),
+                    token_endpoint: token_endpoint.to_owned(),
+                    redirect_uri: ask.redirect_uri.to_owned(),
+                    client_id: client.id.clone(),
+                },
+            );
         }
     }
     Ok(client)
+}
+
+/// Remember a public registration, at most one per (issuer, token endpoint, redirect URI). The lookup and the
+/// registration are not one critical section (the registration is a FETCH), so another login may have remembered
+/// a client for the same key meanwhile: that earlier one is kept (later logins already re-use it) and this one is
+/// not added. The oldest entry is forgotten first beyond [`REMEMBERED_MAX`].
+fn remember(held: &mut Vec<Remembered>, entry: Remembered) {
+    if held.iter().any(|r| {
+        r.issuer == entry.issuer
+            && r.token_endpoint == entry.token_endpoint
+            && r.redirect_uri == entry.redirect_uri
+    }) {
+        return;
+    }
+    if held.len() >= REMEMBERED_MAX {
+        held.remove(0);
+    }
+    held.push(entry);
 }
 
 /// A pre-registered confidential client's secret, read by its handle: non-empty text, never echoed.

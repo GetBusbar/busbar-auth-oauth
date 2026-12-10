@@ -557,12 +557,41 @@ pub(crate) fn text_of(raw: BorrowedRaw<'_>) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(text.to_owned()))
 }
 
-/// A raw JSON number token as a `u64`, as a native DOM number answers `as_u64`.
-pub(crate) fn u64_of(raw: BorrowedRaw<'_>) -> Option<u64> {
+/// Which way a NumericDate with a fraction is taken to whole seconds.
+#[derive(Clone, Copy)]
+pub(crate) enum Round {
+    Down,
+    Up,
+}
+
+/// 2^64: the first whole number no u64 holds.
+const BEYOND_U64: f64 = 18_446_744_073_709_551_616.0;
+
+/// A NumericDate (RFC 7519 section 2: seconds since the epoch, not necessarily an integer) in whole seconds: an
+/// integer exactly as written; any other finite, non-negative number below 2^64 rounded `round` (its f64 value).
+/// A negative date, or one no u64 holds, is `None`.
+pub(crate) fn whole_seconds(number: &Number, round: Round) -> Option<u64> {
+    if let Some(seconds) = number.as_u64() {
+        return Some(seconds);
+    }
+    let value = number.as_f64()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let whole = match round {
+        Round::Down => value.floor(),
+        Round::Up => value.ceil(),
+    };
+    // In range, so the conversion is exact.
+    (whole < BEYOND_U64).then_some(whole as u64)
+}
+
+/// [`whole_seconds`] of a raw JSON member; `None` when it is not a number.
+pub(crate) fn date_of(raw: BorrowedRaw<'_>, round: Round) -> Option<u64> {
     if raw.kind() != JsonType::Number {
         return None;
     }
-    sonic_rs::from_str::<Number>(raw.as_json()).ok()?.as_u64()
+    whole_seconds(&sonic_rs::from_str::<Number>(raw.as_json()).ok()?, round)
 }
 
 /// The three segments of a compact JWS, not yet decoded.
@@ -704,9 +733,12 @@ impl<'t> Jws<'t> {
         self.payload.get(name).and_then(|v| v.as_str())
     }
 
-    /// An integer member of the payload (a NumericDate, RFC 7519 section 2, in whole seconds).
-    pub(crate) fn claim_u64(&self, name: &str) -> Option<u64> {
-        self.payload.get(name).and_then(|v| v.as_u64())
+    /// A NumericDate member of the payload (RFC 7519 section 2) in whole seconds, rounded `round` ([`whole_seconds`]).
+    pub(crate) fn claim_date(&self, name: &str, round: Round) -> Option<u64> {
+        self.payload
+            .get(name)
+            .and_then(|v| v.as_number())
+            .and_then(|n| whole_seconds(&n, round))
     }
 
     /// A nonempty decoded signature of the length required by the selected algorithm.

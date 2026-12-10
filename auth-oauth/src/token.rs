@@ -47,6 +47,9 @@ pub(crate) enum GrantUse {
 pub(crate) enum Rejected {
     /// The authorization server answered HTTP 400 `invalid_grant` (RFC 6749 section 5.2).
     InvalidGrant,
+    /// The token endpoint refused the client itself: OAuth `invalid_client` (RFC 6749 section 5.2) or HTTP 401.
+    /// The Fail is the one [`Rejected::Fail`] would carry; the variant tells a caller the client is not taken.
+    Client(Fail),
     /// Any other outcome, as the Fail the call answers.
     Fail(Fail),
 }
@@ -61,7 +64,7 @@ impl Rejected {
                 "the token endpoint answered invalid_grant",
             )
             .with_error(errors::MINT_FAILED),
-            Rejected::Fail(fail) => fail,
+            Rejected::Client(fail) | Rejected::Fail(fail) => fail,
         }
     }
 }
@@ -118,11 +121,18 @@ fn unreached(e: NeedErr) -> Fail {
 
 /// HTTP 400 `invalid_grant` is resolved by the caller. Outbound also preserves explicit credential refusals.
 /// The remaining non-2xx responses are upstream failures, with the endpoint's Retry-After when available.
+/// An answer that refuses the client itself (`invalid_client`, or HTTP 401) is [`Rejected::Client`], with the same
+/// Fail.
 fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected {
     let code = oauth_error(&reply.body);
     if reply.status == 400 && code.as_deref() == Some("invalid_grant") {
         return Rejected::InvalidGrant;
     }
+    let as_rejected = if reply.status == 401 || code.as_deref() == Some("invalid_client") {
+        Rejected::Client
+    } else {
+        Rejected::Fail
+    };
     let status = u64::from(reply.status);
     let named = match &code {
         Some(c) => format!("status {status}, error {c}"),
@@ -132,7 +142,7 @@ fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected
         (grant_use, reply.status, code.as_deref()),
         (GrantUse::Outbound, 401 | 403, _) | (GrantUse::Outbound, 400, Some("invalid_client"))
     ) {
-        return Rejected::Fail(
+        return as_rejected(
             Fail::refused_because(
                 refused::R_DENIED,
                 format!("the token endpoint refused the request ({named})"),
@@ -154,7 +164,7 @@ fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected
     {
         fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
     }
-    Rejected::Fail(fail)
+    as_rejected(fail)
 }
 
 /// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
