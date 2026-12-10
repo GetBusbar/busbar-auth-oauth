@@ -1539,19 +1539,23 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         assert_eq!(
             sealed,
             format!(
-                r#"{{"issuer":"https://as.example","resource":"https://rs.example","verifier":"{verifier}"}}"#
+                r#"{{"issuer":"https://as.example","resource":"https://rs.example","verifier":"{verifier}","scope":"a b"}}"#
             )
         );
         assert_eq!(io.posts().len(), index, "BEGIN calls no endpoint");
 
         // COMPLETE over the STATE core sealed: the verifier comes only from STATE.
         let input = complete_input("code=the-code&state=state-key", sealed);
-        block_on(connect::login(
+        let answer = block_on(connect::login(
             &io,
             b.connection().unwrap(),
             login_in(kind::LOGIN_COMPLETE, &input),
         ))
         .unwrap();
+        let LoginAnswer::Grant(grant) = answer else {
+            panic!("COMPLETE answers a grant");
+        };
+        assert_eq!(Grant::decode(&grant).unwrap().scope.as_deref(), Some("a b"));
         let posts = io.posts();
         assert_eq!(posts.len(), index + 1);
         let body = &posts[index].1;
@@ -1568,6 +1572,47 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
             "the authorize URL's challenge is S256 of the verifier the token exchange sends"
         );
     }
+}
+
+#[test]
+fn an_endpoint_query_scope_is_retained_when_the_token_omits_scope() {
+    let config = CONNECTION.replace(r#","scopes":["a","b"]"#, "").replace(
+        "https://as.example/authorize",
+        "https://as.example/authorize?scope=read%20write",
+    );
+    let begin = login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, HOST_CALLBACK),
+        (atag::L_STATE_KEY, "state-key"),
+    ]);
+    let b = connection_cfg(&config);
+    let conn = b.connection().unwrap();
+    let io = Script::new(5_000, "")
+        .draw([4; 32])
+        .reply(200, &[], OK_TOKEN);
+    let answer = block_on(connect::login(
+        &io,
+        conn,
+        login_in(kind::LOGIN_BEGIN, &begin),
+    ))
+    .unwrap();
+    let LoginAnswer::Redirect { state, .. } = answer else {
+        panic!("BEGIN answers a redirect");
+    };
+    let input = complete_input("code=the-code", std::str::from_utf8(&state).unwrap());
+    let answer = block_on(connect::login(
+        &io,
+        conn,
+        login_in(kind::LOGIN_COMPLETE, &input),
+    ))
+    .unwrap();
+    let LoginAnswer::Grant(grant) = answer else {
+        panic!("COMPLETE answers a grant");
+    };
+    assert_eq!(
+        Grant::decode(&grant).unwrap().scope.as_deref(),
+        Some("read write")
+    );
 }
 
 #[test]
