@@ -154,8 +154,28 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
+/// One FETCH as the scripted host saw it.
+#[derive(Clone)]
+struct Call {
+    method: String,
+    url: String,
+    egress: u32,
+    headers: Vec<(String, Vec<u8>)>,
+}
+
+impl Call {
+    /// The values of the request header `name`, in order.
+    fn header(&self, name: &str) -> Vec<Vec<u8>> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
 /// A scripted host: the clock, one secret, a fake signature, queued DRBG results, a real SHA-256, and the token
-/// endpoint's replies in order. Every POST is recorded as (url, form body).
+/// endpoint's replies in order. Every POST is recorded as (url, form body), and every FETCH as a [`Call`].
 struct Script {
     now: u64,
     after_post: Option<u64>,
@@ -167,6 +187,7 @@ struct Script {
     expected_max_body: Option<u64>,
     replies: Mutex<VecDeque<Result<TokenReply, NeedErr>>>,
     posts: Mutex<Vec<(String, String)>>,
+    calls: Mutex<Vec<Call>>,
     signed: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
@@ -183,6 +204,7 @@ impl Script {
             expected_max_body: None,
             replies: Mutex::new(VecDeque::new()),
             posts: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
             signed: Mutex::new(Vec::new()),
         }
     }
@@ -229,6 +251,10 @@ impl Script {
 
     fn posts(&self) -> Vec<(String, String)> {
         self.posts.lock().unwrap().clone()
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -282,6 +308,16 @@ impl Io for Script {
             call.url.to_owned(),
             String::from_utf8_lossy(call.body).into_owned(),
         ));
+        self.calls.lock().unwrap().push(Call {
+            method: call.method.to_owned(),
+            url: call.url.to_owned(),
+            egress: call.egress,
+            headers: call
+                .headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.to_vec()))
+                .collect(),
+        });
         self.replies
             .lock()
             .unwrap()
@@ -2887,4 +2923,36 @@ fn jwt_bearer_audience_falls_back_to_the_configured_token_uri_before_googles() {
         "{claims}"
     );
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
+}
+
+/// `grant`, holding `scope`.
+fn scoped_grant(access: &str, refresh: Option<&str>, expires_at: u64, scope: &str) -> SecureVec {
+    Grant {
+        access: SecureVec::from(access.as_bytes()),
+        refresh: refresh.map(|r| SecureVec::from(r.as_bytes())),
+        expires_at,
+        scope: Some(scope.to_owned()),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// RFC 6749 section 6: a refresh answer that states no scope grants the scope already held, which the new grant
+/// keeps; one that states a scope replaces it.
+#[test]
+fn a_refresh_that_states_no_scope_keeps_the_held_grants_scope() {
+    for (answer, want) in [
+        (r#"{"access_token":"fresh","expires_in":60}"#, "a b"),
+        (
+            r#"{"access_token":"fresh","expires_in":60,"scope":"a"}"#,
+            "a",
+        ),
+    ] {
+        let io = Script::new(1_000, "").reply(200, &[], answer);
+        let ask = ask_with(&scoped_grant("old", Some("r1"), 1_010, "a b"), 300);
+        let refreshed = mint_with(&io, CONNECTION, &ask).unwrap();
+        let stored = Grant::decode(refreshed.grant_update.as_deref().unwrap()).unwrap();
+        assert_eq!(stored.scope.as_deref(), Some(want), "{answer}");
+        assert_eq!(credential_text(&stored.access), "fresh");
+    }
 }

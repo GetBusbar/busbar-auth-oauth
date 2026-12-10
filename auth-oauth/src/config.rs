@@ -353,7 +353,8 @@ impl Instance {
     }
 
     /// Every URL the config names, with the egress class of its dial: the token endpoints of a binding
-    /// ([`Binding::endpoints`], the class of a dial to an upstream data source) and a verifier's key set (a public
+    /// ([`Binding::endpoints`], the class of a dial to an upstream data source), a discovered caller-connection's
+    /// resource (its metadata is a public document, the open-web class) and a verifier's key set (a public
     /// document of the authorization server, the open-web class).
     pub(crate) fn endpoints(&self) -> Vec<(&str, u32)> {
         use busbar_plugin_sdk::need::egress;
@@ -597,12 +598,15 @@ pub(crate) struct Exchange {
 /// `caller-connection` settings: one upstream authorization server a caller consents to.
 ///
 /// Two forms. **Configured**: the operator names the authorization server (`issuer`, `authorization_endpoint`,
-/// `token_endpoint`) and its `client_id`. **Discovered** (the protected-resource authorization profile: RFC 9728, RFC 8414, RFC 7591, RFC 8707): the operator names
-/// none of the three, and each login finds the authorization server of `resource` itself, from the member's
-/// challenge or the RFC 9728 metadata, registering with it when no `client_id` is configured
-/// ([`crate::discover`]). In the discovered form `issuer`, `authorization_endpoint` and `token_endpoint` are empty
-/// and never read: the login's sealed STATE and the caller's grant carry what was found.
+/// `token_endpoint`) and its `client_id`. **Discovered** (the protected-resource authorization profile: RFC 9728,
+/// RFC 8414, RFC 7591, RFC 8707): the operator names neither endpoint, and each login finds the authorization
+/// server of `resource` itself, from the member's challenge or the RFC 9728 metadata, registering with it when no
+/// `client_id` is configured ([`crate::discover`]). In the discovered form `authorization_endpoint` and
+/// `token_endpoint` are empty and never read: the login's sealed STATE and the caller's grant carry what was
+/// found. `issuer` there is the operator's optional pin (empty when none is configured): discovery refuses a login
+/// that finds another authorization server, and a configured client is presented only to it.
 pub(crate) struct Connection {
+    /// The configured authorization server's issuer; in the discovered form, the optional pin (empty: none).
     pub issuer: String,
     pub resource: String,
     /// The pre-registered client; empty in the discovered form when none is configured (the login registers).
@@ -883,9 +887,12 @@ impl Binding {
         }
     }
 
-    /// Every token endpoint the config names (TRANSPORT-SECURITY-POLICY section 5): the URLs `check` states as
-    /// FETCH endpoints. A jwt-bearer binding that names none dials its service account's own `token_uri`; the
-    /// Google default is stated for it.
+    /// Every URL the config names for a dial (TRANSPORT-SECURITY-POLICY section 5): the URLs `check` states as FETCH
+    /// endpoints. For every style but a discovered caller-connection that is its token endpoint (a jwt-bearer
+    /// binding that names none dials its service account's own `token_uri`; the Google default is stated for it).
+    /// A discovered caller-connection names no token endpoint: its `resource`, where the protected resource
+    /// metadata is read, is stated instead, and [`Instance::endpoints`] gives it the open-web class, not the
+    /// provider class.
     pub(crate) fn endpoints(&self) -> Vec<&str> {
         match self {
             Binding::Jwt(j) => vec![j.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI)],

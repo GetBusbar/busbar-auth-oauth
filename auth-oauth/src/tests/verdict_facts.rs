@@ -1988,3 +1988,77 @@ fn a_proof_by_another_key_is_refused_before_its_signature_is_checked() {
         "only the access token's signature is checked"
     );
 }
+
+/// RFC 9449 section 4.3: a proof whose JOSE header or key this verifier does not take is refused, each by name:
+/// another `typ`, a `crit` header, `b64` false, a symmetric or absent algorithm, an algorithm its key does not fit,
+/// a key carrying private material, no key at all.
+#[test]
+fn a_dpop_proof_header_or_key_this_verifier_does_not_take_is_refused() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let bound = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let jwk = client.jwk();
+    let (x, y) = client.xy();
+    let private = format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}","d":"{x}"}}"#);
+    let declared = format!(r#"{{"kty":"EC","crv":"P-256","alg":"ES384","x":"{x}","y":"{y}"}}"#);
+    for (header, words) in [
+        (
+            format!(r#"{{"typ":"JWT","alg":"ES256","jwk":{jwk}}}"#),
+            "typ",
+        ),
+        (format!(r#"{{"alg":"ES256","jwk":{jwk}}}"#), "typ"),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","crit":["exp"],"jwk":{jwk}}}"#),
+            "critical",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","b64":false,"jwk":{jwk}}}"#),
+            "b64",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"none","jwk":{jwk}}}"#),
+            "algorithm",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"HS256","jwk":{jwk}}}"#),
+            "algorithm",
+        ),
+        (format!(r#"{{"typ":"dpop+jwt","jwk":{jwk}}}"#), "algorithm"),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES384","jwk":{jwk}}}"#),
+            "does not fit",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{declared}}}"#),
+            "does not fit",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{private}}}"#),
+            "private",
+        ),
+        (r#"{"typ":"dpop+jwt","alg":"ES256"}"#.to_owned(), "no jwk"),
+    ] {
+        let headers = [
+            ("authorization", format!("DPoP {bound}")),
+            (
+                "dpop",
+                proof_parts(&client, &header, &bound, &NOW.to_string()),
+            ),
+        ];
+        let why = refused_bad(judge(&resource, &headers));
+        assert!(why.contains(words), "{header}: {why}");
+    }
+    // The same proof with its own header is live.
+    let headers = [
+        ("authorization", format!("DPoP {bound}")),
+        (
+            "dpop",
+            proof_parts(&client, &proof_header(&client), &bound, &NOW.to_string()),
+        ),
+    ];
+    live(judge(&resource, &headers));
+}

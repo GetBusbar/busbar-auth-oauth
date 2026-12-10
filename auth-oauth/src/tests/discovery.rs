@@ -8,6 +8,7 @@
 //! server and client BEGIN found, never to another.
 
 use super::*;
+use busbar_plugin_sdk::need::egress;
 use sonic_rs::JsonValueTrait;
 
 const RESOURCE: &str = "http://localhost:7001/api";
@@ -398,6 +399,7 @@ fn a_registered_or_configured_secret_client_authenticates_as_registered() {
         form::query_value(&body, "client_secret").as_deref(),
         Some("shh")
     );
+    assert!(io.calls()[3].header("authorization").is_empty());
 
     // A pre-registered client with the instance credential as its secret, sent with HTTP Basic by default: neither
     // the secret nor the client id is in the form.
@@ -437,6 +439,92 @@ fn a_registered_or_configured_secret_client_authenticates_as_registered() {
     assert_eq!(
         form::query_value(&body, "grant_type").as_deref(),
         Some("authorization_code")
+    );
+    // RFC 6749 section 2.3.1: the form-encoded id and secret, joined by `:`, base64-encoded.
+    let calls = io.calls();
+    let token_call = &calls[2];
+    assert_eq!(
+        (token_call.method.as_str(), token_call.egress),
+        ("POST", egress::OPEN_WEB)
+    );
+    assert_eq!(
+        token_call.header("authorization"),
+        vec![format!("Basic {}", base64_standard("pre-1:pre-secret")).into_bytes()]
+    );
+}
+
+fn base64_standard(text: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(text)
+}
+
+/// The HTTP Basic value form-encodes the id and the secret before joining them (RFC 6749 section 2.3.1).
+#[test]
+fn the_basic_client_authentication_form_encodes_the_id_and_the_secret() {
+    let value = crate::discover::basic("a b:c", b"s%e:c").unwrap();
+    assert_eq!(
+        credential_text(&value),
+        format!("Basic {}", base64_standard("a%20b%3Ac:s%25e%3Ac"))
+    );
+}
+
+/// Every discovery dial is a public document of the open web: the metadata GETs (no body, JSON asked for), the
+/// registration POST and the code exchange at the discovered token endpoint. A configured connection's token
+/// endpoint is a provider dial.
+#[test]
+fn discovery_dials_the_open_web_and_a_configured_token_endpoint_is_a_provider() {
+    let io = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    run_complete(&io, DISCOVERED, "code=c&state=state-key", &state).unwrap();
+    let calls = io.calls();
+    let seen: Vec<(&str, &str, u32)> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.url.as_str(), c.egress))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "GET",
+                "http://localhost:7001/.well-known/oauth-protected-resource/api",
+                egress::OPEN_WEB
+            ),
+            (
+                "GET",
+                "http://localhost:7002/.well-known/oauth-authorization-server/tenant1",
+                egress::OPEN_WEB
+            ),
+            (
+                "POST",
+                "http://localhost:7002/tenant1/register",
+                egress::OPEN_WEB
+            ),
+            (
+                "POST",
+                "http://localhost:7002/tenant1/token",
+                egress::OPEN_WEB
+            ),
+        ]
+    );
+    for get in &calls[..2] {
+        assert_eq!(get.header("accept"), vec![b"application/json".to_vec()]);
+        assert!(get.header("content-type").is_empty());
+    }
+    assert_eq!(
+        calls[2].header("content-type"),
+        vec![b"application/json".to_vec()]
+    );
+    assert!(calls.iter().all(|c| c.header("authorization").is_empty()));
+    assert!(io.posts()[..2].iter().all(|(_, body)| body.is_empty()));
+
+    let configured = Script::new(5_000, "").reply(200, &[], OK_TOKEN);
+    run_complete(&configured, CONNECTION, "code=c&state=state-key", STATE).unwrap();
+    assert_eq!(
+        (
+            configured.calls()[0].method.as_str(),
+            configured.calls()[0].egress
+        ),
+        ("POST", egress::PROVIDER)
     );
 }
 
@@ -933,5 +1021,282 @@ fn a_prior_grants_shared_client_is_reused_only_where_the_server_still_states_iss
     assert_eq!(
         (fail.status(), fail.code(), io.posts().len()),
         (Status::FAILED, failed::F_UPSTREAM, 2)
+    );
+}
+
+/// RFC 9728 section 3.3: a published resource covers the configured one only on the same scheme, host and port,
+/// and only through whole path segments; one with a query or a fragment covers nothing but itself.
+#[test]
+fn a_published_resource_covers_only_its_own_origin_and_whole_path_segments() {
+    use crate::discover::covers;
+    for (published, want) in [
+        ("http://localhost:7001/api", true),
+        ("http://localhost:7001", true),
+        ("http://localhost:7001/", true),
+        ("http://localhost:7001/ap", false),
+        ("http://localhost:7001/api/v1", false),
+        ("http://localhost:7001/api?x=1", false),
+        ("http://localhost:7001/?x=1", false),
+        ("http://localhost:7001/api#f", false),
+        ("http://localhost:7001#f", false),
+        ("http://localhost:7002/api", false),
+        ("https://localhost:7001/api", false),
+        ("http://127.0.0.1:7001/api", false),
+        ("urn:example:api", false),
+    ] {
+        assert_eq!(covers(published, RESOURCE), want, "{published}");
+    }
+    assert!(covers(
+        "http://localhost:7001/api",
+        "http://localhost:7001/api/v1"
+    ));
+}
+
+/// BEGIN records for the redirect URI `redirect`.
+fn begin_at(redirect: &str) -> Reply {
+    login_records(&[
+        (atag::L_CONNECT, "docs"),
+        (atag::L_REDIRECT_URI, redirect),
+        (atag::L_STATE_KEY, "state-key"),
+        (atag::L_NONCE, "nonce"),
+    ])
+}
+
+/// A remembered public client is re-used only for the same issuer, token endpoint and redirect URI, and forgetting
+/// one client of one issuer leaves every other.
+#[test]
+fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
+    let b = binding(DISCOVERED);
+    let conn = b.connection().unwrap();
+    let other_endpoint = server_metadata(AS, "").replace(
+        &format!(r#""token_endpoint":"{AS}/token""#),
+        &format!(r#""token_endpoint":"{AS}/token2""#),
+    );
+    for (redirect, metadata, client_id) in [
+        (HOST_CALLBACK, server_metadata(AS, ""), "dyn-1"),
+        ("https://other.example/cb", server_metadata(AS, ""), "dyn-2"),
+        (HOST_CALLBACK, other_endpoint, "dyn-3"),
+    ] {
+        let io = Script::new(5_000, "")
+            .reply(200, &[], &prm(RESOURCE, AS, ""))
+            .reply(200, &[], &metadata)
+            .reply(201, &[], &format!(r#"{{"client_id":"{client_id}"}}"#))
+            .draw([4; 32]);
+        let (url, _) = begin_on(&io, &b, &begin_at(redirect)).unwrap();
+        assert_eq!(registrations(&io), 1, "{client_id}");
+        assert_eq!(
+            form::query_value(query_of(&url), "client_id").as_deref(),
+            Some(client_id)
+        );
+    }
+    assert_eq!(conn.registered.lock().unwrap().len(), 3);
+    // The first key again: re-used.
+    let io = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .draw([4; 32]);
+    let (url, _) = begin_on(&io, &b, &begin_at(HOST_CALLBACK)).unwrap();
+    assert_eq!(registrations(&io), 0);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-1")
+    );
+    // Forgetting is by issuer and client id together.
+    crate::discover::forget(conn, "http://localhost:7003", "dyn-2");
+    crate::discover::forget(conn, AS, "dyn-x");
+    assert_eq!(conn.registered.lock().unwrap().len(), 3);
+    crate::discover::forget(conn, AS, "dyn-1");
+    assert_eq!(conn.registered.lock().unwrap().len(), 2);
+}
+
+/// One instance remembers at most 32 registrations; the oldest is forgotten first.
+#[test]
+fn the_oldest_remembered_client_is_forgotten_first() {
+    /// One BEGIN on `b` for `redirect`, registering `client_id` when one is given: (registrations, client used).
+    fn begin(b: &Binding, redirect: &str, client_id: Option<&str>) -> (usize, String) {
+        let mut io = Script::new(5_000, "")
+            .reply(200, &[], &prm(RESOURCE, AS, ""))
+            .reply(200, &[], &server_metadata(AS, ""));
+        if let Some(id) = client_id {
+            io = io.reply(201, &[], &format!(r#"{{"client_id":"{id}"}}"#));
+        }
+        let io = io.draw([4; 32]);
+        let (url, _) = begin_on(&io, b, &begin_at(redirect)).unwrap();
+        (
+            registrations(&io),
+            form::query_value(query_of(&url), "client_id").unwrap(),
+        )
+    }
+    let b = binding(DISCOVERED);
+    for i in 0..33 {
+        let id = format!("dyn-{i}");
+        assert_eq!(
+            begin(
+                &b,
+                &format!("https://busbar.example/cb{i}"),
+                Some(id.as_str())
+            ),
+            (1, id)
+        );
+    }
+    assert_eq!(b.connection().unwrap().registered.lock().unwrap().len(), 32);
+    // cb1 is still remembered; cb0, the oldest, was forgotten and registers again.
+    assert_eq!(
+        begin(&b, "https://busbar.example/cb1", None),
+        (0, "dyn-1".to_owned())
+    );
+    assert_eq!(
+        begin(&b, "https://busbar.example/cb0", Some("dyn-new")),
+        (1, "dyn-new".to_owned())
+    );
+}
+
+/// Only a token endpoint refusing the client itself (invalid_client, HTTP 401) forgets a remembered public client;
+/// an endpoint that was not reached keeps it. The COMPLETE refusal itself is unchanged.
+#[test]
+fn a_client_the_token_endpoint_refuses_is_forgotten_and_an_unreached_one_kept() {
+    for (refusal, forgotten) in [
+        (Some((400, r#"{"error":"invalid_client"}"#)), true),
+        (Some((401, "")), true),
+        (Some((400, r#"{"error":"invalid_request"}"#)), false),
+        (None, false),
+    ] {
+        let b = binding(DISCOVERED);
+        let io = registering(Script::new(5_000, ""), "dyn-1");
+        let io = match refusal {
+            Some((status, body)) => io.reply(status, &[], body),
+            None => io.post_error(NeedErr::Denied),
+        };
+        let (_, state) = begin_on(&io, &b, &begin_with(&[])).unwrap();
+        let fail = fail_of(complete_on(&io, &b, "code=c&state=state-key", &state));
+        if refusal.is_some() {
+            assert_eq!(
+                (fail.status(), fail.code()),
+                (Status::FAILED, failed::F_UPSTREAM),
+                "{refusal:?}"
+            );
+        }
+        assert_eq!(
+            b.connection()
+                .unwrap()
+                .registered
+                .lock()
+                .unwrap()
+                .is_empty(),
+            forgotten,
+            "{refusal:?}"
+        );
+    }
+}
+
+/// The scope a discovered login asks for: core's L_SCOPE over the challenge's; the challenge's joined with the
+/// prior grant's, each once; configured `scopes` over the metadata's `scopes_supported`. A protected resource that
+/// names several authorization servers is served by the first.
+#[test]
+fn the_discovered_scope_follows_its_precedence_and_the_first_authorization_server_is_used() {
+    /// A challenge naming the resource's metadata and `scope`.
+    fn challenge(scope: &str) -> String {
+        format!(
+            r#"Bearer resource_metadata="http://localhost:7001/.well-known/oauth-protected-resource/api", scope="{scope}""#
+        )
+    }
+    /// The scope one BEGIN asks for, and the authorization server metadata location it read first.
+    fn scope_of(config: &str, prm_body: &str, records: &[(u16, &str)]) -> (Option<String>, String) {
+        let io = Script::new(5_000, "")
+            .reply(200, &[], prm_body)
+            .reply(200, &[], &server_metadata(AS, ""))
+            .reply(201, &[], r#"{"client_id":"dyn-1"}"#)
+            .draw([4; 32]);
+        let (url, _) = run_begin(&io, config, &begin_with(records)).unwrap();
+        (
+            form::query_value(query_of(&url), "scope"),
+            urls(&io)[1].clone(),
+        )
+    }
+    let supported = prm(RESOURCE, AS, r#","scopes_supported":["a","b"]"#);
+    let core = challenge("files:read");
+    let (scope, _) = scope_of(
+        DISCOVERED,
+        &supported,
+        &[
+            (atag::L_SCOPE, "core:s"),
+            (atag::L_CHALLENGE, core.as_str()),
+        ],
+    );
+    assert_eq!(scope.as_deref(), Some("core:s"));
+
+    let prior = format!(
+        r#"{{"access":"old","expires_at":9000,"scope":"read write","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none"}}"#
+    );
+    let step_up = challenge("write admin");
+    let (scope, _) = scope_of(
+        DISCOVERED,
+        &supported,
+        &[
+            (atag::L_CHALLENGE, step_up.as_str()),
+            (atag::L_PRIOR_GRANT, prior.as_str()),
+        ],
+    );
+    assert_eq!(scope.as_deref(), Some("read write admin"));
+
+    let configured = discovered_with(r#""scopes":["x","y"]"#);
+    let (scope, _) = scope_of(&configured, &supported, &[]);
+    assert_eq!(scope.as_deref(), Some("x y"));
+    let (scope, _) = scope_of(DISCOVERED, &supported, &[]);
+    assert_eq!(scope.as_deref(), Some("a b"));
+
+    let several = format!(
+        r#"{{"resource":"{RESOURCE}","authorization_servers":["{AS}","http://localhost:7003"]}}"#
+    );
+    let (_, server_url) = scope_of(DISCOVERED, &several, &[]);
+    assert_eq!(
+        server_url,
+        "http://localhost:7002/.well-known/oauth-authorization-server/tenant1"
+    );
+}
+
+/// A prior grant's client with a secret (a formerly configured confidential client, its `client_id` since removed
+/// from the config) is shared too: without RFC 9207 `iss` it is not re-used, and the login registers a client of
+/// its own; with `iss` it is re-used.
+#[test]
+fn a_prior_grants_confidential_client_is_reused_only_where_the_server_states_iss() {
+    let prior = format!(
+        r#"{{"access":"old","expires_at":9000,"issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"pre-1","client_secret":"s","auth":"client_secret_basic"}}"#
+    );
+    let records = [
+        (
+            atag::L_CHALLENGE,
+            r#"Bearer resource_metadata="http://localhost:7001/.well-known/oauth-protected-resource/api""#,
+        ),
+        (atag::L_PRIOR_GRANT, prior.as_str()),
+    ];
+    let io = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .reply(201, &[], r#"{"client_id":"dyn-own"}"#)
+        .draw([9; 32]);
+    let (url, _) = run_begin(&io, DISCOVERED, &begin_with(&records)).unwrap();
+    assert_eq!(registrations(&io), 1);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-own")
+    );
+
+    let io = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(
+            200,
+            &[],
+            &server_metadata(
+                AS,
+                r#","authorization_response_iss_parameter_supported":true"#,
+            ),
+        )
+        .draw([9; 32]);
+    let (url, _) = run_begin(&io, DISCOVERED, &begin_with(&records)).unwrap();
+    assert_eq!(registrations(&io), 0);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("pre-1")
     );
 }
