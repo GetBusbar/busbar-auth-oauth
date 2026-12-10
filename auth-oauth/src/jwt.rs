@@ -4,8 +4,8 @@
 //! `jwt-bearer` (RFC 7523): the assertion a service account signs. GENERIC, not Google-specific: the grant is
 //! `urn:ietf:params:oauth:grant-type:jwt-bearer`; the Google service-account JSON is a recognized container for
 //! the signing material (`client_email` is the assertion's `iss`, `private_key` the RS256 key, `token_uri` its
-//! `aud`). The plugin holds no signing primitive: the host signs (`Host::sign`), so the key is only ever PKCS#8 DER
-//! in a buffer wiped on drop.
+//! `aud`, else the configured `token_uri`, else Google's). The plugin holds no signing primitive: the host signs
+//! (`Host::sign`), so the key is only ever PKCS#8 DER in a buffer wiped on drop.
 //!
 //! Key bytes never reach a Fail text or a log line: a malformed key is refused by CLASS (which field, which kind of
 //! malformation), never by the decoder's own message, which names a byte of the key.
@@ -127,7 +127,11 @@ pub(crate) fn assertion<I: Io>(
 ) -> Result<Assertion, Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
     let (sa, der) = account(cfg, credential, &mut decoded)?;
-    let audience = sa.token_uri.unwrap_or(GOOGLE_TOKEN_URI);
+    // The assertion's audience is the token endpoint the account names, else the one configured, else Google's.
+    let audience = sa
+        .token_uri
+        .or(cfg.token_uri.as_deref())
+        .unwrap_or(GOOGLE_TOKEN_URI);
     let exp = now.checked_add(ASSERTION_LIFETIME_S).ok_or_else(|| {
         config_refusal("the assertion's expiry overflows the clock; no assertion is signed")
     })?;

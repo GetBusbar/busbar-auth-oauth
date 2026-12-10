@@ -31,7 +31,9 @@
 //! the write-back loads the file. An unmarked credential is never classified or rewritten.
 //!
 //! **Transport security (TRANSPORT-SECURITY-POLICY §5).** `check` declares every token endpoint the config names
-//! (FETCH, egress PROVIDER) and a verifier's key set (FETCH, egress OPEN_WEB). A configured token endpoint (and a
+//! (FETCH, egress PROVIDER), a discovered caller-connection's protected resource URL, where its metadata is read
+//! (FETCH, egress OPEN_WEB; the servers it then finds are not in the config), and a verifier's key set (FETCH,
+//! egress OPEN_WEB). A configured token endpoint (and a
 //! service account's own `token_uri`) is refused at config when it carries userinfo or is plaintext `http` toward a
 //! host other than loopback, as the host's plaintext policy refuses it; the private-address rule is the host's.
 //!

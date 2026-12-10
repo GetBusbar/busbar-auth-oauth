@@ -1854,3 +1854,211 @@ fn unescaped_claim_text_borrows_its_original_json_bytes() {
             .unwrap();
     assert_eq!(crate::jwks::text_of(raw).as_deref(), Some("the-subject"));
 }
+
+/// The JOSE header of `client`'s DPoP proofs.
+fn proof_header(client: &Signer) -> String {
+    format!(
+        r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{}}}"#,
+        client.jwk()
+    )
+}
+
+/// A DPoP proof by `client` over `token` for this module's request, with `header` as its JOSE header and `iat`
+/// as written in JSON.
+fn proof_parts(client: &Signer, header: &str, token: &str, iat: &str) -> String {
+    let ath = b64url(&sha256(token.as_bytes()));
+    client.jws(
+        header,
+        &format!(
+            r#"{{"jti":"p-1","htm":"GET","htu":"https://rs.example/api/items","iat":{iat},"ath":"{ath}"}}"#
+        ),
+    )
+}
+
+/// RFC 7519 section 2: a NumericDate need not be an integer. `exp` rounds down and `nbf` up, each toward refusal; a
+/// proof's `iat` rounds down, which ages it toward the past bound of its window but moves it away from the future
+/// bound (a proof up to `CLOCK_SKEW_S` plus a fraction of a second ahead is taken). A negative date, or one no u64
+/// holds, is refused.
+#[test]
+fn numeric_dates_with_a_fraction_are_read_and_rounded() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let bearer = |members: &str| {
+        let token = issuer.jws(
+            r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1"}"#,
+            &format!(r#"{{"iss":"{ISSUER}","sub":"u","aud":"a"{members}}}"#),
+        );
+        judge(&resource, &[("authorization", format!("Bearer {token}"))])
+    };
+    assert_eq!(
+        live(bearer(&format!(r#","exp":{}.9"#, NOW + 600))).expires_at,
+        NOW + 600
+    );
+    assert_eq!(live(bearer(r#","exp":1.7000006e9"#)).expires_at, NOW + 600);
+    match bearer(&format!(r#","exp":{NOW}.5"#)) {
+        Verdict::Refused { code, .. } => assert_eq!(code, Deny::Expired),
+        other => panic!("expected an expired token, got {other:?}"),
+    }
+    for exp in ["-1.5", "1e30", "18446744073709551616.5"] {
+        let why = refused_bad(bearer(&format!(r#","exp":{exp}"#)));
+        assert!(why.contains("exp"), "{exp}: {why}");
+    }
+    // nbf rounds up: NOW + 59.5 is NOW + 60, inside the clock skew; NOW + 60.5 is NOW + 61, outside it.
+    let exp = format!(r#","exp":{}"#, NOW + 600);
+    live(bearer(&format!(r#"{exp},"nbf":{}.5"#, NOW + 59)));
+    let why = refused_bad(bearer(&format!(r#"{exp},"nbf":{}.5"#, NOW + 60)));
+    assert!(why.contains("nbf"), "{why}");
+
+    let bound = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let dpop = |iat: &str| {
+        judge(
+            &resource,
+            &[
+                ("authorization", format!("DPoP {bound}")),
+                (
+                    "dpop",
+                    proof_parts(&client, &proof_header(&client), &bound, iat),
+                ),
+            ],
+        )
+    };
+    let (_, _, replays) = answer_of(&live(dpop(&format!("{NOW}.5"))));
+    assert_eq!(replays[0].0, access::MAX_PROOF_AGE_S + 1);
+    for iat in [format!("{}.5", NOW - 301), "-1.5".to_owned()] {
+        let why = refused_bad(dpop(&iat));
+        assert!(why.contains("iat"), "{iat}: {why}");
+    }
+}
+
+/// The host's crypto, counting the signatures it is asked to check.
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl access::Crypto for Counting {
+    fn verify(
+        &self,
+        sig: Sig,
+        key: Key<'_>,
+        msg: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CryptoErr> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        access::Crypto::verify(&TestCrypto, sig, key, msg, signature)
+    }
+
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
+        access::Crypto::sha256(&TestCrypto, data)
+    }
+}
+
+/// A proof by a key the token is not bound to is refused on the key's thumbprint, before its signature (which may
+/// be an expensive one to check) is verified.
+#[test]
+fn a_proof_by_another_key_is_refused_before_its_signature_is_checked() {
+    let (issuer, client, other) = (Signer::new(), Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let bound = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let pairs = [
+        ("authorization", format!("DPoP {bound}")),
+        (
+            "dpop",
+            proof(&other, "GET", "https://rs.example/api/items", &bound),
+        ),
+    ];
+    let headers: Vec<_> = pairs
+        .iter()
+        .map(|(name, value)| Header {
+            name,
+            value: value.as_bytes(),
+        })
+        .collect();
+    let crypto = Counting(std::sync::atomic::AtomicUsize::new(0));
+    let why = refused_bad(resource.judge(&crypto, &request(&headers)).unwrap());
+    assert!(why.contains("bound to"), "{why}");
+    assert_eq!(
+        crypto.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the access token's signature is checked"
+    );
+}
+
+/// RFC 9449 section 4.3: a proof whose JOSE header or key this verifier does not take is refused, each by name:
+/// another `typ`, a `crit` header, `b64` false, a symmetric or absent algorithm, an algorithm its key does not fit,
+/// a key carrying private material, no key at all.
+#[test]
+fn a_dpop_proof_header_or_key_this_verifier_does_not_take_is_refused() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let bound = token(
+        &issuer,
+        &format!(r#""{AUDIENCE}""#),
+        Some(&client.thumbprint()),
+    );
+    let jwk = client.jwk();
+    let (x, y) = client.xy();
+    let private = format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}","d":"{x}"}}"#);
+    let declared = format!(r#"{{"kty":"EC","crv":"P-256","alg":"ES384","x":"{x}","y":"{y}"}}"#);
+    for (header, words) in [
+        (
+            format!(r#"{{"typ":"JWT","alg":"ES256","jwk":{jwk}}}"#),
+            "typ",
+        ),
+        (format!(r#"{{"alg":"ES256","jwk":{jwk}}}"#), "typ"),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","crit":["exp"],"jwk":{jwk}}}"#),
+            "critical",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","b64":false,"jwk":{jwk}}}"#),
+            "b64",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"none","jwk":{jwk}}}"#),
+            "algorithm",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"HS256","jwk":{jwk}}}"#),
+            "algorithm",
+        ),
+        (format!(r#"{{"typ":"dpop+jwt","jwk":{jwk}}}"#), "algorithm"),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES384","jwk":{jwk}}}"#),
+            "does not fit",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{declared}}}"#),
+            "does not fit",
+        ),
+        (
+            format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{private}}}"#),
+            "private",
+        ),
+        (r#"{"typ":"dpop+jwt","alg":"ES256"}"#.to_owned(), "no jwk"),
+    ] {
+        let headers = [
+            ("authorization", format!("DPoP {bound}")),
+            (
+                "dpop",
+                proof_parts(&client, &header, &bound, &NOW.to_string()),
+            ),
+        ];
+        let why = refused_bad(judge(&resource, &headers));
+        assert!(why.contains(words), "{header}: {why}");
+    }
+    // The same proof with its own header is live.
+    let headers = [
+        ("authorization", format!("DPoP {bound}")),
+        (
+            "dpop",
+            proof_parts(&client, &proof_header(&client), &bound, &NOW.to_string()),
+        ),
+    ];
+    live(judge(&resource, &headers));
+}

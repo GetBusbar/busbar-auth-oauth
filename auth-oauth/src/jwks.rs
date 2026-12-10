@@ -557,12 +557,41 @@ pub(crate) fn text_of(raw: BorrowedRaw<'_>) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(text.to_owned()))
 }
 
-/// A raw JSON number token as a `u64`, as a native DOM number answers `as_u64`.
-pub(crate) fn u64_of(raw: BorrowedRaw<'_>) -> Option<u64> {
+/// Which way a NumericDate with a fraction is taken to whole seconds.
+#[derive(Clone, Copy)]
+pub(crate) enum Round {
+    Down,
+    Up,
+}
+
+/// 2^64: the first whole number no u64 holds.
+const BEYOND_U64: f64 = 18_446_744_073_709_551_616.0;
+
+/// A NumericDate (RFC 7519 section 2: seconds since the epoch, not necessarily an integer) in whole seconds: an
+/// integer exactly as written; any other finite, non-negative number below 2^64 rounded `round` (its f64 value).
+/// A negative date, or one no u64 holds, is `None`.
+pub(crate) fn whole_seconds(number: &Number, round: Round) -> Option<u64> {
+    if let Some(seconds) = number.as_u64() {
+        return Some(seconds);
+    }
+    let value = number.as_f64()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let whole = match round {
+        Round::Down => value.floor(),
+        Round::Up => value.ceil(),
+    };
+    // In range, so the conversion is exact.
+    (whole < BEYOND_U64).then_some(whole as u64)
+}
+
+/// [`whole_seconds`] of a raw JSON member; `None` when it is not a number.
+pub(crate) fn date_of(raw: BorrowedRaw<'_>, round: Round) -> Option<u64> {
     if raw.kind() != JsonType::Number {
         return None;
     }
-    sonic_rs::from_str::<Number>(raw.as_json()).ok()?.as_u64()
+    whole_seconds(&sonic_rs::from_str::<Number>(raw.as_json()).ok()?, round)
 }
 
 /// The three segments of a compact JWS, not yet decoded.
@@ -647,8 +676,9 @@ pub(crate) struct Jws<'t> {
 }
 
 impl<'t> Jws<'t> {
-    /// Read a compact JWS with a JSON-object header and payload. Keep the readable claims for issuer routing
-    /// when the signature is malformed.
+    /// Read a compact JWS with a JSON-object header and payload. In production this reads DPoP proofs only (an
+    /// access token is read by the borrowed [`Compact`] reader; the tests' DOM oracle reads one with this). The
+    /// signature segment is kept undecoded: [`Jws::signature_for`] judges it for the algorithm.
     /// The base64 decoder writes into guarded bytes. Sonic's owned JSON values retain separate ordinary heap
     /// copies of the decoded header and payload.
     pub(crate) fn parse(text: &'t str) -> Option<Jws<'t>> {
@@ -673,7 +703,8 @@ impl<'t> Jws<'t> {
     }
 
     #[cfg(test)]
-    /// Every `iss` is inspected before routing a credential, including one in an ambiguous claim set.
+    /// The DOM oracle's issuer test: whether any `iss` member (a repeated one included) is `issuer`, as the
+    /// borrowed reader's `any_text_is` answers before it routes a token.
     pub(crate) fn names_issuer(&self, issuer: &str) -> bool {
         self.payload.as_object().is_some_and(|claims| {
             claims
@@ -704,9 +735,12 @@ impl<'t> Jws<'t> {
         self.payload.get(name).and_then(|v| v.as_str())
     }
 
-    /// An integer member of the payload (a NumericDate, RFC 7519 section 2, in whole seconds).
-    pub(crate) fn claim_u64(&self, name: &str) -> Option<u64> {
-        self.payload.get(name).and_then(|v| v.as_u64())
+    /// A NumericDate member of the payload (RFC 7519 section 2) in whole seconds, rounded `round` ([`whole_seconds`]).
+    pub(crate) fn claim_date(&self, name: &str, round: Round) -> Option<u64> {
+        self.payload
+            .get(name)
+            .and_then(|v| v.as_number())
+            .and_then(|n| whole_seconds(&n, round))
     }
 
     /// A nonempty decoded signature of the length required by the selected algorithm.
