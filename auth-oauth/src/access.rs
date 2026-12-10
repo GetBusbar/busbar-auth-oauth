@@ -34,7 +34,7 @@ use sonic_rs::{JsonContainerTrait, Value};
 
 use crate::config::AccessCfg;
 use crate::io::KeysIo;
-use crate::jwks::{self, text_of, u64_of, Alg, Compact, JwkSet, Jws, Members};
+use crate::jwks::{self, date_of, text_of, Alg, Compact, JwkSet, Jws, Members, Round};
 
 /// How old a DPoP proof's `iat` may be. RFC 9449 section 4.3 (10) leaves the window to the server; this is the
 /// window core's own issuer holds its proofs to (oauth-as `dpop::MAX_PROOF_AGE`, five minutes), so an external
@@ -469,8 +469,8 @@ impl Resource {
             return Ok(bad("no key of the issuer's set verifies the token"));
         }
         let now = req.now_s;
-        let Some(exp) = payload.get("exp").and_then(u64_of) else {
-            return Ok(bad("the token states no integer exp"));
+        let Some(exp) = payload.get("exp").and_then(|raw| date_of(raw, Round::Down)) else {
+            return Ok(bad("the token states no NumericDate exp"));
         };
         if now >= exp {
             return Ok(Verdict::Refused {
@@ -569,6 +569,16 @@ impl Resource {
         if !key.fits(alg) {
             return Ok(Err("the DPoP proof's key does not fit its algorithm"));
         }
+        // The key must be the one the token is bound to before its signature is checked: a proof by any other key
+        // costs no signature verification (an 8192-bit RSA key's included).
+        let thumbprint = busbar_plugin_sdk::codec::base64url_encode(
+            &crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?,
+        );
+        if thumbprint != jkt {
+            return Ok(Err(
+                "the DPoP proof's key is not the key the token is bound to",
+            ));
+        }
         let Some(signature) = proof.signature_for(alg) else {
             return Ok(Err(
                 "the DPoP proof signature has an invalid encoding or length",
@@ -592,8 +602,8 @@ impl Resource {
             return Ok(Err("the DPoP proof's htu is not this request's URL"));
         }
         let now = req.now_s;
-        let Some(iat) = proof.claim_u64("iat") else {
-            return Ok(Err("the DPoP proof states no integer iat"));
+        let Some(iat) = proof.claim_date("iat", Round::Down) else {
+            return Ok(Err("the DPoP proof states no NumericDate iat"));
         };
         let Some(ttl_s) = proof_ttl(iat, now) else {
             return Ok(Err("the DPoP proof's iat is outside the window"));
@@ -610,14 +620,6 @@ impl Resource {
         if proof.claim_str("ath") != Some(ath.as_str()) {
             return Ok(Err("the DPoP proof's ath is not this token's hash"));
         }
-        let thumbprint = busbar_plugin_sdk::codec::base64url_encode(
-            &crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?,
-        );
-        if thumbprint != jkt {
-            return Ok(Err(
-                "the DPoP proof's key is not the key the token is bound to",
-            ));
-        }
         Ok(Ok(Replay {
             ttl_s,
             key: format!("dpop/{thumbprint}/{jti}"),
@@ -626,12 +628,16 @@ impl Resource {
 }
 
 #[cfg(test)]
-/// Whole-second not-before dates before the Unix epoch precede every host clock reading.
+/// Whole-second not-before dates before the Unix epoch precede every host clock reading. A NumericDate with a
+/// fraction rounds up (RFC 7519 section 2): the token is valid from the whole second after it.
 fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
     let Some(nbf) = nbf else {
         return Ok(());
     };
-    if let Some(date) = nbf.as_u64() {
+    if let Some(date) = nbf
+        .as_number()
+        .and_then(|number| jwks::whole_seconds(&number, Round::Up))
+    {
         if date > now.saturating_add(CLOCK_SKEW_S) {
             return Err("the token is not valid yet (nbf)");
         }
@@ -645,7 +651,7 @@ fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
     }) {
         return Ok(());
     }
-    Err("the token's nbf is not an integer")
+    Err("the token's nbf is not a NumericDate")
 }
 
 /// [`check_not_before`] over the raw payload member: the same answers without a DOM.
@@ -653,7 +659,7 @@ fn check_not_before_raw(nbf: Option<BorrowedRaw<'_>>, now: u64) -> Result<(), &'
     let Some(nbf) = nbf else {
         return Ok(());
     };
-    if let Some(date) = u64_of(nbf) {
+    if let Some(date) = date_of(nbf, Round::Up) {
         if date > now.saturating_add(CLOCK_SKEW_S) {
             return Err("the token is not valid yet (nbf)");
         }
@@ -667,7 +673,7 @@ fn check_not_before_raw(nbf: Option<BorrowedRaw<'_>>, now: u64) -> Result<(), &'
     {
         return Ok(());
     }
-    Err("the token's nbf is not an integer")
+    Err("the token's nbf is not a NumericDate")
 }
 
 /// The one audience text to state, or none when the token's audience is several or too long.
@@ -848,7 +854,7 @@ mod oracle {
         at_jwt, audience_of, bad, check_not_before, checked, confirmation, presented, Alg, Crypto,
         Live, Presented, Request, Resource, Scheme, Verdict,
     };
-    use crate::jwks::Jws;
+    use crate::jwks::{Jws, Round};
 
     impl Resource {
         /// The DOM-reading judge this module held before the borrowed reader: the oracle `judge` is held to.
@@ -945,8 +951,8 @@ mod oracle {
                 return Ok(bad("no key of the issuer's set verifies the token"));
             }
             let now = req.now_s;
-            let Some(exp) = jws.claim_u64("exp") else {
-                return Ok(bad("the token states no integer exp"));
+            let Some(exp) = jws.claim_date("exp", Round::Down) else {
+                return Ok(bad("the token states no NumericDate exp"));
             };
             if now >= exp {
                 return Ok(Verdict::Refused {
