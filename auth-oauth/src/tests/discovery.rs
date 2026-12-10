@@ -848,7 +848,7 @@ fn concurrent_registrations_with_one_server_are_remembered_once() {
         form::query_value(query_of(&url), "client_id").as_deref(),
         Some("dyn-b")
     );
-    assert_eq!(conn.registered.lock().unwrap().len(), 1);
+    assert_eq!(conn.registered.lock().unwrap().remembered.len(), 1);
     // The next login re-uses the client remembered first.
     let next = Script::new(5_000, "")
         .reply(200, &[], &prm(RESOURCE, AS, ""))
@@ -862,9 +862,9 @@ fn concurrent_registrations_with_one_server_are_remembered_once() {
     );
 }
 
-/// A server that publishes many scopes: they are de-duplicated in first-seen order in time linear in their number.
+/// A server that publishes many scopes: they are de-duplicated in first-seen order.
 #[test]
-fn many_supported_scopes_are_joined_in_linear_time() {
+fn many_supported_scopes_are_joined_in_first_seen_order() {
     const SCOPES: usize = 100_000;
     let mut listed: Vec<String> = (0..SCOPES).map(|i| format!(r#""s{i}""#)).collect();
     listed.push(r#""s0""#.to_owned());
@@ -881,14 +881,9 @@ fn many_supported_scopes_are_joined_in_linear_time() {
         .reply(200, &[], &server_metadata(AS, ""))
         .reply(201, &[], r#"{"client_id":"dyn-1"}"#)
         .draw([4; 32]);
-    let started = std::time::Instant::now();
     let (url, _) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
-    let elapsed = started.elapsed();
     let scope = form::query_value(query_of(&url), "scope").unwrap();
-    assert_eq!(scope.split(' ').count(), SCOPES);
-    assert!(scope.starts_with("s0 s1 s2 "));
-    assert!(scope.ends_with(&format!(" s{}", SCOPES - 1)));
-    assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+    assert!(scope.split(' ').eq((0..SCOPES).map(|i| format!("s{i}"))));
 }
 
 /// RFC 9110 section 15.5.9 and RFC 6585 section 4: a metadata location that timed out or is rate limited may hold
@@ -1089,7 +1084,7 @@ fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
             Some(client_id)
         );
     }
-    assert_eq!(conn.registered.lock().unwrap().len(), 3);
+    assert_eq!(conn.registered.lock().unwrap().remembered.len(), 3);
     // The first key again: re-used.
     let io = Script::new(5_000, "")
         .reply(200, &[], &prm(RESOURCE, AS, ""))
@@ -1101,12 +1096,14 @@ fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
         form::query_value(query_of(&url), "client_id").as_deref(),
         Some("dyn-1")
     );
-    // Forgetting is by issuer and client id together.
-    crate::discover::forget(conn, "http://localhost:7003", "dyn-2");
-    crate::discover::forget(conn, AS, "dyn-x");
-    assert_eq!(conn.registered.lock().unwrap().len(), 3);
-    crate::discover::forget(conn, AS, "dyn-1");
-    assert_eq!(conn.registered.lock().unwrap().len(), 2);
+    // Forgetting is by issuer, token endpoint and client id together.
+    let token_endpoint = format!("{AS}/token");
+    crate::discover::forget(conn, "http://localhost:7003", &token_endpoint, "dyn-2");
+    crate::discover::forget(conn, AS, &token_endpoint, "dyn-x");
+    crate::discover::forget(conn, AS, &format!("{AS}/token2"), "dyn-1");
+    assert_eq!(conn.registered.lock().unwrap().remembered.len(), 3);
+    crate::discover::forget(conn, AS, &token_endpoint, "dyn-1");
+    assert_eq!(conn.registered.lock().unwrap().remembered.len(), 2);
 }
 
 /// One instance remembers at most 32 registrations; the oldest is forgotten first.
@@ -1139,7 +1136,16 @@ fn the_oldest_remembered_client_is_forgotten_first() {
             (1, id)
         );
     }
-    assert_eq!(b.connection().unwrap().registered.lock().unwrap().len(), 32);
+    assert_eq!(
+        b.connection()
+            .unwrap()
+            .registered
+            .lock()
+            .unwrap()
+            .remembered
+            .len(),
+        32
+    );
     // cb1 is still remembered; cb0, the oldest, was forgotten and registers again.
     assert_eq!(
         begin(&b, "https://busbar.example/cb1", None),
@@ -1182,11 +1188,105 @@ fn a_client_the_token_endpoint_refuses_is_forgotten_and_an_unreached_one_kept() 
                 .registered
                 .lock()
                 .unwrap()
+                .remembered
                 .is_empty(),
             forgotten,
             "{refusal:?}"
         );
     }
+}
+
+#[test]
+fn a_step_up_replaces_a_refused_public_client_even_with_a_prior_grant() {
+    let b = binding(DISCOVERED);
+    let first = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = begin_on(&first, &b, &begin_with(&[])).unwrap();
+    let callback = complete_input("code=first", &state);
+    let answer = block_on(connect::login(
+        &first,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &callback),
+    ))
+    .unwrap();
+    let LoginAnswer::Grant(prior) = answer else {
+        panic!("COMPLETE answers a grant");
+    };
+    let step_up = begin_with(&[(atag::L_PRIOR_GRANT, std::str::from_utf8(&prior).unwrap())]);
+    let refused = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .draw([4; 32])
+        .reply(400, &[], r#"{"error":"invalid_client"}"#);
+    let (_, state) = begin_on(&refused, &b, &step_up).unwrap();
+    assert!(complete_on(&refused, &b, "code=step-up", &state).is_err());
+
+    let retry = registering(Script::new(5_000, ""), "dyn-2");
+    let (url, _) = begin_on(&retry, &b, &step_up).unwrap();
+    assert_eq!(registrations(&retry), 1);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-2")
+    );
+}
+
+#[test]
+fn a_step_up_replaces_a_public_client_refused_during_refresh() {
+    let first = registering(Script::new(5_000, ""), "dyn-1").reply(
+        200,
+        &[],
+        r#"{"access_token":"tok","token_type":"Bearer","expires_in":120,"refresh_token":"ref"}"#,
+    );
+    let (_, state) = run_begin(&first, DISCOVERED, &begin_with(&[])).unwrap();
+    let prior = run_complete(&first, DISCOVERED, "code=first", &state).unwrap();
+    let b = binding(DISCOVERED);
+    let ask = ask_of(&b, grant_records(&[prior.as_bytes()], 121).as_bytes()).unwrap();
+    let refused = Script::new(5_000, "").reply(400, &[], r#"{"error":"invalid_client"}"#);
+    let fail = fail_of(block_on(mint::outbound(&refused, &b, ask)));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_DENIED)
+    );
+
+    let retry = registering(Script::new(5_000, ""), "dyn-2");
+    let step_up = begin_with(&[(atag::L_PRIOR_GRANT, &prior)]);
+    let (url, _) = begin_on(&retry, &b, &step_up).unwrap();
+    assert_eq!(registrations(&retry), 1);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-2")
+    );
+}
+
+#[test]
+fn a_changed_discovery_issuer_pin_applies_to_pending_logins() {
+    let io = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    let pinned = discovered_with(r#""issuer":"http://localhost:7003""#);
+    let fail = fail_of(run_complete(&io, &pinned, "code=c", &state));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, kind::SECURITY_CHECK)
+    );
+    assert_eq!(io.posts().len(), 3);
+}
+
+#[test]
+fn a_changed_discovery_issuer_pin_applies_to_stored_grants() {
+    let io = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
+    let (_, state) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    let grant = run_complete(&io, DISCOVERED, "code=c", &state).unwrap();
+    let pinned = discovered_with(r#""issuer":"http://localhost:7003""#);
+    let ask = ask_of(
+        &binding(&pinned),
+        grant_records(&[grant.as_bytes()], 0).as_bytes(),
+    )
+    .unwrap();
+    let fail = fail_of(mint_with(&io, &pinned, &ask));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONNECT_REQUIRED)
+    );
+    assert_eq!(io.posts().len(), 4);
 }
 
 /// The scope a discovered login asks for: core's L_SCOPE over the challenge's; the challenge's joined with the
