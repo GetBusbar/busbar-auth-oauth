@@ -737,9 +737,9 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     )
     .await
     .map_err(|rejected| {
-        // A public client this instance remembered that the server no longer takes is forgotten: the next
-        // login registers again.
-        if let (Rejected::Fail(_), Some((found, _))) = (&rejected, &exchange.found) {
+        // A public client this instance remembered that the token endpoint refuses (invalid_client, HTTP 401) is
+        // forgotten: the next login registers again. Any other failure (unreached, a 5xx) keeps it.
+        if let (Rejected::Client(_), Some((found, _))) = (&rejected, &exchange.found) {
             if found.auth == TokenAuth::None {
                 discover::forget(conn, &found.issuer, &found.client_id);
             }
@@ -748,7 +748,7 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
             Rejected::InvalidGrant => {
                 security("the authorization code or its binding was rejected")
             }
-            Rejected::Fail(fail) => fail,
+            Rejected::Client(fail) | Rejected::Fail(fail) => fail,
         }
     })?;
     let (found, asked) = match exchange.found {

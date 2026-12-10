@@ -324,14 +324,10 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         .pair("grant_type", "refresh_token")
         .pair("refresh_token", credential_text(refresh));
     // A discovered grant refreshes at the server it came from, with the client it was issued to; a configured one
-    // at the configured server. A configured connection never takes a discovered grant's server, nor the reverse.
-    let exchange = match (&ask.found, cfg.discovered) {
-        (Some(found), true) if !crate::discover::covers(&found.resource, &cfg.resource) => {
-            return Err(connect_required(
-                "the held connection was made for another resource",
-            ));
-        }
-        (Some(found), true) => {
+    // at the configured server. The admissibility check above has already refused a grant of the other form, and
+    // a discovered one made for another resource.
+    let exchange = match &ask.found {
+        Some(found) => {
             let (form, basic) = connect::client_auth(
                 form,
                 &found.client_id,
@@ -350,7 +346,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
             )
             .await
         }
-        (None, false) => {
+        None => {
             let form = form
                 .pair("client_id", &cfg.client_id)
                 .pair("resource", &cfg.resource);
@@ -363,11 +359,6 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
             )
             .await
         }
-        _ => {
-            return Err(connect_required(
-                "the held connection was made with another authorization server form",
-            ));
-        }
     };
     let token = match exchange {
         Ok(token) => token,
@@ -376,7 +367,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
                 "the authorization server no longer honours the connection",
             ));
         }
-        Err(Rejected::Fail(fail)) => return Err(fail),
+        Err(Rejected::Client(fail) | Rejected::Fail(fail)) => return Err(fail),
     };
     let expires_in = token.expires_in;
     let next = Grant {
