@@ -2865,3 +2865,26 @@ fn the_declared_error_numbers_are_the_documented_ones() {
         .collect();
     assert_eq!(crate::ERRORS, documented.as_slice());
 }
+
+/// A jwt-bearer assertion's audience is the service account's own `token_uri`, else the configured `token_uri`, and
+/// only then Google's.
+#[test]
+fn jwt_bearer_audience_falls_back_to_the_configured_token_uri_before_googles() {
+    use base64::Engine as _;
+    let config = JWT.replace(
+        r#""settings":{}"#,
+        r#""settings":{"token_uri":"https://idp.example/t"}"#,
+    );
+    let io = Script::new(1_000, SERVICE_ACCOUNT).reply(200, &[], OK_TOKEN);
+    mint_with(&io, &config, &Ask::default()).unwrap();
+    let input = String::from_utf8(io.signed.lock().unwrap()[0].1.clone()).unwrap();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(input.split_once('.').unwrap().1)
+        .unwrap();
+    let claims = String::from_utf8(claims).unwrap();
+    assert!(
+        claims.contains(r#""aud":"https://idp.example/t""#),
+        "{claims}"
+    );
+    assert_eq!(io.posts()[0].0, "https://idp.example/t");
+}

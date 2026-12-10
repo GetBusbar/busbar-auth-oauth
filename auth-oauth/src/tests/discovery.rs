@@ -629,3 +629,309 @@ fn discovery_presents_shared_clients_only_where_they_are_safe() {
     assert_eq!(fail.code(), refused::R_CONNECT_REQUIRED);
     assert!(io.posts().is_empty());
 }
+
+/// BEGIN on one instance: its remembered registrations persist from one call to the next.
+fn begin_on<I: Io>(io: &I, b: &Binding, begin: &Reply) -> Result<(String, String), Fail> {
+    match block_on(connect::login(
+        io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, begin),
+    ))? {
+        LoginAnswer::Redirect { url, state } => {
+            Ok((url, String::from_utf8(state.to_vec()).unwrap()))
+        }
+        LoginAnswer::Grant(_) => panic!("BEGIN answers a redirect"),
+    }
+}
+
+/// COMPLETE on one instance.
+fn complete_on(io: &Script, b: &Binding, query: &str, state: &str) -> Result<(), Fail> {
+    block_on(connect::login(
+        io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &complete_input(query, state)),
+    ))
+    .map(|_| ())
+}
+
+/// The protected resource metadata, the server metadata and a public registration of one discovered BEGIN.
+fn registering(io: Script, client_id: &str) -> Script {
+    io.reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .reply(201, &[], &format!(r#"{{"client_id":"{client_id}"}}"#))
+        .draw([4; 32])
+}
+
+fn registrations(io: &Script) -> usize {
+    urls(io)
+        .iter()
+        .filter(|url| url.ends_with("/register"))
+        .count()
+}
+
+/// A token endpoint that fails for its own reasons (a 5xx) keeps the public client this instance remembered: the
+/// next login re-uses it rather than registering again.
+#[test]
+fn a_failed_exchange_keeps_the_remembered_client() {
+    let b = binding(DISCOVERED);
+    let io = registering(Script::new(5_000, ""), "dyn-1")
+        .reply(503, &[], "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        // Scripted only for a login that registers again.
+        .reply(201, &[], r#"{"client_id":"dyn-2"}"#)
+        .draw([4; 32]);
+    let (_, state) = begin_on(&io, &b, &begin_with(&[])).unwrap();
+    let fail = fail_of(complete_on(&io, &b, "code=c&state=state-key", &state));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UPSTREAM)
+    );
+    let (url, _) = begin_on(&io, &b, &begin_with(&[])).unwrap();
+    assert_eq!(registrations(&io), 1);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-1")
+    );
+}
+
+/// A host on which another login of the same instance registers with the same server, and finishes, while this
+/// login's own registration is in flight.
+struct Racing<'a> {
+    script: &'a Script,
+    other: &'a Script,
+    conn: &'a crate::config::Connection,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl Io for Racing<'_> {
+    fn now_s(&self) -> u64 {
+        self.script.now_s()
+    }
+
+    fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail> {
+        self.script.sign_rs256(pkcs8, msg)
+    }
+
+    fn random(&self, buf: &mut [u8]) -> Result<(), Fail> {
+        self.script.random(buf)
+    }
+
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail> {
+        self.script.sha256(data)
+    }
+
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        self.script.secret(handle).await
+    }
+
+    async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+        if call.url.ends_with("/register") && !self.raced.swap(true, Ordering::SeqCst) {
+            block_on(connect::login(
+                self.other,
+                self.conn,
+                login_in(kind::LOGIN_BEGIN, &begin_with(&[])),
+            ))
+            .unwrap();
+        }
+        self.script.post(call).await
+    }
+}
+
+/// Two logins that register with the same server for the same redirect URI at once leave one remembered client
+/// (the one remembered first), not two entries for one server.
+#[test]
+fn concurrent_registrations_with_one_server_are_remembered_once() {
+    let b = binding(DISCOVERED);
+    let conn = b.connection().unwrap();
+    let script = registering(Script::new(5_000, ""), "dyn-b");
+    let other = registering(Script::new(5_000, ""), "dyn-a");
+    let racing = Racing {
+        script: &script,
+        other: &other,
+        conn,
+        raced: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (url, _) = begin_on(&racing, &b, &begin_with(&[])).unwrap();
+    assert_eq!(registrations(&other), 1);
+    assert_eq!(registrations(&script), 1);
+    // This login presents the client its own registration made.
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-b")
+    );
+    assert_eq!(conn.registered.lock().unwrap().len(), 1);
+    // The next login re-uses the client remembered first.
+    let next = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .draw([4; 32]);
+    let (url, _) = begin_on(&next, &b, &begin_with(&[])).unwrap();
+    assert_eq!(registrations(&next), 0);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-a")
+    );
+}
+
+/// A server that publishes many scopes: they are de-duplicated in first-seen order in time linear in their number.
+#[test]
+fn many_supported_scopes_are_joined_in_linear_time() {
+    const SCOPES: usize = 100_000;
+    let mut listed: Vec<String> = (0..SCOPES).map(|i| format!(r#""s{i}""#)).collect();
+    listed.push(r#""s0""#.to_owned());
+    let io = Script::new(5_000, "")
+        .reply(
+            200,
+            &[],
+            &prm(
+                RESOURCE,
+                AS,
+                &format!(r#","scopes_supported":[{}]"#, listed.join(",")),
+            ),
+        )
+        .reply(200, &[], &server_metadata(AS, ""))
+        .reply(201, &[], r#"{"client_id":"dyn-1"}"#)
+        .draw([4; 32]);
+    let started = std::time::Instant::now();
+    let (url, _) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    let elapsed = started.elapsed();
+    let scope = form::query_value(query_of(&url), "scope").unwrap();
+    assert_eq!(scope.split(' ').count(), SCOPES);
+    assert!(scope.starts_with("s0 s1 s2 "));
+    assert!(scope.ends_with(&format!(" s{}", SCOPES - 1)));
+    assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+}
+
+/// RFC 9110 section 15.5.9 and RFC 6585 section 4: a metadata location that timed out or is rate limited may hold
+/// a document; the login fails rather than reading it as absent (and falling back to the 2025-03-26 defaults).
+#[test]
+fn a_rate_limited_or_timed_out_metadata_answer_fails_the_login() {
+    for status in [408, 429] {
+        let io = Script::new(5_000, "")
+            .reply(status, &[], "")
+            // Scripted only for a login that takes the answer for "no document here".
+            .reply(404, &[], "")
+            .reply(404, &[], "")
+            .reply(404, &[], "")
+            .reply(404, &[], "")
+            .reply(201, &[], r#"{"client_id":"legacy"}"#)
+            .draw([5; 32]);
+        let fail = fail_of(run_begin(&io, DISCOVERED, &begin_with(&[])));
+        assert_eq!(
+            (fail.status(), fail.code(), io.posts().len()),
+            (Status::FAILED, failed::F_UPSTREAM, 1),
+            "{status}"
+        );
+    }
+}
+
+/// RFC 9728 section 3.1: the well-known suffix goes between the host and the resource's path and query; only a
+/// terminating slash directly after the host is removed. The root location is still read next.
+#[test]
+fn the_metadata_location_keeps_the_resource_path_its_trailing_slash_and_its_query() {
+    const ROOT: &str = "http://localhost:7001/.well-known/oauth-protected-resource";
+    for (resource, first) in [
+        (
+            "http://localhost:7001/api/",
+            "http://localhost:7001/.well-known/oauth-protected-resource/api/",
+        ),
+        (
+            "http://localhost:7001/api?v=1",
+            "http://localhost:7001/.well-known/oauth-protected-resource/api?v=1",
+        ),
+        (
+            "http://localhost:7001/?v=1",
+            "http://localhost:7001/.well-known/oauth-protected-resource?v=1",
+        ),
+    ] {
+        let config = DISCOVERED.replace(RESOURCE, resource);
+        let io = Script::new(5_000, "")
+            .reply(404, &[], "")
+            .reply(404, &[], "")
+            .reply(404, &[], "")
+            .reply(404, &[], "")
+            .reply(201, &[], r#"{"client_id":"legacy"}"#)
+            .draw([5; 32]);
+        let begun = run_begin(&io, &config, &begin_with(&[]));
+        assert_eq!(
+            urls(&io)[..2].to_vec(),
+            vec![first.to_owned(), ROOT.to_owned()],
+            "{resource}"
+        );
+        begun.unwrap();
+    }
+}
+
+/// RFC 9110 section 11.6.1: one WWW-Authenticate value may hold several challenges. The `Bearer` one is found
+/// wherever it stands (its scheme starts the value or follows a comma, never inside a quoted string), and only its
+/// own parameters are read.
+#[test]
+fn the_bearer_challenge_is_found_among_several_and_reads_only_its_own_parameters() {
+    use crate::discover::bearer_params;
+    let pairs = |list: &[(&str, &str)]| {
+        Some(
+            list.iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        bearer_params(
+            r#"DPoP algs="ES256 PS256", Bearer resource_metadata="http://localhost:7001/prm", scope="files:read""#
+        ),
+        pairs(&[
+            ("resource_metadata", "http://localhost:7001/prm"),
+            ("scope", "files:read")
+        ])
+    );
+    assert_eq!(
+        bearer_params(r#"Bearer scope="a b", DPoP algs="ES256""#),
+        pairs(&[("scope", "a b")])
+    );
+    assert_eq!(
+        bearer_params(r#"Basic realm="Bearer, scope=x", bearer Scope=y"#),
+        pairs(&[("scope", "y")])
+    );
+    assert_eq!(bearer_params(r#"Basic realm="Bearer x""#), None);
+    assert_eq!(
+        bearer_params("Basic YWxhZGRpbjpvcGVu==, Bearer realm=r"),
+        pairs(&[("realm", "r")])
+    );
+    assert_eq!(
+        bearer_params(r#"Bearer realm="a", error="invalid_token""#),
+        pairs(&[("realm", "a"), ("error", "invalid_token")])
+    );
+}
+
+/// A client the server does not hold alone (a Client ID Metadata Document) is re-used from the caller's prior
+/// grant only with a server whose current metadata states RFC 9207 `iss`; otherwise the client is chosen as a fresh
+/// login chooses it, which here refuses (the mix-up defence).
+#[test]
+fn a_prior_grants_shared_client_is_reused_only_where_the_server_still_states_iss() {
+    let config =
+        discovered_with(r#""client_id_metadata_document":"https://client.example/busbar.json""#);
+    let prior = format!(
+        r#"{{"access":"old","expires_at":9000,"scope":"read","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"https://client.example/busbar.json","auth":"none"}}"#
+    );
+    let records = [
+        (
+            atag::L_CHALLENGE,
+            r#"Bearer resource_metadata="http://localhost:7001/.well-known/oauth-protected-resource/api""#,
+        ),
+        (atag::L_PRIOR_GRANT, prior.as_str()),
+    ];
+    let io = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(
+            200,
+            &[],
+            &server_metadata(AS, r#","client_id_metadata_document_supported":true"#),
+        )
+        .draw([9; 32]);
+    let fail = fail_of(run_begin(&io, &config, &begin_with(&records)));
+    assert_eq!(
+        (fail.status(), fail.code(), io.posts().len()),
+        (Status::FAILED, failed::F_UPSTREAM, 2)
+    );
+}
