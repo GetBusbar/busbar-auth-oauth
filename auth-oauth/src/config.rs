@@ -625,7 +625,14 @@ pub(crate) struct Connection {
     pub client_id_metadata_document: Option<String>,
     /// The public clients this instance registered (RFC 7591), by authorization server: a login re-uses one
     /// instead of registering again. Bounded; a confidential registration's secret is never kept here.
-    pub registered: std::sync::Mutex<Vec<crate::discover::Remembered>>,
+    pub registered: std::sync::Mutex<crate::discover::Registrations>,
+}
+
+impl Connection {
+    /// A discovered issuer must match the current pin when the operator configured one.
+    pub(crate) fn allows_issuer(&self, issuer: &str) -> bool {
+        self.issuer.is_empty() || self.issuer == issuer
+    }
 }
 
 /// How a confidential client authenticates at the token endpoint (RFC 6749 section 2.3.1).

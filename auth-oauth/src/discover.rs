@@ -499,7 +499,7 @@ pub(crate) async fn discover<I: Io>(
     };
 
     // A pinned issuer (the configured `issuer`): a login that finds any other server is a security check.
-    if !conn.issuer.is_empty() && issuer != conn.issuer {
+    if !conn.allows_issuer(&issuer) {
         return Err(security(
             "the resource names an authorization server other than the configured issuer",
         ));
@@ -586,12 +586,31 @@ pub(crate) async fn discover<I: Io>(
     })
 }
 
-/// A public client this instance registered with one authorization server (RFC 7591), re-used by later logins.
-pub(crate) struct Remembered {
+struct RegistrationId {
     issuer: String,
     token_endpoint: String,
-    redirect_uri: String,
     client_id: String,
+}
+
+impl RegistrationId {
+    fn matches(&self, issuer: &str, token_endpoint: &str, client_id: &str) -> bool {
+        self.issuer == issuer
+            && self.token_endpoint == token_endpoint
+            && self.client_id == client_id
+    }
+}
+
+/// A public client this instance registered with one authorization server (RFC 7591), re-used by later logins.
+pub(crate) struct Remembered {
+    id: RegistrationId,
+    redirect_uri: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Registrations {
+    pub(crate) remembered: Vec<Remembered>,
+    /// A refused public client can still be named by a caller's retained grant.
+    rejected: Vec<RegistrationId>,
 }
 
 /// The most registrations one instance remembers; the oldest is forgotten first.
@@ -659,6 +678,12 @@ async fn client<I: Io>(
         if found.issuer == issuer
             && found.token_endpoint == token_endpoint
             && (states_iss || !shared_client)
+            && (found.auth != TokenAuth::None
+                || !conn.registered.lock().is_ok_and(|held| {
+                    held.rejected
+                        .iter()
+                        .any(|id| id.matches(issuer, token_endpoint, &found.client_id))
+                }))
         {
             return Ok(Client {
                 id: found.client_id.clone(),
@@ -678,13 +703,14 @@ async fn client<I: Io>(
     }
     // A public client this instance already registered with this server, for this redirect URI.
     let remembered = conn.registered.lock().ok().and_then(|held| {
-        held.iter()
+        held.remembered
+            .iter()
             .find(|r| {
-                r.issuer == issuer
-                    && r.token_endpoint == token_endpoint
+                r.id.issuer == issuer
+                    && r.id.token_endpoint == token_endpoint
                     && r.redirect_uri == ask.redirect_uri
             })
-            .map(|r| r.client_id.clone())
+            .map(|r| r.id.client_id.clone())
     });
     if let Some(id) = remembered {
         return Ok(Client {
@@ -702,13 +728,17 @@ async fn client<I: Io>(
     let client = register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await?;
     if client.auth == TokenAuth::None {
         if let Ok(mut held) = conn.registered.lock() {
+            held.rejected
+                .retain(|id| !id.matches(issuer, token_endpoint, &client.id));
             remember(
-                &mut held,
+                &mut held.remembered,
                 Remembered {
-                    issuer: issuer.to_owned(),
-                    token_endpoint: token_endpoint.to_owned(),
+                    id: RegistrationId {
+                        issuer: issuer.to_owned(),
+                        token_endpoint: token_endpoint.to_owned(),
+                        client_id: client.id.clone(),
+                    },
                     redirect_uri: ask.redirect_uri.to_owned(),
-                    client_id: client.id.clone(),
                 },
             );
         }
@@ -722,8 +752,8 @@ async fn client<I: Io>(
 /// not added. The oldest entry is forgotten first beyond [`REMEMBERED_MAX`].
 fn remember(held: &mut Vec<Remembered>, entry: Remembered) {
     if held.iter().any(|r| {
-        r.issuer == entry.issuer
-            && r.token_endpoint == entry.token_endpoint
+        r.id.issuer == entry.id.issuer
+            && r.id.token_endpoint == entry.id.token_endpoint
             && r.redirect_uri == entry.redirect_uri
     }) {
         return;
@@ -867,9 +897,25 @@ pub(crate) fn basic(id: &str, secret: &[u8]) -> Result<SecureVec, Fail> {
     }
 }
 
-/// Forget a public client this instance registered with `issuer` (its token endpoint no longer takes it).
-pub(crate) fn forget(conn: &Connection, issuer: &str, client_id: &str) {
+/// Stop re-using a refused public client, including when a prior grant still names it.
+pub(crate) fn forget(conn: &Connection, issuer: &str, token_endpoint: &str, client_id: &str) {
     if let Ok(mut held) = conn.registered.lock() {
-        held.retain(|r| !(r.issuer == issuer && r.client_id == client_id));
+        held.remembered
+            .retain(|r| !r.id.matches(issuer, token_endpoint, client_id));
+        if held
+            .rejected
+            .iter()
+            .any(|id| id.matches(issuer, token_endpoint, client_id))
+        {
+            return;
+        }
+        if held.rejected.len() >= REMEMBERED_MAX {
+            held.rejected.remove(0);
+        }
+        held.rejected.push(RegistrationId {
+            issuer: issuer.to_owned(),
+            token_endpoint: token_endpoint.to_owned(),
+            client_id: client_id.to_owned(),
+        });
     }
 }

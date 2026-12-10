@@ -294,13 +294,15 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     let Some(grant) = ask.grant else {
         return Err(connect_required("no connection is held for this upstream"));
     };
-    // A grant is presented only by the form that made it, and a discovered one only for this resource.
+    // A discovered grant is presented only for this resource and the current issuer pin.
     match (&ask.found, cfg.discovered) {
-        (Some(found), true) if crate::discover::covers(&found.resource, &cfg.resource) => {}
+        (Some(found), true)
+            if cfg.allows_issuer(&found.issuer)
+                && crate::discover::covers(&found.resource, &cfg.resource) => {}
         (None, false) => {}
         _ => {
             return Err(connect_required(
-                "the held connection was made for another resource or authorization server form",
+                "the held connection was made for another resource or authorization server",
             ));
         }
     }
@@ -367,7 +369,13 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
                 "the authorization server no longer honours the connection",
             ));
         }
-        Err(Rejected::Client(fail) | Rejected::Fail(fail)) => return Err(fail),
+        Err(Rejected::Client(fail)) => {
+            if let Some(found) = &ask.found {
+                found.forget_public_registration(cfg);
+            }
+            return Err(fail);
+        }
+        Err(Rejected::Fail(fail)) => return Err(fail),
     };
     let expires_in = token.expires_in;
     let next = Grant {

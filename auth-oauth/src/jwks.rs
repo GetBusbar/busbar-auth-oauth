@@ -10,7 +10,7 @@
 //! are not algorithms a key of this module fits.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use busbar_plugin_sdk::host::{Key, Sig};
 use busbar_plugin_sdk::secure::SecureVec;
@@ -24,6 +24,8 @@ const RSA_MIN_MODULUS_BYTES: usize = 256;
 
 /// The 8192-bit verifier limit of `busbar-crypto-backend/src/sig.rs` (`rsa::params`) at host 03078d64.
 const RSA_MAX_SIGNING_MODULUS_BYTES: usize = 1024;
+/// Small JOSE objects can check names in place with a bounded number of comparisons.
+const MAX_LINEAR_MEMBERS: usize = 16;
 
 /// A JWS `alg` this module verifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +154,12 @@ fn unique_object(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
+    if object.len() <= MAX_LINEAR_MEMBERS {
+        return object
+            .iter()
+            .enumerate()
+            .all(|(index, (name, _))| !object.iter().take(index).any(|(prior, _)| prior == name));
+    }
     #[cfg(test)]
     dom_work::bump(1);
     let mut names = BTreeSet::new();
@@ -518,9 +526,14 @@ impl<'a> Members<'a> {
 
     /// Whether no member name repeats.
     pub(crate) fn unique(&self) -> bool {
-        let mut names: Vec<&str> = self.entries.iter().map(|(name, _)| *name).collect();
-        names.sort_unstable();
-        names.windows(2).all(|pair| pair[0] != pair[1])
+        if self.entries.len() <= MAX_LINEAR_MEMBERS {
+            return self.entries.iter().enumerate().all(|(index, (name, _))| {
+                !self.entries[..index].iter().any(|(prior, _)| prior == name)
+            });
+        }
+
+        let mut names = HashSet::with_capacity(self.entries.len());
+        self.entries.iter().all(|(name, _)| names.insert(*name))
     }
 
     /// Whether some member named `name` is the string `want`.
@@ -539,6 +552,25 @@ impl<'a> Members<'a> {
     pub(crate) fn absent_or_true(&self, name: &str) -> bool {
         self.get(name)
             .is_none_or(|raw| raw.kind() == JsonType::Boolean && raw.as_json() == "true")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn raw_member_uniqueness_across_small_and_large_objects() {
+    for count in [15, 16, 17] {
+        let distinct = (0..count)
+            .map(|index| format!(r#""member{index}":0"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        for (suffix, expected) in [("", true), (r#","member\u0030":1"#, false)] {
+            let object = format!("{{{distinct}{suffix}}}");
+            let mut arena = SecureVec::zeroed(object.len());
+            let members =
+                sonic_rs::from_slice_borrowed::<Members<'_>>(object.as_bytes(), &mut arena)
+                    .unwrap();
+            assert_eq!(members.unique(), expected, "{object}");
+        }
     }
 }
 
