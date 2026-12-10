@@ -101,11 +101,13 @@ pub(crate) struct Ask<'a> {
     pub prior_found: Option<&'a Held>,
 }
 
-/// The JSON content type of a metadata request and a registration.
+/// The request headers of a metadata GET: a JSON answer asked for, unencoded (it has no body, so no content type).
 const JSON_HEADERS: &[(&str, &[u8])] = &[
     ("accept", b"application/json"),
     ("accept-encoding", b"identity"),
 ];
+/// The request headers of a registration POST (RFC 7591 section 3.1): a JSON body, a JSON answer asked for,
+/// unencoded.
 const REGISTER_HEADERS: &[(&str, &[u8])] = &[
     ("content-type", b"application/json"),
     ("accept", b"application/json"),
