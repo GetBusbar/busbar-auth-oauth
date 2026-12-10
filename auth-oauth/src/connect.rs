@@ -27,7 +27,8 @@
 //!
 //! **STATE layout.** One JSON object with the named members `issuer`, `resource` and `verifier` (all strings;
 //! `verifier` is the 43-character base64url code_verifier), and for a discovered connection also
-//! `token_endpoint`, `client_id`, `auth`, and the optional `client_secret`, `scope` and `iss_required`. JSON
+//! `token_endpoint`, `client_id`, `auth`, and the optional `client_secret` and `iss_required`. Either form
+//! carries the optional requested `scope`. JSON
 //! members are self-delimiting and named, so no value can run into another; a duplicate, unknown or missing member,
 //! a verifier of another length or alphabet, or bytes that are not this object are REFUSED SECURITY_CHECK at
 //! COMPLETE. The encoded STATE and its decode arena are held in the shared guarded byte owner, wiped on drop.
@@ -66,6 +67,14 @@ pub(crate) struct Found {
     pub client_id: String,
     pub client_secret: Option<SecureVec>,
     pub auth: TokenAuth,
+}
+
+impl Found {
+    pub(crate) fn forget_public_registration(&self, conn: &Connection) {
+        if self.auth == TokenAuth::None {
+            discover::forget(conn, &self.issuer, &self.token_endpoint, &self.client_id);
+        }
+    }
 }
 
 /// The encoded grant, borrowed.
@@ -510,6 +519,15 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
         .pair("code_challenge_method", "S256")
         .pair("resource", server.resource)
         .into_query();
+    let endpoint_scope = if server.scope.is_none() {
+        server
+            .authorization_endpoint
+            .split_once('?')
+            .and_then(|(_, query)| form::query_secret(query, "scope"))
+            .filter(|scope| !scope.is_empty())
+    } else {
+        None
+    };
     let state = State {
         issuer: server.issuer,
         resource: server.resource,
@@ -521,7 +539,10 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
             .and_then(|f| f.client.secret.as_deref())
             .map(credential_text),
         auth: found.as_ref().map(|f| f.client.auth.word()),
-        scope: found.as_ref().and_then(|f| f.scope.as_deref()),
+        scope: server
+            .scope
+            .as_deref()
+            .or_else(|| endpoint_scope.as_deref().map(credential_text)),
         iss_required: found.as_ref().is_some_and(|f| f.iss_required),
     }
     .encode()?;
@@ -546,8 +567,9 @@ struct Exchange {
     token_endpoint: String,
     /// A client authenticating with HTTP Basic: the guarded `authorization` value.
     basic: Option<SecureVec>,
-    /// The discovered server and client the grant records, with the scope the login asked for.
-    found: Option<(Found, Option<String>)>,
+    /// The discovered server and client the grant records.
+    found: Option<Found>,
+    scope: Option<String>,
 }
 
 /// Check the sealed state and build the request before releasing the callback, state and decoded code.
@@ -587,7 +609,8 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
         let auth = TokenAuth::from_word(auth)
             .ok_or_else(|| security("the login state is not this connection's"))?;
         let client_secret = state.client_secret.map(|s| SecureVec::from(s.as_bytes()));
-        if !discover::covers(state.resource, &conn.resource)
+        if !conn.allows_issuer(state.issuer)
+            || !discover::covers(state.resource, &conn.resource)
             || client_id.is_empty()
             || !discover::usable(token_endpoint)
             || (auth == TokenAuth::None) != client_secret.is_none()
@@ -689,7 +712,8 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
         form,
         token_endpoint,
         basic,
-        found: found.map(|found| (found, scope)),
+        found,
+        scope,
     })
 }
 
@@ -737,12 +761,9 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     )
     .await
     .map_err(|rejected| {
-        // A public client this instance remembered that the token endpoint refuses (invalid_client, HTTP 401) is
-        // forgotten: the next login registers again. Any other failure (unreached, a 5xx) keeps it.
-        if let (Rejected::Client(_), Some((found, _))) = (&rejected, &exchange.found) {
-            if found.auth == TokenAuth::None {
-                discover::forget(conn, &found.issuer, &found.client_id);
-            }
+        // An explicit client refusal invalidates the cached public registration and prior-grant reuse.
+        if let (Rejected::Client(_), Some(found)) = (&rejected, &exchange.found) {
+            found.forget_public_registration(conn);
         }
         match rejected {
             Rejected::InvalidGrant => {
@@ -751,18 +772,16 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
             Rejected::Client(fail) | Rejected::Fail(fail) => fail,
         }
     })?;
-    let (found, asked) = match exchange.found {
-        Some((found, asked)) => (Some(found), asked),
-        None => (None, None),
-    };
     let grant = Grant {
         access: token.access,
         refresh: token.refresh,
         expires_at: io.now_s().saturating_add(token.expires_in),
         // An authorization server that grants exactly what was asked may state no scope (RFC 6749 section 5.1).
-        scope: token.scope.or(asked),
+        scope: token.scope.or(exchange.scope),
     };
-    Ok(LoginAnswer::Grant(grant.encode_with(found.as_ref())?))
+    Ok(LoginAnswer::Grant(
+        grant.encode_with(exchange.found.as_ref())?,
+    ))
 }
 
 #[cfg(test)]

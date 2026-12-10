@@ -1835,6 +1835,37 @@ fn verifying_a_valid_token_builds_no_dom() {
 }
 
 #[test]
+fn verifying_a_small_dpop_proof_builds_no_member_name_sets() {
+    let (issuer, client) = (Signer::new(), Signer::new());
+    let resource = verifier(&issuer);
+    let token = token(&issuer, r#""a""#, Some(&client.thumbprint()));
+    let headers = [
+        ("authorization", format!("DPoP {token}")),
+        (
+            "dpop",
+            proof(&client, "GET", "https://rs.example/api/items", &token),
+        ),
+    ];
+    let before = crate::jwks::dom_work::count();
+    assert!(live(judge(&resource, &headers)).bound.is_some());
+    assert_eq!(crate::jwks::dom_work::count() - before, 2);
+}
+
+#[test]
+fn fractional_pre_epoch_not_before_dates_are_already_valid() {
+    let (signer, resource) = resource_and_signer();
+    let header = object(&BASE_HEADER);
+    for nbf in ["-0.5", "-1e2"] {
+        let payload = vary(&BASE_PAYLOAD, "nbf", Some(nbf), &[]);
+        let token = signer.jws(&header, &payload);
+        live(judge(
+            &resource,
+            &[("authorization", format!("Bearer {token}"))],
+        ));
+    }
+}
+
+#[test]
 fn unescaped_claim_text_borrows_its_original_json_bytes() {
     let json = br#""the-subject""#;
     let mut arena = SecureVec::zeroed(json.len());

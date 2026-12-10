@@ -628,8 +628,8 @@ impl Resource {
 }
 
 #[cfg(test)]
-/// Whole-second not-before dates before the Unix epoch precede every host clock reading. A NumericDate with a
-/// fraction rounds up (RFC 7519 section 2): the token is valid from the whole second after it.
+/// Not-before dates before the Unix epoch precede every host clock reading. A NumericDate with a fraction
+/// rounds up (RFC 7519 section 2): the token is valid from the whole second after it.
 fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
     let Some(nbf) = nbf else {
         return Ok(());
@@ -643,12 +643,11 @@ fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
         }
         return Ok(());
     }
-    if nbf.as_raw_number().is_some_and(|number| {
-        number
-            .as_str()
-            .strip_prefix('-')
-            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
-    }) {
+    if nbf.as_f64().is_some_and(|value| value.is_sign_negative())
+        || nbf
+            .as_raw_number()
+            .is_some_and(|number| number.as_str().starts_with('-'))
+    {
         return Ok(());
     }
     Err("the token's nbf is not a NumericDate")
@@ -665,22 +664,17 @@ fn check_not_before_raw(nbf: Option<BorrowedRaw<'_>>, now: u64) -> Result<(), &'
         }
         return Ok(());
     }
-    if nbf.kind() == JsonType::Number
-        && nbf
-            .as_json()
-            .strip_prefix('-')
-            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if nbf.kind() == JsonType::Number && nbf.as_json().starts_with('-') {
         return Ok(());
     }
     Err("the token's nbf is not a NumericDate")
 }
 
 /// The one audience text to state, or none when the token's audience is several or too long.
-fn audience_text(one: Option<&str>) -> Result<Option<String>, &'static str> {
+fn audience_text(one: Option<Cow<'_, str>>) -> Result<Option<String>, &'static str> {
     match one {
-        Some("") => Err("the token names an empty audience"),
-        Some(text) if text.len() <= VF_AUDIENCE_MAX => Ok(Some(text.to_owned())),
+        Some(text) if text.is_empty() => Err("the token names an empty audience"),
+        Some(text) if text.len() <= VF_AUDIENCE_MAX => Ok(Some(text.into_owned())),
         _ => Ok(None),
     }
 }
@@ -691,7 +685,7 @@ fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'sta
         return Err("the token names no audience");
     };
     match aud.kind() {
-        JsonType::String => audience_text(text_of(aud).as_deref()),
+        JsonType::String => audience_text(text_of(aud)),
         JsonType::Array => {
             let invalid_entry = "the token's aud holds a value that is not a string";
             let mut arena = SecureVec::zeroed(aud.as_json().len());
@@ -704,7 +698,7 @@ fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'sta
                 [] => Err("the token names no audience"),
                 [only] => {
                     let text = text_of(*only).ok_or(invalid_entry)?;
-                    audience_text(Some(&*text))
+                    audience_text(Some(text))
                 }
                 entries => {
                     let mut has_empty = false;
@@ -1007,7 +1001,7 @@ mod tests {
     };
 
     #[test]
-    fn not_before_accepts_whole_pre_epoch_dates_and_observes_clock_skew() {
+    fn not_before_accepts_pre_epoch_dates_and_observes_clock_skew() {
         let now = 100;
         assert!(check_not_before(None, now).is_ok());
         for (date, valid) in [
@@ -1017,7 +1011,7 @@ mod tests {
             ("160", true),
             ("161", false),
             ("18446744073709551615", false),
-            ("-0.5", false),
+            ("-0.5", true),
             (r#""-1""#, false),
             ("null", false),
         ] {
