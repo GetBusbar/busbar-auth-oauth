@@ -69,6 +69,39 @@ pub(crate) struct Found {
     pub auth: TokenAuth,
 }
 
+/// The configured server and resource a non-discovered connection's grant is bound to.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+pub(crate) struct Pinned {
+    pub issuer: String,
+    pub resource: String,
+    pub token_endpoint: String,
+}
+
+impl Pinned {
+    pub(crate) fn of(conn: &Connection) -> Self {
+        Self {
+            issuer: conn.issuer.clone(),
+            resource: conn.resource.clone(),
+            token_endpoint: conn.token_endpoint.clone(),
+        }
+    }
+
+    pub(crate) fn matches(&self, conn: &Connection) -> bool {
+        self.issuer == conn.issuer
+            && self.resource == conn.resource
+            && self.token_endpoint == conn.token_endpoint
+    }
+}
+
+/// The upstream server binding stored alongside a caller-connection grant.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) enum GrantBinding {
+    /// A configured-form connection grant pinned to `(issuer, resource, token_endpoint)`.
+    Pinned(Pinned),
+    /// A discovered-form connection grant carrying full discovered server and client metadata.
+    Found(Found),
+}
+
 impl Found {
     pub(crate) fn forget_public_registration(&self, conn: &Connection) {
         if self.auth == TokenAuth::None {
@@ -150,24 +183,42 @@ impl Grant {
     /// Encode the grant within the JSON byte limit of the host's sealed record.
     #[cfg(test)]
     pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
-        self.encode_with(None)
+        self.encode_bound(None)
     }
 
-    /// Encode the grant within the host's sealed record limit, with a discovered connection's server and client beside the tokens.
-    pub(crate) fn encode_with(&self, found: Option<&Found>) -> Result<SecureVec, Fail> {
+    /// Encode the grant within the host's sealed record limit, with its server binding (configured pin or
+    /// discovered server and client) beside the tokens.
+    pub(crate) fn encode_bound(&self, binding: Option<&GrantBinding>) -> Result<SecureVec, Fail> {
+        let (issuer, resource, token_endpoint, client_id, client_secret, auth) = match binding {
+            None => (None, None, None, None, None, None),
+            Some(GrantBinding::Pinned(p)) => (
+                Some(p.issuer.as_str()),
+                Some(p.resource.as_str()),
+                Some(p.token_endpoint.as_str()),
+                None,
+                None,
+                None,
+            ),
+            Some(GrantBinding::Found(f)) => (
+                Some(f.issuer.as_str()),
+                Some(f.resource.as_str()),
+                Some(f.token_endpoint.as_str()),
+                Some(f.client_id.as_str()),
+                f.client_secret.as_deref().map(credential_text),
+                Some(f.auth.word()),
+            ),
+        };
         let wire = WireRef {
             access: credential_text(&self.access),
             refresh: self.refresh.as_deref().map(credential_text),
             expires_at: self.expires_at,
             scope: self.scope.as_deref(),
-            issuer: found.map(|f| f.issuer.as_str()),
-            resource: found.map(|f| f.resource.as_str()),
-            token_endpoint: found.map(|f| f.token_endpoint.as_str()),
-            client_id: found.map(|f| f.client_id.as_str()),
-            client_secret: found
-                .and_then(|f| f.client_secret.as_deref())
-                .map(credential_text),
-            auth: found.map(|f| f.auth.word()),
+            issuer,
+            resource,
+            token_endpoint,
+            client_id,
+            client_secret,
+            auth,
         };
         let mut writer = GrantWriter(SecureVec::new());
         sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
@@ -186,11 +237,22 @@ impl Grant {
     /// The grant `bytes` hold, or None when they are not one this plugin wrote.
     #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
-        Grant::decode_found(bytes).map(|(grant, _)| grant)
+        Grant::decode_bound(bytes).map(|(grant, _)| grant)
     }
 
     /// The grant `bytes` hold, or None when they are not one this plugin wrote, with a discovered connection's server and client when the grant states them.
     pub(crate) fn decode_found(bytes: &[u8]) -> Option<(Grant, Option<Found>)> {
+        let (grant, binding) = Grant::decode_bound(bytes)?;
+        let found = match binding {
+            Some(GrantBinding::Found(found)) => Some(found),
+            Some(GrantBinding::Pinned(_)) | None => None,
+        };
+        Some((grant, found))
+    }
+
+    /// The grant `bytes` hold, or None when they are not one this plugin wrote, with its server binding
+    /// (configured pin or discovered server and client) when the grant states it.
+    pub(crate) fn decode_bound(bytes: &[u8]) -> Option<(Grant, Option<GrantBinding>)> {
         let mut decoded = SecureVec::zeroed(bytes.len());
         let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, &mut decoded);
         // No stack scrub here: this runs on every proxied request and the grant already lives in core's
@@ -199,8 +261,9 @@ impl Grant {
         if wire.access.is_empty() {
             return None;
         }
-        // A discovered grant states its server and client whole, or it is not one this plugin wrote.
-        let found = match (
+        // A grant states either no binding (legacy unpinned), a configured (issuer, resource, token_endpoint)
+        // pin, or a full discovered server+client tuple; any partial combination is rejected.
+        let binding = match (
             wire.issuer,
             wire.resource,
             wire.token_endpoint,
@@ -208,6 +271,18 @@ impl Grant {
             wire.auth,
         ) {
             (None, None, None, None, None) if wire.client_secret.is_none() => None,
+            (Some(issuer), Some(resource), Some(token_endpoint), None, None)
+                if wire.client_secret.is_none()
+                    && !issuer.is_empty()
+                    && !resource.is_empty()
+                    && !token_endpoint.is_empty() =>
+            {
+                Some(GrantBinding::Pinned(Pinned {
+                    issuer: issuer.to_owned(),
+                    resource: resource.to_owned(),
+                    token_endpoint: token_endpoint.to_owned(),
+                }))
+            }
             (Some(issuer), Some(resource), Some(token_endpoint), Some(client_id), Some(auth)) => {
                 let auth = TokenAuth::from_word(auth)?;
                 let client_secret = wire
@@ -220,14 +295,14 @@ impl Grant {
                 {
                     return None;
                 }
-                Some(Found {
+                Some(GrantBinding::Found(Found {
                     issuer: issuer.to_owned(),
                     resource: resource.to_owned(),
                     token_endpoint: token_endpoint.to_owned(),
                     client_id: client_id.to_owned(),
                     client_secret,
                     auth,
-                })
+                }))
             }
             _ => return None,
         };
@@ -241,7 +316,7 @@ impl Grant {
                 expires_at: wire.expires_at,
                 scope: wire.scope.map(str::to_owned),
             },
-            found,
+            binding,
         ))
     }
 }
@@ -779,9 +854,11 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         // An authorization server that grants exactly what was asked may state no scope (RFC 6749 section 5.1).
         scope: token.scope.or(exchange.scope),
     };
-    Ok(LoginAnswer::Grant(
-        grant.encode_with(exchange.found.as_ref())?,
-    ))
+    let binding = match exchange.found {
+        Some(found) => GrantBinding::Found(found),
+        None => GrantBinding::Pinned(Pinned::of(conn)),
+    };
+    Ok(LoginAnswer::Grant(grant.encode_bound(Some(&binding))?))
 }
 
 #[cfg(test)]
