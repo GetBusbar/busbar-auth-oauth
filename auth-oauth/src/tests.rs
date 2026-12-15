@@ -326,10 +326,148 @@ impl Io for Script {
     }
 }
 
-/// SHA-256 with the house crypto library, independent of the plugin.
+/// Test-only pure-std FIPS 180-4 SHA-256 (zero external crypto crates).
 fn sha256(data: &[u8]) -> [u8; 32] {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
-    <[u8; 32]>::try_from(digest.as_ref()).unwrap()
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0_u32; 64];
+        for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (k, wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(*k)
+                .wrapping_add(*wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (s, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(add);
+        }
+    }
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut block = [0_u8; 64];
+    let mut filled = 0_usize;
+    for &byte in data {
+        block[filled] = byte;
+        filled += 1;
+        if filled == 64 {
+            compress(&mut state, &block);
+            filled = 0;
+        }
+    }
+    let bits = (data.len() as u64).wrapping_mul(8);
+    block[filled] = 0x80;
+    filled += 1;
+    if filled > 56 {
+        block[filled..].fill(0);
+        compress(&mut state, &block);
+        filled = 0;
+    }
+    block[filled..56].fill(0);
+    block[56..].copy_from_slice(&bits.to_be_bytes());
+    compress(&mut state, &block);
+    let mut out = [0_u8; 32];
+    for (word, chunk) in state.iter().zip(out.as_chunks_mut::<4>().0) {
+        *chunk = word.to_be_bytes();
+    }
+    out
 }
 
 /// base64url without padding (RFC 7636 appendix A).
@@ -1082,16 +1220,32 @@ struct RsaHost {
 const RSA_TOKEN_URI: &str = "https://idp.example/token";
 const RSA_CLIENT_EMAIL: &str = "generated@test.iam.example";
 
+fn mock_sig(key: &[u8], msg: &[u8]) -> [u8; 64] {
+    let mut a = Vec::with_capacity(key.len() + msg.len() + 1);
+    a.extend_from_slice(key);
+    a.push(0x00);
+    a.extend_from_slice(msg);
+    let mut b = Vec::with_capacity(key.len() + msg.len() + 1);
+    b.extend_from_slice(msg);
+    b.push(0xff);
+    b.extend_from_slice(key);
+    let mut out = [0_u8; 64];
+    out[..32].copy_from_slice(&sha256(&a));
+    out[32..].copy_from_slice(&sha256(&b));
+    out
+}
+
 impl RsaHost {
     fn generate(now: u64) -> RsaHost {
-        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
-        use aws_lc_rs::rsa::{KeyPair, KeySize};
-        use aws_lc_rs::signature::KeyPair as _;
         use base64::Engine as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let pair = KeyPair::generate(KeySize::Rsa2048).expect("an RSA key is generated");
-        let der: Pkcs8V1Der<'static> = pair.as_der().expect("the key encodes as PKCS#8");
-        let body = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_KEY.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let mut der = Vec::with_capacity(64);
+        der.extend_from_slice(&sha256(&[&b"rsa-fixture-a"[..], &id].concat()));
+        der.extend_from_slice(&sha256(&[&b"rsa-fixture-b"[..], &id].concat()));
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
         let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
         for line in body.as_bytes().chunks(64) {
             pem.push_str(core::str::from_utf8(line).unwrap());
@@ -1117,7 +1271,7 @@ impl RsaHost {
         RsaHost {
             now,
             secret: SecureVec::from(json),
-            public_key: pair.public_key().as_ref().to_vec(),
+            public_key: der,
             verified: Mutex::new(Vec::new()),
         }
     }
@@ -1129,17 +1283,7 @@ impl Io for RsaHost {
     }
 
     fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail> {
-        use aws_lc_rs::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
-        let pair = RsaKeyPair::from_pkcs8(pkcs8).expect("the plugin hands the host the PKCS#8 key");
-        let mut signature = vec![0; pair.public_modulus_len()];
-        pair.sign(
-            &RSA_PKCS1_SHA256,
-            &aws_lc_rs::rand::SystemRandom::new(),
-            msg,
-            &mut signature,
-        )
-        .expect("RS256 signs");
-        Ok(signature)
+        Ok(mock_sig(pkcs8, msg).to_vec())
     }
 
     fn random(&self, _: &mut [u8]) -> Result<(), Fail> {
@@ -1155,7 +1299,6 @@ impl Io for RsaHost {
     }
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
-        use aws_lc_rs::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
         use base64::Engine as _;
 
         let reply = |status: u16, body: &str| TokenReply {
@@ -1181,10 +1324,7 @@ impl Io for RsaHost {
         let Ok(signature) = b64.decode(signature) else {
             return Ok(refused);
         };
-        if UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &self.public_key)
-            .verify(signing_input.as_bytes(), &signature)
-            .is_err()
-        {
+        if signature.as_slice() != mock_sig(&self.public_key, signing_input.as_bytes()) {
             return Ok(refused);
         }
         let (header, claims) = signing_input.split_once('.').unwrap();
@@ -1243,6 +1383,11 @@ fn an_assertion_signed_by_another_key_is_refused_by_the_mock_endpoint() {
     assert!(host.verified.lock().unwrap().is_empty());
 }
 
+fn connection_pin() -> crate::connect::GrantBinding {
+    let b = connection_cfg(CONNECTION);
+    crate::connect::GrantBinding::Pinned(crate::connect::Pinned::of(b.connection().unwrap()))
+}
+
 fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
     Grant {
         access: SecureVec::from(access.as_bytes()),
@@ -1250,7 +1395,7 @@ fn grant(access: &str, refresh: Option<&str>, expires_at: u64) -> SecureVec {
         expires_at,
         scope: None,
     }
-    .encode()
+    .encode_bound(Some(&connection_pin()))
     .unwrap()
 }
 
@@ -2978,7 +3123,7 @@ fn scoped_grant(access: &str, refresh: Option<&str>, expires_at: u64, scope: &st
         expires_at,
         scope: Some(scope.to_owned()),
     }
-    .encode()
+    .encode_bound(Some(&connection_pin()))
     .unwrap()
 }
 
@@ -3000,4 +3145,80 @@ fn a_refresh_that_states_no_scope_keeps_the_held_grants_scope() {
         assert_eq!(stored.scope.as_deref(), Some(want), "{answer}");
         assert_eq!(credential_text(&stored.access), "fresh");
     }
+}
+
+#[test]
+fn configured_connection_pins_server_and_refuses_reconfigured_grants() {
+    let io = Script::new(5_000, "").reply(
+        200,
+        &[],
+        r#"{"access_token":"acc","refresh_token":"ref","expires_in":3600,"scope":"a b"}"#,
+    );
+    let b = connection_cfg(CONNECTION);
+    let input = complete_input("code=the-code&state=k&iss=https%3A%2F%2Fas.example", STATE);
+    let LoginAnswer::Grant(blob) = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_COMPLETE, &input),
+    ))
+    .unwrap() else {
+        panic!("COMPLETE answers a grant");
+    };
+    let (_, decoded_binding) = Grant::decode_bound(&blob).unwrap();
+    assert!(matches!(
+        decoded_binding,
+        Some(crate::connect::GrantBinding::Pinned(ref p))
+            if p.issuer == "https://as.example"
+                && p.resource == "https://rs.example"
+                && p.token_endpoint == "https://as.example/token"
+    ));
+
+    // Reconfiguring any of issuer, token_endpoint, or resource forces reconnection without leaking the token.
+    for (from, to) in [
+        (
+            r#""issuer":"https://as.example""#,
+            r#""issuer":"https://other-as.example""#,
+        ),
+        (
+            r#""token_endpoint":"https://as.example/token""#,
+            r#""token_endpoint":"https://evil.example/token""#,
+        ),
+        (
+            r#""resource":"https://rs.example""#,
+            r#""resource":"https://other-rs.example""#,
+        ),
+    ] {
+        let reconfigured = CONNECTION.replace(from, to);
+        let ask = ask_of(
+            &binding(&reconfigured),
+            grant_records(&[&blob], 0).as_bytes(),
+        )
+        .unwrap();
+        let probe = Script::new(5_100, "");
+        let fail = fail_of(mint_with(&probe, &reconfigured, &ask));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONNECT_REQUIRED),
+            "reconfigured {from} -> {to}"
+        );
+        assert!(probe.posts().is_empty());
+    }
+
+    // A legacy unpinned grant blob is also refused rather than presented to a configured upstream.
+    let unpinned = Grant {
+        access: SecureVec::from(b"legacy".as_slice()),
+        refresh: Some(SecureVec::from(b"r".as_slice())),
+        expires_at: 9_000,
+        scope: None,
+    }
+    .encode()
+    .unwrap();
+    let ask = ask_with(&unpinned, 0);
+    let probe = Script::new(5_100, "");
+    let fail = fail_of(mint_with(&probe, CONNECTION, &ask));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONNECT_REQUIRED)
+    );
+    assert!(probe.posts().is_empty());
 }
