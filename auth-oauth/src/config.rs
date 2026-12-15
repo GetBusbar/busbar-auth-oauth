@@ -306,6 +306,11 @@ impl AccessCfg {
         let issuer = required_in("verify", &verify.issuer, "issuer")?.to_owned();
         let jwks_url = required_in("verify", &verify.jwks_url, "jwks_url")?;
         http_endpoint(jwks_url).map_err(|why| config_refusal(format!("verify.jwks_url: {why}")))?;
+        if plaintext_off_loopback(jwks_url) {
+            return Err(config_refusal(
+                "verify.jwks_url: must use https: plaintext http is allowed only toward loopback",
+            ));
+        }
         let jwks_ttl_secs = match verify.jwks_ttl_secs {
             None => DEFAULT_JWKS_TTL_SECS,
             Some(0) => return Err(config_refusal("verify.jwks_ttl_secs: must be at least 1")),
@@ -688,6 +693,13 @@ impl Binding {
                 ));
             }
         };
+        if let Some(c) = bag.credential {
+            if !(1..=65_535).contains(&c.secret) {
+                return Err(config_refusal(
+                    "credential: secret handle must be between 1 and 65535",
+                ));
+            }
+        }
         let credential = || match bag.credential {
             Some(c) => Ok(SecretHandle(c.secret)),
             None => Err(config_refusal(format!(
