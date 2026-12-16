@@ -18,7 +18,7 @@ use busbar_plugin_sdk::typed::auth::Outbound;
 use busbar_plugin_sdk::typed::Full;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
-use crate::connect::{self, Found, Grant};
+use crate::connect::{self, Grant, GrantBinding};
 use crate::errors;
 use crate::form::Form;
 use crate::io::{credential_text, Io};
@@ -43,8 +43,8 @@ const BEARER_PREFIX: &[u8] = b"Bearer ";
 pub(crate) struct Ask {
     pub scope: Option<String>,
     pub grant: Option<Grant>,
-    /// A discovered connection's grant: the server and client its refresh presents.
-    pub found: Option<Found>,
+    /// The grant's server binding: configured `(issuer, resource, token_endpoint)` pin or discovered server+client.
+    pub binding: Option<GrantBinding>,
     pub min_valid_s: u64,
 }
 
@@ -56,18 +56,18 @@ impl Ask {
         grant: Option<&[u8]>,
         min_valid_s: u64,
     ) -> Result<Ask, Fail> {
-        let (grant, found) = match (binding, grant) {
+        let (grant, grant_binding) = match (binding, grant) {
             (Binding::Connection(_), Some(blob)) => {
-                let (grant, found) = Grant::decode_found(blob)
+                let (grant, grant_binding) = Grant::decode_bound(blob)
                     .ok_or_else(|| connect_required("the held connection could not be read"))?;
-                (Some(grant), found)
+                (Some(grant), grant_binding)
             }
             _ => (None, None),
         };
         Ok(Ask {
             scope: scope.map(str::to_owned),
             grant,
-            found,
+            binding: grant_binding,
             min_valid_s,
         })
     }
@@ -294,12 +294,12 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     let Some(grant) = ask.grant else {
         return Err(connect_required("no connection is held for this upstream"));
     };
-    // A discovered grant is presented only for this resource and the current issuer pin.
-    match (&ask.found, cfg.discovered) {
-        (Some(found), true)
+    // Every held grant (discovered or configured) is presented only for the server and resource it was issued for.
+    match (&ask.binding, cfg.discovered) {
+        (Some(GrantBinding::Found(found)), true)
             if cfg.allows_issuer(&found.issuer)
                 && crate::discover::covers(&found.resource, &cfg.resource) => {}
-        (None, false) => {}
+        (Some(GrantBinding::Pinned(pinned)), false) if pinned.matches(cfg) => {}
         _ => {
             return Err(connect_required(
                 "the held connection was made for another resource or authorization server",
@@ -328,8 +328,8 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     // A discovered grant refreshes at the server it came from, with the client it was issued to; a configured one
     // at the configured server. The admissibility check above has already refused a grant of the other form, and
     // a discovered one made for another resource.
-    let exchange = match &ask.found {
-        Some(found) => {
+    let exchange = match &ask.binding {
+        Some(GrantBinding::Found(found)) => {
             let (form, basic) = connect::client_auth(
                 form,
                 &found.client_id,
@@ -348,7 +348,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
             )
             .await
         }
-        None => {
+        _ => {
             let form = form
                 .pair("client_id", &cfg.client_id)
                 .pair("resource", &cfg.resource);
@@ -370,7 +370,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
             ));
         }
         Err(Rejected::Client(fail)) => {
-            if let Some(found) = &ask.found {
+            if let Some(GrantBinding::Found(found)) = &ask.binding {
                 found.forget_public_registration(cfg);
             }
             return Err(fail);
@@ -384,7 +384,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         expires_at: io.now_s().saturating_add(expires_in),
         scope: token.scope.or(grant.scope),
     };
-    let update = next.encode_with(ask.found.as_ref())?;
+    let update = next.encode_bound(ask.binding.as_ref())?;
     Ok(Answer {
         token: next.access,
         cache_s: expires_in,
