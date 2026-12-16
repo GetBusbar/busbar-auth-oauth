@@ -329,7 +329,9 @@ fn the_wire_is_the_recorded_golden() {
     // A token whose audience is not the resource: the audience is stated as a fact, never judged.
     wire += &golden::auth(plugin, VERIFIER, &[verify(&g), verify(&h_aud)], server(b""));
 
-    // The caller connection: a login, its callback in each outcome, and an outbound over a held grant.
+    // The caller connection: a login, its callback in each outcome, and outbounds over legacy unpinned grants,
+    // each refused as made for another server. A pinned grant's header, refresh and update are
+    // `a_pinned_grant_crosses_the_wire`.
     let begin = records(&[
         (atag::L_CONNECT, b"up"),
         (atag::L_REDIRECT_URI, b"https://busbar.example/cb"),
@@ -410,4 +412,116 @@ fn the_wire_is_the_recorded_golden() {
         wire == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
+}
+
+/// A grant pinned to [`CONNECTION`]'s server, as login.2.1's update states it: `fields` then the pin.
+fn pinned(fields: &str) -> Vec<u8> {
+    format!(
+        r#"{{{fields},"issuer":"https://as.example","resource":"https://rs.example","token_endpoint":"https://as.example/token"}}"#
+    )
+    .into_bytes()
+}
+
+/// A transcript's crossings: each line's label, status and answer bytes.
+fn crossings(wire: &str) -> Vec<(&str, u32, Vec<u8>)> {
+    wire.lines()
+        .map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            let label = parts.next().expect("a label");
+            let status: u32 = parts.next().and_then(|s| s.parse().ok()).expect("status");
+            let hex = parts.next().unwrap_or("").as_bytes();
+            let bytes: Vec<u8> = hex
+                .chunks(2)
+                .map(|pair| {
+                    std::str::from_utf8(pair)
+                        .ok()
+                        .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                        .expect("hex")
+                })
+                .collect();
+            (label, status, bytes)
+        })
+        .collect()
+}
+
+/// The status and answer of the crossing labelled `label`, which must be in `all`.
+fn crossing<'w>(all: &'w [(&'w str, u32, Vec<u8>)], label: &str) -> (u32, &'w [u8]) {
+    let (_, status, bytes) = all
+        .iter()
+        .find(|c| c.0 == label)
+        .unwrap_or_else(|| panic!("no crossing {label}"));
+    (*status, bytes.as_slice())
+}
+
+/// An outbound over a pinned held grant, through the exported adapter: a live grant is presented without a
+/// FETCH; a near-expiry one is refreshed at the configured token endpoint and its update keeps the pin; a revoked
+/// refresh token and a grant with none answer "connect again"; a legacy unpinned grant is refused.
+#[test]
+fn a_pinned_grant_crosses_the_wire() {
+    let live = pinned(r#""access":"acc","refresh":"ref","expires_at":1800003600,"scope":"a b""#);
+    let near = pinned(r#""access":"acc","refresh":"ref","expires_at":1800000010,"scope":"a b""#);
+    let revoked = pinned(r#""access":"acc","refresh":"revoked","expires_at":1800000010"#);
+    let no_refresh = pinned(r#""access":"acc","expires_at":1800000010"#);
+    let unpinned: &[u8] = br#"{"access":"acc","refresh":"ref","expires_at":1800003600}"#;
+    let wire = golden::auth(
+        &busbar_auth_oauth::PLUGIN,
+        CONNECTION,
+        &[
+            outbound(None, Some(live.as_slice()), 30),
+            outbound(None, Some(near.as_slice()), 30),
+            outbound(None, Some(revoked.as_slice()), 30),
+            outbound(None, Some(no_refresh.as_slice()), 30),
+            outbound(None, Some(unpinned), 30),
+        ],
+        server(b""),
+    );
+    let all = crossings(&wire);
+    let (ok, refused, need) = (0, 1, 3);
+
+    let (status, answer) = crossing(&all, "outbound.0");
+    assert_eq!(status, ok, "{wire}");
+    assert!(has(answer, b"Bearer acc"), "{wire}");
+    assert!(
+        !has(answer, br#""access""#),
+        "a live grant is not updated: {wire}"
+    );
+    assert!(
+        !wire.contains("outbound.0.1 "),
+        "a live grant needs no FETCH: {wire}"
+    );
+
+    let (status, need_fetch) = crossing(&all, "outbound.1");
+    assert_eq!(status, need, "{wire}");
+    for part in [
+        &b"https://as.example/token"[..],
+        b"grant_type=refresh_token",
+        b"refresh_token=ref",
+        b"client_id=cid",
+    ] {
+        assert!(has(need_fetch, part), "{wire}");
+    }
+    let (status, answer) = crossing(&all, "outbound.1.1");
+    assert_eq!(status, ok, "{wire}");
+    for part in [
+        &b"Bearer fresh"[..],
+        br#""access":"fresh","refresh":"r2","expires_at":1800000600,"scope":"a b""#,
+        br#""issuer":"https://as.example","resource":"https://rs.example","token_endpoint":"https://as.example/token""#,
+    ] {
+        assert!(has(answer, part), "{wire}");
+    }
+
+    let (status, need_fetch) = crossing(&all, "outbound.2");
+    assert_eq!(status, need, "{wire}");
+    assert!(has(need_fetch, b"refresh_token=revoked"), "{wire}");
+    let (status, answer) = crossing(&all, "outbound.2.1");
+    assert_eq!(status, refused, "{wire}");
+    assert!(has(answer, b"no longer honours the connection"), "{wire}");
+
+    let (status, answer) = crossing(&all, "outbound.3");
+    assert_eq!(status, refused, "{wire}");
+    assert!(has(answer, b"holds no refresh token"), "{wire}");
+
+    let (status, answer) = crossing(&all, "outbound.4");
+    assert_eq!(status, refused, "{wire}");
+    assert!(has(answer, b"made for another resource"), "{wire}");
 }
