@@ -29,8 +29,6 @@ use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::{Deny, Header, Identity, Request as Sent, Sink};
 use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Full};
 use sonic_rs::{BorrowedRaw, JsonType, JsonValueTrait};
-#[cfg(test)]
-use sonic_rs::{JsonContainerTrait, Value};
 
 use crate::config::AccessCfg;
 use crate::io::KeysIo;
@@ -627,33 +625,9 @@ impl Resource {
     }
 }
 
-#[cfg(test)]
-/// Not-before dates before the Unix epoch precede every host clock reading. A NumericDate with a fraction
-/// rounds up (RFC 7519 section 2): the token is valid from the whole second after it.
-fn check_not_before(nbf: Option<&Value>, now: u64) -> Result<(), &'static str> {
-    let Some(nbf) = nbf else {
-        return Ok(());
-    };
-    if let Some(date) = nbf
-        .as_number()
-        .and_then(|number| jwks::whole_seconds(&number, Round::Up))
-    {
-        if date > now.saturating_add(CLOCK_SKEW_S) {
-            return Err("the token is not valid yet (nbf)");
-        }
-        return Ok(());
-    }
-    if nbf.as_f64().is_some_and(|value| value.is_sign_negative())
-        || nbf
-            .as_raw_number()
-            .is_some_and(|number| number.as_str().starts_with('-'))
-    {
-        return Ok(());
-    }
-    Err("the token's nbf is not a NumericDate")
-}
-
-/// [`check_not_before`] over the raw payload member: the same answers without a DOM.
+/// The raw payload `nbf` member, checked. Not-before dates before the Unix epoch precede every host clock
+/// reading. A NumericDate with a fraction rounds up (RFC 7519 section 2): the token is valid from the whole
+/// second after it.
 fn check_not_before_raw(nbf: Option<BorrowedRaw<'_>>, now: u64) -> Result<(), &'static str> {
     let Some(nbf) = nbf else {
         return Ok(());
@@ -679,7 +653,11 @@ fn audience_text(one: Option<Cow<'_, str>>) -> Result<Option<String>, &'static s
     }
 }
 
-/// [`audience_of`] over the raw payload member: the same answers without a DOM.
+/// The raw payload `aud` member as the one audience to state: a string, or an array of exactly one string, as
+/// written. An array of multiple nonempty strings states none (core then admits it on no audience-bound route).
+///
+/// # Errors
+/// RFC 9068 section 2.2 makes `aud` required: absent, empty or not strings is a refusal.
 fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'static str> {
     let Some(aud) = aud else {
         return Err("the token names no audience");
@@ -716,7 +694,11 @@ fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'sta
     }
 }
 
-/// [`confirmation`] over the raw payload: the `jkt` when that is all the `cnf` names, without a DOM.
+/// The token's confirmation from the raw payload: `None` when it has no `cnf`, the `jkt` when that is all it
+/// names.
+///
+/// # Errors
+/// A `cnf` that is not an object, or that names a confirmation method this plugin cannot verify.
 fn confirmation_raw(payload: &Members<'_>) -> Result<Option<String>, &'static str> {
     let Some(cnf) = payload.get("cnf") else {
         return Ok(None);
@@ -756,63 +738,6 @@ fn at_jwt(typ: Option<&str>) -> bool {
     bare.eq_ignore_ascii_case("at+jwt")
 }
 
-#[cfg(test)]
-/// The token's `aud` as the one audience to state: a string, or an array of exactly one string, as written.
-/// An array of multiple nonempty strings states none (core then admits it on no audience-bound route).
-///
-/// # Errors
-/// RFC 9068 section 2.2 makes `aud` required: absent, empty or not strings is a refusal.
-fn audience_of(aud: Option<&Value>) -> Result<Option<String>, &'static str> {
-    let empty_audience = "the token names an empty audience";
-    let Some(aud) = aud else {
-        return Err("the token names no audience");
-    };
-    let one = if let Some(text) = aud.as_str() {
-        Some(text)
-    } else if let Some(list) = aud.as_array() {
-        let invalid_entry = "the token's aud holds a value that is not a string";
-        match list.as_slice() {
-            [] => return Err("the token names no audience"),
-            [only] => Some(only.as_str().ok_or(invalid_entry)?),
-            entries => {
-                let mut has_empty = false;
-                for entry in entries {
-                    has_empty |= entry.as_str().ok_or(invalid_entry)?.is_empty();
-                }
-                if has_empty {
-                    return Err(empty_audience);
-                }
-                None
-            }
-        }
-    } else {
-        return Err("the token's aud is not a string or a list of strings");
-    };
-    match one {
-        Some("") => Err(empty_audience),
-        Some(text) if text.len() <= VF_AUDIENCE_MAX => Ok(Some(text.to_owned())),
-        _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-/// The token's confirmation: `None` when it has no `cnf`, the `jkt` when that is all it names.
-///
-/// # Errors
-/// A `cnf` that is not an object, or that names a confirmation method this plugin cannot verify.
-fn confirmation(payload: &Value) -> Result<Option<&str>, &'static str> {
-    let Some(cnf) = payload.get("cnf") else {
-        return Ok(None);
-    };
-    let Some(members) = cnf.as_object() else {
-        return Err("the token's cnf is not an object");
-    };
-    match cnf.get("jkt").and_then(|j| j.as_str()) {
-        Some(jkt) if members.len() == 1 && !jkt.is_empty() => Ok(Some(jkt)),
-        _ => Err("the token is bound by a confirmation method this verifier does not verify"),
-    }
-}
-
 /// Whether `htu` names this request's URL (RFC 9449 section 4.3 (9)): query and fragment ignored, the scheme
 /// `https` and the host compared without case, the default port the same as none, the path exactly.
 fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
@@ -836,174 +761,29 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod oracle {
-    use std::borrow::Cow;
-
-    use sonic_rs::JsonValueTrait;
-
-    use busbar_plugin_sdk::fail::{failed, Fail};
-    use busbar_plugin_sdk::typed::auth::Deny;
-
-    use super::{
-        at_jwt, audience_of, bad, check_not_before, checked, confirmation, presented, Alg, Crypto,
-        Live, Presented, Request, Resource, Scheme, Verdict,
-    };
-    use crate::jwks::{Jws, Round};
-
-    impl Resource {
-        /// The DOM-reading judge this module held before the borrowed reader: the oracle `judge` is held to.
-        ///
-        /// # Errors
-        /// FAILED `F_UNAVAILABLE` when no key set has been fetched and the token does not name a key.
-        /// Host crypto failures are propagated.
-        pub(crate) fn judge_dom<C: Crypto + ?Sized>(
-            &self,
-            crypto: &C,
-            req: &Request<'_>,
-        ) -> Result<Verdict, Fail> {
-            let (scheme, token) = match presented(req) {
-                Presented::None => {
-                    return Ok(Verdict::NotMine(Cow::Borrowed(
-                        "no Bearer or DPoP credential presented",
-                    )))
-                }
-                Presented::Several => {
-                    return Ok(bad("more than one Bearer or DPoP credential presented"))
-                }
-                Presented::One(scheme, token) => (scheme, token),
-            };
-            let Some(jws) = Jws::parse(token) else {
-                return Ok(Verdict::NotMine(Cow::Borrowed(
-                    "the credential is not a JWT: not this issuer's token",
-                )));
-            };
-            if !jws.names_issuer(&self.cfg.issuer) {
-                return Ok(Verdict::NotMine(Cow::Borrowed(
-                    "the token does not name this issuer",
-                )));
-            }
-            if !jws.has_unique_members() {
-                return Ok(bad("the token repeats a header or claim name"));
-            }
-            if !at_jwt(jws.header_str("typ")) {
-                return Ok(bad("the token's typ is not at+jwt (RFC 9068 section 4)"));
-            }
-            if jws.header.get("crit").is_some() {
-                return Ok(bad(
-                    "the token names critical header parameters this verifier does not read",
-                ));
-            }
-            if !jws.encoded_payload() {
-                return Ok(bad("the token's b64 must be true when present"));
-            }
-            let Some(alg) = jws.header_str("alg").and_then(Alg::from_name) else {
-                return Ok(bad(
-                    "the token's algorithm is not an asymmetric one this verifier reads",
-                ));
-            };
-            let Some(signature) = jws.signature_for(alg) else {
-                return Ok(bad(
-                    "the token’s signature has an invalid encoding or length",
-                ));
-            };
-            let kid = jws.header_str("kid");
-            if kid.is_none_or(str::is_empty) && jws.header.get("kid").is_some() {
-                return Ok(bad("the token's kid must be a nonempty string"));
-            }
-            let Some(keys) = self.keys() else {
-                if kid.is_some() {
-                    return Ok(Verdict::KeysStale);
-                }
-                return Err(Fail::failed_because(
-                    failed::F_UNAVAILABLE,
-                    "the issuer's key set has not been fetched yet; the token cannot be judged",
-                ));
-            };
-            let mut candidates = keys.candidates(kid, alg);
-            let Some(first) = candidates.next() else {
-                if kid.is_some_and(|id| !keys.contains_kid(id)) {
-                    return Ok(Verdict::KeysStale);
-                }
-                return Ok(bad("no key of the issuer's set matches the token"));
-            };
-            if kid.is_none() && candidates.next().is_some() {
-                return Ok(bad("the token names no key and more than one key fits"));
-            }
-            let mut valid = false;
-            for key in std::iter::once(first).chain(candidates) {
-                if checked(crypto.verify(
-                    alg.sig(),
-                    key.material.key(),
-                    jws.signing_input.as_bytes(),
-                    &signature,
-                ))? {
-                    valid = true;
-                    break;
-                }
-            }
-            if !valid {
-                return Ok(bad("no key of the issuer's set verifies the token"));
-            }
-            let now = req.now_s;
-            let Some(exp) = jws.claim_date("exp", Round::Down) else {
-                return Ok(bad("the token states no NumericDate exp"));
-            };
-            if now >= exp {
-                return Ok(Verdict::Refused {
-                    code: Deny::Expired,
-                    why: String::from("the token has expired"),
-                });
-            }
-            if let Err(why) = check_not_before(jws.payload.get("nbf"), now) {
-                return Ok(bad(why));
-            }
-            let Some(subject) = jws.claim_str("sub").filter(|s| !s.is_empty()) else {
-                return Ok(bad("the token names no subject"));
-            };
-            let audience = match audience_of(jws.payload.get("aud")) {
-                Ok(audience) => audience,
-                Err(why) => return Ok(bad(why)),
-            };
-            let bound = match (confirmation(&jws.payload), scheme) {
-                (Ok(None), Scheme::Bearer) => None,
-                (Ok(None), Scheme::Dpop) => {
-                    return Ok(bad(
-                        "a token that is not sender-constrained was presented under DPoP",
-                    ))
-                }
-                (Ok(Some(_)), Scheme::Bearer) => {
-                    return Ok(bad("a sender-constrained token was presented as a bearer"))
-                }
-                (Ok(Some(jkt)), Scheme::Dpop) => match self.proof(crypto, req, token, jkt)? {
-                    Ok(replay) => Some(replay),
-                    Err(why) => return Ok(bad(why)),
-                },
-                (Err(why), _) => return Ok(bad(why)),
-            };
-            Ok(Verdict::Live(Live {
-                subject: subject.to_owned(),
-                client_id: jws.claim_str("client_id").map(str::to_owned),
-                scope: jws.claim_str("scope").map(str::to_owned),
-                expires_at: exp,
-                audience,
-                bound,
-            }))
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
+    use busbar_plugin_sdk::secure::SecureVec;
     use busbar_plugin_sdk::typed::auth::Header;
+    use sonic_rs::BorrowedRaw;
 
     use super::{
-        audience_of, check_not_before, proof_ttl, Headers, Request, CLOCK_SKEW_S, MAX_PROOF_AGE_S,
+        audience_of_raw, check_not_before_raw, proof_ttl, Headers, Request, CLOCK_SKEW_S,
+        MAX_PROOF_AGE_S,
     };
+
+    /// `read` over `json` as a raw member, the way the borrowed reader hands one over.
+    fn with_raw<R>(json: &str, read: impl FnOnce(BorrowedRaw<'_>) -> R) -> R {
+        let mut arena = SecureVec::zeroed(json.len());
+        let raw =
+            sonic_rs::from_slice_borrowed_native::<BorrowedRaw<'_>>(json.as_bytes(), &mut arena)
+                .unwrap();
+        read(raw)
+    }
 
     #[test]
     fn not_before_accepts_pre_epoch_dates_and_observes_clock_skew() {
         let now = 100;
-        assert!(check_not_before(None, now).is_ok());
+        assert!(check_not_before_raw(None, now).is_ok());
         for (date, valid) in [
             ("-9223372036854775809", true),
             ("-1", true),
@@ -1015,8 +795,8 @@ mod tests {
             (r#""-1""#, false),
             ("null", false),
         ] {
-            let nbf = sonic_rs::from_str(date).unwrap();
-            assert_eq!(check_not_before(Some(&nbf), now).is_ok(), valid, "{date}");
+            let ok = with_raw(date, |nbf| check_not_before_raw(Some(nbf), now).is_ok());
+            assert_eq!(ok, valid, "{date}");
         }
     }
 
@@ -1060,8 +840,8 @@ mod tests {
             (r#""catalog""#, Ok(Some(String::from("catalog")))),
             (r#"["catalog"]"#, Ok(Some(String::from("catalog")))),
         ] {
-            let aud: sonic_rs::Value = sonic_rs::from_str(text).unwrap();
-            assert_eq!(audience_of(Some(&aud)), expected, "{text}");
+            let audience = with_raw(text, |aud| audience_of_raw(Some(aud)));
+            assert_eq!(audience, expected, "{text}");
         }
     }
 
