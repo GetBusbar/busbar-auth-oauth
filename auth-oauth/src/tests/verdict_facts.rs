@@ -9,11 +9,8 @@
 //! a proof for another URL, key or token, is refused, never admitted without the fact. An audience is answered as
 //! the opaque text the token carries.
 
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{
-    EcdsaKeyPair, KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
-    ECDSA_P256_SHA256_FIXED_SIGNING,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use busbar_plugin_sdk::auth::{self as kind, tag as atag, ReplayRec};
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, Key, Sig};
@@ -23,7 +20,7 @@ use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::{Deny, Header};
 use busbar_plugin_sdk::types::Status;
 
-use super::{b64url, block_on, fail_of, sha256};
+use super::{b64url, block_on, fail_of, mock_sig, sha256};
 use crate::access::{self, Headers, Live, Request, Resource, Verdict};
 use crate::config::{AccessCfg, Instance};
 use crate::io::{KeysIo, TokenReply};
@@ -36,7 +33,8 @@ const AUDIENCE: &str = "https://rs.example/api";
 const VERIFIER: &str =
     r#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}"#;
 
-/// The host's signature check and digest, done by the house crypto library (ES256 only: the keys here are P-256).
+/// The host's signature check and digest, stood in for with a deterministic key-bound MAC (ES256 only: the keys
+/// here are P-256 uncompressed points; real cryptographic verification runs in engine conformance).
 struct TestCrypto;
 
 impl access::Crypto for TestCrypto {
@@ -48,11 +46,7 @@ impl access::Crypto for TestCrypto {
         signature: &[u8],
     ) -> Result<bool, CryptoErr> {
         match (sig, key) {
-            (Sig::Es256, Key::EcPoint(point)) => {
-                Ok(UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
-                    .verify(msg, signature)
-                    .is_ok())
-            }
+            (Sig::Es256, Key::EcPoint(point)) => Ok(signature == mock_sig(point, msg).as_slice()),
             _ => Err(CryptoErr::Unavailable),
         }
     }
@@ -62,23 +56,25 @@ impl access::Crypto for TestCrypto {
     }
 }
 
-/// One P-256 key pair, generated per test.
+/// One synthetic P-256 key fixture (65-byte uncompressed SEC1 point), unique per call.
 struct Signer {
-    pair: EcdsaKeyPair,
+    point: [u8; 65],
 }
 
 impl Signer {
     fn new() -> Signer {
-        Signer {
-            pair: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap(),
-        }
+        static NEXT_SIGNER: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_SIGNER.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let mut point = [0_u8; 65];
+        point[0] = 0x04;
+        point[1..33].copy_from_slice(&sha256(&[&b"es256-fixture-x"[..], &id].concat()));
+        point[33..65].copy_from_slice(&sha256(&[&b"es256-fixture-y"[..], &id].concat()));
+        Signer { point }
     }
 
     /// The public point's coordinates, base64url.
     fn xy(&self) -> (String, String) {
-        let point = self.pair.public_key().as_ref();
-        assert_eq!(point.len(), 65);
-        (b64url(&point[1..33]), b64url(&point[33..65]))
+        (b64url(&self.point[1..33]), b64url(&self.point[33..65]))
     }
 
     fn jwk(&self) -> String {
@@ -100,11 +96,8 @@ impl Signer {
             b64url(header.as_bytes()),
             b64url(payload.as_bytes())
         );
-        let signature = self
-            .pair
-            .sign(&SystemRandom::new(), input.as_bytes())
-            .unwrap();
-        format!("{input}.{}", b64url(signature.as_ref()))
+        let signature = mock_sig(&self.point, input.as_bytes());
+        format!("{input}.{}", b64url(&signature))
     }
 }
 
@@ -1079,11 +1072,8 @@ fn an_audience_is_stated_up_to_512_bytes_and_none_beyond() {
 /// A compact JWS over exactly these header and payload bytes, signed by `signer`.
 fn jws_bytes(signer: &Signer, header: &[u8], payload: &[u8]) -> String {
     let input = format!("{}.{}", b64url(header), b64url(payload));
-    let signature = signer
-        .pair
-        .sign(&SystemRandom::new(), input.as_bytes())
-        .unwrap();
-    format!("{input}.{}", b64url(signature.as_ref()))
+    let signature = mock_sig(&signer.point, input.as_bytes());
+    format!("{input}.{}", b64url(&signature))
 }
 
 /// `judge` and the DOM oracle's `judge_dom` over the same request: the two answers must be the same, and it is
