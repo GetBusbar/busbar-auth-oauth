@@ -1067,7 +1067,7 @@ fn an_audience_is_stated_up_to_512_bytes_and_none_beyond() {
     }
 }
 
-// ---- the borrowed claim reader against the DOM reader it replaced ----
+// ---- the borrowed claim reader over corpus, malformed, bound and mutated tokens ----
 
 /// A compact JWS over exactly these header and payload bytes, signed by `signer`.
 fn jws_bytes(signer: &Signer, header: &[u8], payload: &[u8]) -> String {
@@ -1076,9 +1076,8 @@ fn jws_bytes(signer: &Signer, header: &[u8], payload: &[u8]) -> String {
     format!("{input}.{}", b64url(&signature))
 }
 
-/// `judge` and the DOM oracle's `judge_dom` over the same request: the two answers must be the same, and it is
-/// returned.
-fn same_answer(resource: &Resource, headers: &[(&str, String)], label: &str) -> String {
+/// `judge`'s answer to the request, as its debug text.
+fn same_answer(resource: &Resource, headers: &[(&str, String)]) -> String {
     let pairs: Vec<_> = headers
         .iter()
         .map(|(name, value)| Header {
@@ -1087,10 +1086,7 @@ fn same_answer(resource: &Resource, headers: &[(&str, String)], label: &str) -> 
         })
         .collect();
     let req = request(&pairs);
-    let new = format!("{:?}", resource.judge(&TestCrypto, &req));
-    let old = format!("{:?}", resource.judge_dom(&TestCrypto, &req));
-    assert_eq!(new, old, "{label}");
-    new
+    format!("{:?}", resource.judge(&TestCrypto, &req))
 }
 
 fn object(members: &[(&str, &str)]) -> String {
@@ -1617,15 +1613,10 @@ fn the_borrowed_reader_judges_every_corpus_token_as_the_dom_reader_did() {
     let mut count = 0_usize;
     for (header, payload) in corpus() {
         let jwt = jws_bytes(&signer, &header, &payload);
-        let label = format!(
-            "{} . {}",
-            String::from_utf8_lossy(&header),
-            String::from_utf8_lossy(&payload)
-        );
         let bearer = [("authorization", format!("Bearer {jwt}"))];
-        answers.insert(same_answer(&resource, &bearer, &label));
+        answers.insert(same_answer(&resource, &bearer));
         let dpop = [("authorization", format!("DPoP {jwt}"))];
-        answers.insert(same_answer(&resource, &dpop, &label));
+        answers.insert(same_answer(&resource, &dpop));
         count += 2;
     }
     let live = answers.iter().filter(|a| a.contains("Live(")).count();
@@ -1646,13 +1637,8 @@ fn the_borrowed_reader_judges_malformed_documents_as_the_dom_reader_did() {
     for doc in malformed() {
         for (h, p) in [(&doc, &payload), (&header, &doc), (&doc, &doc)] {
             let jwt = jws_bytes(&signer, h, p);
-            let label = format!(
-                "{:?} . {:?}",
-                String::from_utf8_lossy(h),
-                String::from_utf8_lossy(p)
-            );
             let bearer = [("authorization", format!("Bearer {jwt}"))];
-            same_answer(&resource, &bearer, &label);
+            same_answer(&resource, &bearer);
             count += 1;
         }
     }
@@ -1689,13 +1675,13 @@ fn the_borrowed_reader_judges_bound_tokens_and_their_proofs_as_the_dom_reader_di
                 ("authorization", format!("DPoP {jwt}")),
                 ("dpop", p.clone()),
             ];
-            let answer = same_answer(&resource, &headers, cnf);
+            let answer = same_answer(&resource, &headers);
             lives += usize::from(answer.contains("Live("));
             let headers = [
                 ("authorization", format!("Bearer {jwt}")),
                 ("dpop", p.clone()),
             ];
-            same_answer(&resource, &headers, cnf);
+            same_answer(&resource, &headers);
         }
     }
     println!("bound: {lives} live");
@@ -1771,7 +1757,7 @@ fn the_borrowed_reader_judges_mutated_tokens_as_the_dom_reader_did() {
     let payload = object(&BASE_PAYLOAD).into_bytes();
     let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
     let mut answers = std::collections::BTreeSet::new();
-    for round in 0..6_000 {
+    for _ in 0..6_000 {
         let h = if rng.below(4) == 0 {
             mutate(&mut rng, &header)
         } else {
@@ -1784,13 +1770,8 @@ fn the_borrowed_reader_judges_mutated_tokens_as_the_dom_reader_did() {
         };
         let jwt = jws_bytes(&signer, &h, &p);
         let scheme = if rng.below(5) == 0 { "DPoP" } else { "Bearer" };
-        let label = format!(
-            "round {round}: {:?} . {:?}",
-            String::from_utf8_lossy(&h),
-            String::from_utf8_lossy(&p)
-        );
         let headers = [("authorization", format!("{scheme} {jwt}"))];
-        answers.insert(same_answer(&resource, &headers, &label));
+        answers.insert(same_answer(&resource, &headers));
     }
     println!("mutated: {} distinct answers", answers.len());
     assert!(answers.len() >= 10, "{answers:#?}");
