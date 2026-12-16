@@ -708,9 +708,9 @@ pub(crate) struct Jws<'t> {
 }
 
 impl<'t> Jws<'t> {
-    /// Read a compact JWS with a JSON-object header and payload. In production this reads DPoP proofs only (an
-    /// access token is read by the borrowed [`Compact`] reader; the tests' DOM oracle reads one with this). The
-    /// signature segment is kept undecoded: [`Jws::signature_for`] judges it for the algorithm.
+    /// Read a compact JWS with a JSON-object header and payload. This reads DPoP proofs only (an access token is
+    /// read by the borrowed [`Compact`] reader). The signature segment is kept undecoded: [`Jws::signature_for`]
+    /// judges it for the algorithm.
     /// The base64 decoder writes into guarded bytes. Sonic's owned JSON values retain separate ordinary heap
     /// copies of the decoded header and payload.
     pub(crate) fn parse(text: &'t str) -> Option<Jws<'t>> {
@@ -731,17 +731,6 @@ impl<'t> Jws<'t> {
             header: header_value,
             payload: payload_value,
             signature,
-        })
-    }
-
-    #[cfg(test)]
-    /// The DOM oracle's issuer test: whether any `iss` member (a repeated one included) is `issuer`, as the
-    /// borrowed reader's `any_text_is` answers before it routes a token.
-    pub(crate) fn names_issuer(&self, issuer: &str) -> bool {
-        self.payload.as_object().is_some_and(|claims| {
-            claims
-                .iter()
-                .any(|(name, value)| name == "iss" && value.as_str() == Some(issuer))
         })
     }
 
