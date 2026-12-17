@@ -106,8 +106,9 @@ fn promise_oauth_mints_and_refreshes__rfc8693_token_exchange() {
 
 #[test]
 fn promise_oauth_mints_and_refreshes__rfc7523_jwt_bearer_with_a_verified_assertion() {
-    // A real RSA service account generated at test time; the mock token endpoint answers only an RFC 7523
-    // section 2.1 grant whose RS256 assertion verifies under the generated public key.
+    // A service account generated at test time with a mocked host signer (RsaHost: fixture key bytes, no RSA
+    // arithmetic; real RS256 runs in engine conformance). The mock token endpoint answers only an RFC 7523 section
+    // 2.1 grant whose assertion carries the mock signature over its signing input under those key bytes.
     let t0 = 1_700_000_000;
     let mut host = RsaHost::generate(t0);
     let first = block_on(mint::outbound(&host, &binding(JWT), Ask::default())).unwrap();

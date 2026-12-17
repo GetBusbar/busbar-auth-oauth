@@ -608,6 +608,60 @@ fn client_credentials_use_the_configured_token_response_limit() {
     assert_eq!(io.posts().len(), 1);
 }
 
+/// RFC 6749 section 2.3.1: `token_endpoint_auth_method` chooses where the client credentials ride. Absent or
+/// `client_secret_post`, they are in the form and no `authorization` header is sent; `client_secret_basic` sends the
+/// form-encoded id and secret as HTTP Basic and leaves both out of the form.
+#[test]
+fn client_credentials_authenticate_in_the_form_or_with_http_basic_as_configured() {
+    use base64::Engine as _;
+    let with_method = |method: &str| {
+        CLIENT.replace(
+            r#""scope":"read write""#,
+            &format!(r#""scope":"read write","token_endpoint_auth_method":"{method}""#),
+        )
+    };
+    for config in [CLIENT.to_owned(), with_method("client_secret_post")] {
+        let io = Script::new(1_000, "id:sec:ret").reply(200, &[], OK_TOKEN);
+        mint_with(&io, &config, &Ask::default()).unwrap();
+        assert_eq!(
+            io.posts()[0].1,
+            "grant_type=client_credentials&client_id=id&client_secret=sec%3Aret&scope=read%20write",
+            "{config}"
+        );
+        assert!(io.calls()[0].header("authorization").is_empty(), "{config}");
+    }
+
+    let io = Script::new(1_000, "i d:sec:ret").reply(200, &[], OK_TOKEN);
+    let answer = mint_with(&io, &with_method("client_secret_basic"), &Ask::default()).unwrap();
+    assert_eq!(credential_text(&answer.token), "tok");
+    assert_eq!(
+        io.posts(),
+        vec![(
+            "https://idp.example/token".to_owned(),
+            "grant_type=client_credentials&scope=read%20write".to_owned()
+        )]
+    );
+    let calls = io.calls();
+    assert_eq!(
+        (calls[0].method.as_str(), calls[0].egress),
+        ("POST", busbar_plugin_sdk::need::egress::PROVIDER)
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode("i%20d:sec%3Aret");
+    assert_eq!(
+        calls[0].header("authorization"),
+        vec![format!("Basic {encoded}").into_bytes()]
+    );
+
+    // An unknown method is refused at config, naming the field and never the value.
+    let fail = fail_of(migrate::settle(with_method("SECRET-METHOD").as_bytes()));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_CONFIG)
+    );
+    assert!(fail.text().contains("settings.token_endpoint_auth_method"));
+    assert!(!fail.text().contains("SECRET-METHOD"));
+}
+
 #[test]
 fn a_zero_expires_in_is_stated_as_zero_and_a_missing_one_as_the_silence_default() {
     let zero = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"t","expires_in":0}"#);
@@ -647,6 +701,23 @@ fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
             r#"{"access_token":"a\nb"}"#,
             errors::TOKEN_NOT_A_HEADER_VALUE,
         ),
+        // The upper bound of 0x21..=0x7e: DEL, escaped or raw, and a non-ASCII character.
+        (
+            r#"{"access_token":"t\u007f"}"#,
+            errors::TOKEN_NOT_A_HEADER_VALUE,
+        ),
+        (
+            "{\"access_token\":\"t\u{7f}\"}",
+            errors::TOKEN_NOT_A_HEADER_VALUE,
+        ),
+        (
+            r#"{"access_token":"t\u00e9"}"#,
+            errors::TOKEN_NOT_A_HEADER_VALUE,
+        ),
+        (
+            "{\"access_token\":\"t\u{e9}\"}",
+            errors::TOKEN_NOT_A_HEADER_VALUE,
+        ),
         (
             r#"{"access_token":"t","token_type":"mac"}"#,
             errors::MINT_FAILED,
@@ -667,6 +738,10 @@ fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
         assert_eq!(fail.code(), failed::F_PROTOCOL, "{body}");
         assert_eq!(fail.error(), number, "{body}");
     }
+    // Both ends of the range are a usable bearer value.
+    let io = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"!~"}"#);
+    let answer = mint_with(&io, CLIENT, &Ask::default()).unwrap();
+    assert_eq!(credential_text(&answer.token), "!~");
 }
 
 #[test]
@@ -1214,10 +1289,12 @@ fn a_credential_that_is_not_a_service_account_key_is_refused_without_echo() {
     }
 }
 
-/// A host with a real RSA service account, generated at test time (no private key is committed): it signs RS256
-/// with the house crypto library as core's host does, and its token endpoint is a mock authorization server that
-/// answers a token only for an assertion whose signature verifies under the generated public key and whose claims
-/// name the service account.
+/// A host with a generated service account whose `private_key` PEM wraps 64 unique fixture bytes, not an RSA key (no
+/// RSA arithmetic runs here: real RS256 signing is the host's and runs in engine conformance). Its `sign_rs256` is
+/// mocked as a deterministic key-bound digest ([`mock_sig`]) of the bytes it is handed, and its token endpoint is a
+/// mock authorization server that answers a token only for an assertion whose mock signature matches the fixture
+/// bytes and whose claims name the service account. That checks the plugin hands the host the PEM body, decoded, and
+/// the exact signing input; it does not check that a real RS256 signer accepts them.
 struct RsaHost {
     now: u64,
     secret: SecureVec,
@@ -1351,11 +1428,11 @@ impl Io for RsaHost {
     }
 }
 
-/// The end-to-end mint with a real key: the plugin reads the generated service account, decodes its PEM to the
-/// PKCS#8 the host signs with, and posts an RS256 assertion the mock authorization server verifies under the
-/// generated public key before it answers the token.
+/// The end-to-end mint with the mocked host signer ([`RsaHost`]): the plugin reads the generated service account,
+/// decodes its PEM body to the bytes the host signs with, and posts an assertion whose mock signature the mock
+/// authorization server checks against those bytes before it answers the token.
 #[test]
-fn a_generated_rsa_service_account_mints_a_token_from_a_verified_assertion() {
+fn a_generated_service_account_mints_a_token_from_a_host_signed_assertion() {
     let host = RsaHost::generate(1_700_000_000);
     let answer = block_on(mint::outbound(&host, &binding(JWT), Ask::default())).unwrap();
     assert_eq!(
@@ -2831,12 +2908,12 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
     }
 }
 
-/// The whole path with a real key: the 1.5.5 first boot converts the marked key-file name and does not mint; core
-/// writes the bag back (no marker) and restarts; the restarted boot binds the file reference to a handle again,
-/// resolves it to the generated service account, converts nothing, and mints a token from an RS256 assertion the
-/// mock authorization server verifies under the generated public key.
+/// The whole path with the mocked host signer ([`RsaHost`]): the 1.5.5 first boot converts the marked key-file name
+/// and does not mint; core writes the bag back (no marker) and restarts; the restarted boot binds the file reference
+/// to a handle again, resolves it to the generated service account, converts nothing, and mints a token from an
+/// assertion whose mock signature the mock authorization server checks against the service account's key bytes.
 #[test]
-fn a_converted_key_file_mints_with_a_real_key_after_the_restart() {
+fn a_converted_key_file_mints_with_the_generated_key_after_the_restart() {
     let first = Script::new(1_700_000_000, "/abs/key.json");
     let (converted, _) = open_with(&first, JWT_MARKED).unwrap();
     assert!(converted.serving().is_err());
