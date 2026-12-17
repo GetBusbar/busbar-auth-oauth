@@ -983,6 +983,8 @@ fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
     let ask = ask_of(&binding(EXCHANGE), request.as_bytes()).unwrap();
     let omitted = Script::new(1, "s").reply(200, &[], r#"{"access_token":"t"}"#);
     assert!(mint_with(&omitted, EXCHANGE, &ask).is_ok());
+    let null_scope = Script::new(1, "s").reply(200, &[], r#"{"access_token":"t","scope":null}"#);
+    assert!(mint_with(&null_scope, EXCHANGE, &ask).is_ok());
     let duplicate = Script::new(1, "s").reply(
         200,
         &[],
@@ -992,7 +994,7 @@ fn scoped_exchange_distinguishes_omitted_scope_from_an_unreadable_report() {
         fail_of(mint_with(&duplicate, EXCHANGE, &ask)).code(),
         failed::F_PROTOCOL
     );
-    for scope in ["null", "7", r#""""#, r#""  ""#, r#""read  read""#] {
+    for scope in ["7", r#""""#, r#""  ""#, r#""read  read""#] {
         let reply = format!(r#"{{"access_token":"t","scope":{scope}}}"#);
         let io = Script::new(1, "s").reply(200, &[], &reply);
         assert_eq!(
