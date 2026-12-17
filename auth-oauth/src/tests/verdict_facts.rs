@@ -797,6 +797,7 @@ fn the_verifier_config_is_its_own_shape() {
         r#"{"verify":{"jwks_url":"https://as.example/k"}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"ftp://as.example/k"}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","jwks_ttl_secs":0}}"#,
+        r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","jwks_ttl_secs":86401}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k","audience":"x"}}"#,
         r#"{"verify":{"issuer":"i","jwks_url":"https://as.example/k"},"credential":{"$secret":1}}"#,
         r#"{"verify":{"issuer":"  ","jwks_url":"https://as.example/k"}}"#,
@@ -1638,7 +1639,11 @@ fn the_borrowed_reader_judges_malformed_documents_as_the_dom_reader_did() {
         for (h, p) in [(&doc, &payload), (&header, &doc), (&doc, &doc)] {
             let jwt = jws_bytes(&signer, h, p);
             let bearer = [("authorization", format!("Bearer {jwt}"))];
-            same_answer(&resource, &bearer);
+            let ans = same_answer(&resource, &bearer);
+            assert!(
+                !ans.contains("Live("),
+                "malformed document must never be Live: {ans}"
+            );
             count += 1;
         }
     }
@@ -1681,7 +1686,11 @@ fn the_borrowed_reader_judges_bound_tokens_and_their_proofs_as_the_dom_reader_di
                 ("authorization", format!("Bearer {jwt}")),
                 ("dpop", p.clone()),
             ];
-            same_answer(&resource, &headers);
+            let bearer_ans = same_answer(&resource, &headers);
+            assert!(
+                !bearer_ans.contains("Live("),
+                "bound token presented under Bearer must never be Live: {bearer_ans}"
+            );
         }
     }
     println!("bound: {lives} live");

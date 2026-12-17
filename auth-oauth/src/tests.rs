@@ -852,11 +852,15 @@ fn endpoint_credential_refusals_during_mint_are_provider_failures_during_complet
         (403, "access_denied"),
     ] {
         let body = format!(r#"{{"error":"{error}","error_description":"SECRET-DETAIL"}}"#);
-        let mint = Script::new(1, "id:sec").reply(status, &[], &body);
+        let mint = Script::new(1, "id:sec").reply(status, &[("retry-after", "86400")], &body);
         let fail = fail_of(mint_with(&mint, CLIENT, &Ask::default()));
         assert_eq!(
             (fail.status(), fail.code()),
             (Status::REFUSED, refused::R_DENIED)
+        );
+        assert!(
+            !fail.facts().any(|(k, _)| k == fact::FACT_RETRY_AFTER_S),
+            "credential refusal must not carry Retry-After"
         );
         assert_eq!(
             fail.text(),
@@ -891,6 +895,10 @@ fn a_shared_mint_with_an_invalid_grant_is_denied() {
     assert_eq!(
         (fail.status(), fail.code(), fail.error()),
         (Status::REFUSED, refused::R_DENIED, errors::MINT_FAILED)
+    );
+    assert!(
+        !fail.facts().any(|(k, _)| k == fact::FACT_BACKEND_STATUS),
+        "invalid_grant refusal must omit FACT_BACKEND_STATUS"
     );
 }
 
