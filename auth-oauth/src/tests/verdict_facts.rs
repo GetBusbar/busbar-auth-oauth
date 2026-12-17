@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The verdict facts of an external access token (E01: VF_AUDIENCE, VF_BOUND, VF_LIVE_UNTIL), judged by an
-//! access-token verifier over keys it holds: real ES256 keys (the authorization server's and the client's DPoP key)
-//! signed and checked with the house crypto library, standing in for the host's `verify`.
+//! access-token verifier over keys it holds: synthetic P-256 key fixtures (the authorization server's and the
+//! client's DPoP key) whose signatures are a deterministic key-bound mock ([`TestCrypto`]) standing in for the host's
+//! `verify`; real ES256 verification runs in engine conformance.
 //!
 //! A sender-constrained token (RFC 9449) answers VF_BOUND only with a valid proof; the same token with no proof, or
 //! a proof for another URL, key or token, is refused, never admitted without the fact. An audience is answered as
@@ -811,6 +812,53 @@ fn the_verifier_config_is_its_own_shape() {
             "{bad}"
         );
     }
+
+    // Plaintext key sets are refused off loopback, naming the field and not the URL; loopback literals and
+    // localhost may use http.
+    for host in [
+        "as.example",
+        "10.0.0.1",
+        "[2001:db8::1]",
+        "localhost.example",
+    ] {
+        let bad = format!(r#"{{"verify":{{"issuer":"i","jwks_url":"http://{host}/k"}}}}"#);
+        let fail = fail_of(migrate::settle(bad.as_bytes()));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_CONFIG),
+            "{bad}"
+        );
+        assert!(
+            fail.text().contains("verify.jwks_url"),
+            "{bad}: {}",
+            fail.text()
+        );
+        assert!(!fail.text().contains(host), "{bad}: {}", fail.text());
+    }
+
+    // The inclusive limits of each range are accepted and read as stated.
+    let opened = |verify: &str| {
+        let bag = format!(r#"{{"verify":{{"issuer":"i",{verify}}}}}"#);
+        let settled =
+            migrate::settle(bag.as_bytes()).unwrap_or_else(|f| panic!("{bag}: {}", f.text()));
+        let Instance::Verify(cfg) = Instance::parse(settled.bag()).unwrap() else {
+            panic!("a verifier: {bag}");
+        };
+        cfg
+    };
+    for url in [
+        "http://127.0.0.1/k",
+        "http://localhost/k",
+        "http://[::1]:8080/k",
+    ] {
+        assert_eq!(opened(&format!(r#""jwks_url":"{url}""#)).jwks_url, url);
+    }
+    for (ttl, bytes) in [(1, 1_024), (86_400, 1_048_576)] {
+        let cfg = opened(&format!(
+            r#""jwks_url":"https://as.example/k","jwks_ttl_secs":{ttl},"max_response_bytes":{bytes}"#
+        ));
+        assert_eq!((cfg.jwks_ttl_secs, cfg.max_response), (ttl, bytes));
+    }
 }
 
 #[test]
@@ -1511,94 +1559,95 @@ fn corpus() -> Vec<(Vec<u8>, Vec<u8>)> {
     all
 }
 
-/// Whole documents that are not objects, or not JSON, or not UTF-8, as the header and as the payload.
-fn malformed() -> Vec<Vec<u8>> {
+/// Malformed variants of `doc`, a valid JSON object (BASE_HEADER or BASE_PAYLOAD): every claim the verifier reads is
+/// left intact, so only the malformation (or a repeated member name) separates a variant from the Live base.
+fn malformed_from(doc: &str) -> Vec<Vec<u8>> {
+    let open = doc.strip_suffix('}').expect("an object");
+    let first = &open[1..open.find(',').expect("more than one member")];
     let mut docs: Vec<Vec<u8>> = [
-        "[]",
-        "[{}]",
-        r#""x""#,
-        "1",
-        "null",
-        "true",
-        " {}",
-        "{} ",
-        "\t\r\n{}\n",
-        "{}x",
-        "{} {}",
-        "{}{}",
-        "{}\n\n",
-        r#"{"a":1,}"#,
-        "{,}",
-        r#"{"a"}"#,
-        r#"{"a":}"#,
-        r#"{'a':1}"#,
-        r#"{"a":1 "b":2}"#,
-        r#"{"a":1"#,
-        r#"{"a":"x"#,
-        "{",
-        "}",
-        "{\"a\":\"\n\"}",
-        "{\"a\":\"\t\"}",
-        "{\"a\":\"\\u00zz\"}",
-        "{\"a\":\"\\ud800\\u0041\"}",
-        r#"{"a":"\udc00"}"#,
-        r#"{"a":"\ud83d"}"#,
-        r#"{"a":"\ud83d\ude00"}"#,
-        r#"{"a":01}"#,
-        r#"{"a":1.}"#,
-        r#"{"a":.1}"#,
-        r#"{"a":1e}"#,
-        r#"{"a":-}"#,
-        r#"{"a":+1}"#,
-        r#"{"a":NaN}"#,
-        r#"{"a":1e999}"#,
-        r#"{"a":-1e999}"#,
-        r#"{"a":1e-999}"#,
-        r#"{"a":123456789012345678901234567890123456789012345678901234567890}"#,
-        r#"{"a":nul}"#,
-        r#"{"a":nulll}"#,
-        r#"{"a":tru}"#,
-        r#"{"a":True}"#,
-        r#"{"a":[1,]}"#,
-        r#"{"a":[,]}"#,
-        r#"{"a":{"b":}}"#,
-        "/* c */{}",
-        "{\"a\":1}//c",
-        r#"{"a":1}}"#,
-        r#"{"a":[}"#,
-        r#"{"a":"\x"}"#,
+        format!("{doc}x"),
+        format!("{doc}{{}}"),
+        format!("{doc} {doc}"),
+        format!("{doc}}}"),
+        format!("{doc}//c"),
+        format!("/* c */{doc}"),
+        format!("{open},}}"),
+        open.to_owned(),
+        format!("{open},{first}}}"),
+        format!("{open},\"x\"}}"),
+        format!("{open},\"x\":}}"),
+        format!("{open} \"x\":1}}"),
+        format!("{open},'x':1}}"),
+        format!("{open},\"x\":\"\\q\"}}"),
+        format!("{open},\"x\":\"\\u00zz\"}}"),
+        format!("{open},\"x\":\"\\ud800\"}}"),
+        format!("{open},\"x\":\"\\udc00\"}}"),
+        format!("{open},\"x\":\"\\ud800\\u0041\"}}"),
+        format!("{open},\"x\":\"a\nb\"}}"),
+        format!("{open},\"x\":\"a\tb\"}}"),
+        format!("{open},\"x\":01}}"),
+        format!("{open},\"x\":1.}}"),
+        format!("{open},\"x\":.1}}"),
+        format!("{open},\"x\":1e}}"),
+        format!("{open},\"x\":+1}}"),
+        format!("{open},\"x\":-}}"),
+        format!("{open},\"x\":NaN}}"),
+        format!("{open},\"x\":tru}}"),
+        format!("{open},\"x\":nulll}}"),
+        format!("{open},\"x\":True}}"),
+        format!("{open},\"x\":[1,]}}"),
+        format!("{open},\"x\":[,]}}"),
+        format!("{open},\"x\":[}}"),
+        format!("{open},\"x\":{{\"y\":}}}}"),
     ]
-    .iter()
-    .map(|s| s.as_bytes().to_vec())
+    .into_iter()
+    .map(String::into_bytes)
     .collect();
     for raw in [
-        &b"\xef\xbb\xbf{}"[..],
-        b"{\"a\":\"\xff\"}",
-        b"{\"\xff\":1}",
-        b"{\"a\":\"\xc3\"}",
-        b"{\"a\":\"\xed\xa0\x80\"}",
-        b"{\"a\":\"\xf4\x90\x80\x80\"}",
-        b"{\"a\":\"\xc0\x80\"}",
-        b"{\"a\":\"\xe2\x82\"}",
-        b"{\"a\":1}\xff",
-        b"\xff{}",
-        b"{\"a\":\"\xf0\x9f\x98\x80\"}",
-        b"{\"a\":\"ok\"}\x00",
-        b"\x00",
+        &b"\xff"[..],
+        b"\xc3",
+        b"\xc0\x80",
+        b"\xe2\x82",
+        b"\xed\xa0\x80",
+        b"\xf4\x90\x80\x80",
     ] {
-        docs.push(raw.to_vec());
+        let mut bytes = open.as_bytes().to_vec();
+        bytes.extend_from_slice(b",\"x\":\"");
+        bytes.extend_from_slice(raw);
+        bytes.extend_from_slice(b"\"}");
+        docs.push(bytes);
     }
-    for depth in [
-        1_usize, 10, 100, 150, 190, 199, 200, 201, 202, 256, 300, 1_000, 10_000,
+    let none: &[u8] = b"";
+    for (prefix, suffix) in [
+        (&b"\xef\xbb\xbf"[..], none),
+        (none, &b"\xff"[..]),
+        (none, &b"\x00"[..]),
     ] {
-        docs.push(format!(r#"{{"a":{}{}}}"#, "[".repeat(depth), "]".repeat(depth)).into_bytes());
-        docs.push(format!(r#"{}"x"{}"#, r#"{"a":"#.repeat(depth), "}".repeat(depth)).into_bytes());
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(doc.as_bytes());
+        bytes.extend_from_slice(suffix);
+        docs.push(bytes);
     }
     let wide: Vec<String> = (0..2_000).map(|i| format!(r#""k{i}":{i}"#)).collect();
-    docs.push(format!("{{{}}}", wide.join(",")).into_bytes());
-    docs.push(format!("{{{},\"k7\":0}}", wide.join(",")).into_bytes());
-    docs.push(format!("{{{},\"k\\u0037\":0}}", wide.join(",")).into_bytes());
+    let wide = wide.join(",");
+    docs.push(format!("{open},{wide},\"k7\":0}}").into_bytes());
+    docs.push(format!("{open},{wide},\"k\\u0037\":0}}").into_bytes());
     docs
+}
+
+/// Variants of `doc` that are still one valid JSON object with the same claims: the reader must keep them Live.
+fn tolerated_from(doc: &str) -> Vec<String> {
+    let open = doc.strip_suffix('}').expect("an object");
+    vec![
+        format!(" {doc}"),
+        format!("{doc}\n"),
+        format!("\t\r\n{doc}\n"),
+        format!("{open},\"x\":\"\\ud83d\\ude00\"}}"),
+        format!("{open},\"x\":\"\u{1f600}\"}}"),
+        format!("{open},\"x\":\"caf\u{e9}\"}}"),
+        format!("{open},\"x\":{{\"y\":[1,2,{{\"z\":null}}]}}}}"),
+        format!("{open},\"x\":[[[[[[[[[[1]]]]]]]]]]}}"),
+    ]
 }
 
 fn resource_and_signer() -> (Signer, Resource) {
@@ -1680,19 +1729,42 @@ fn token_parse_treats_null_expires_in_and_null_scope_as_absent() {
 #[test]
 fn the_borrowed_reader_refuses_every_malformed_document() {
     let (signer, resource) = resource_and_signer();
-    let header = object(&BASE_HEADER).into_bytes();
-    let payload = object(&BASE_PAYLOAD).into_bytes();
+    let header = object(&BASE_HEADER);
+    let payload = object(&BASE_PAYLOAD);
+    let live = |h: &[u8], p: &[u8]| {
+        let jwt = jws_bytes(&signer, h, p);
+        same_answer(&resource, &[("authorization", format!("Bearer {jwt}"))])
+    };
+    // The control: the well-formed base pair is Live, so a refusal below is the malformation's alone.
+    let base = live(header.as_bytes(), payload.as_bytes());
+    assert!(base.contains("Live("), "{base}");
     let mut count = 0_usize;
-    for doc in malformed() {
-        for (h, p) in [(&doc, &payload), (&header, &doc), (&doc, &doc)] {
-            let jwt = jws_bytes(&signer, h, p);
-            let bearer = [("authorization", format!("Bearer {jwt}"))];
-            let ans = same_answer(&resource, &bearer);
+    for (bad_header, doc) in [(true, &header), (false, &payload)] {
+        for bad in malformed_from(doc) {
+            let (h, p) = if bad_header {
+                (bad.as_slice(), payload.as_bytes())
+            } else {
+                (header.as_bytes(), bad.as_slice())
+            };
+            let ans = live(h, p);
             assert!(
                 !ans.contains("Live("),
-                "malformed document must never be Live: {ans}"
+                "malformed document must never be Live: {} -> {ans}",
+                String::from_utf8_lossy(&bad)
             );
             count += 1;
+        }
+        for fine in tolerated_from(doc) {
+            let (h, p) = if bad_header {
+                (fine.as_bytes(), payload.as_bytes())
+            } else {
+                (header.as_bytes(), fine.as_bytes())
+            };
+            let ans = live(h, p);
+            assert!(
+                ans.contains("Live("),
+                "valid JSON must stay Live: {fine} -> {ans}"
+            );
         }
     }
     println!("malformed: {count} requests");

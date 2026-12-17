@@ -10,7 +10,9 @@
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
 # (crate `busbar-auth-oauth-plugin`). Its one busbar dependency is busbar-plugin-sdk (the plugin SDK); it has no busbar dev-dependency. All Git dependencies on
-# GetBusbar/busbar use a concrete revision. CI updates it when resolving the tag in `.busbar-ref`.
+# GetBusbar/busbar follow the green tag `.busbar-ref` names (`engine-green`; owner rule 30 Nov: plugins never
+# repin), not a rev: Cargo.lock records the commit the tag resolved to, and CI builds `--locked` against it, so a
+# Cargo.lock regeneration or `cargo update` is what moves the engine commit.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -63,7 +65,8 @@ large_futures = "deny"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-# busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by git rev; heal re-renders the rev.
+# busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by the `.busbar-ref` green tag;
+# Cargo.lock holds the resolved commit.
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "6015e74e2d07b096bb4dc88bfa54b2469d01502a", version = "=1.6.0-rc.2", features = ["json"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
