@@ -19,6 +19,7 @@ use busbar_plugin_sdk::typed::Full;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
 use crate::connect::{self, Grant, GrantBinding};
+use crate::discover::TokenAuth;
 use crate::errors;
 use crate::form::Form;
 use crate::io::{credential_text, Io};
@@ -203,19 +204,25 @@ async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
 }
 
 async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail> {
-    let form = {
+    // RFC 6749 section 2.3.1: the client id and secret ride in the form (client_secret_post) or in an HTTP Basic
+    // `authorization` header (client_secret_basic), as the binding's `token_endpoint_auth_method` states.
+    let (form, basic) = {
         let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
         let (client_id, client_secret) = client_pair(&secret)?;
-        Form::new()
-            .pair("grant_type", "client_credentials")
-            .pair("client_id", client_id)
-            .pair("client_secret", client_secret)
-            .pair_opt("scope", cfg.scope.as_deref())
+        let (form, basic) = connect::client_auth(
+            Form::new().pair("grant_type", "client_credentials"),
+            client_id,
+            TokenAuth::Secret(cfg.auth),
+            Some(client_secret.as_bytes()),
+        )?;
+        (form.pair_opt("scope", cfg.scope.as_deref()), basic)
     };
-    let token = token::exchange(
+    let token = token::exchange_as(
         io,
         &cfg.token_url,
         form,
+        basic,
+        egress::PROVIDER,
         cfg.max_response,
         GrantUse::Outbound,
     )
