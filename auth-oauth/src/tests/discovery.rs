@@ -783,6 +783,57 @@ fn a_failed_exchange_keeps_the_remembered_client() {
     );
 }
 
+/// Only public registrations are remembered. A registration that issues a secret is not, so the next BEGIN on the
+/// same instance registers again instead of presenting that client without its secret.
+#[test]
+fn a_confidential_registration_is_never_remembered() {
+    let b = binding(DISCOVERED);
+    let confidential = |io: Script, client_id: &str| {
+        io.reply(200, &[], &prm(RESOURCE, AS, ""))
+            .reply(
+                200,
+                &[],
+                &server_metadata(
+                    AS,
+                    r#","token_endpoint_auth_methods_supported":["client_secret_post"]"#,
+                ),
+            )
+            .reply(
+                201,
+                &[],
+                &format!(
+                    r#"{{"client_id":"{client_id}","client_secret":"shh","token_endpoint_auth_method":"client_secret_post"}}"#
+                ),
+            )
+            .draw([1; 32])
+    };
+    let io = confidential(confidential(Script::new(5_000, ""), "conf-1"), "conf-2");
+    let remembered = || {
+        b.connection()
+            .unwrap()
+            .registered
+            .lock()
+            .unwrap()
+            .remembered
+            .len()
+    };
+
+    let (url, _) = begin_on(&io, &b, &begin_with(&[])).unwrap();
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("conf-1")
+    );
+    assert_eq!(remembered(), 0);
+
+    let (url, _) = begin_on(&io, &b, &begin_with(&[])).unwrap();
+    assert_eq!(registrations(&io), 2);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("conf-2")
+    );
+    assert_eq!(remembered(), 0);
+}
+
 /// A host on which another login of the same instance registers with the same server, and finishes, while this
 /// login's own registration is in flight.
 struct Racing<'a> {
