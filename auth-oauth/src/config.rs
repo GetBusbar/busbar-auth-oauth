@@ -295,7 +295,7 @@ impl AccessCfg {
     ///
     /// # Errors
     /// `R_CONFIG` naming the field: a style, credential or settings beside `verify`, a blank `issuer`, a
-    /// `jwks_url` that is not an http(s) URL, a `jwks_ttl_secs` of 0, a `max_response_bytes` out of range.
+    /// `jwks_url` that is not an http(s) URL, a `jwks_ttl_secs` outside 1 to 86400, a `max_response_bytes` out of range.
     pub(crate) fn from_bag(bag: &Bag) -> Result<AccessCfg, Fail> {
         let Some(verify) = &bag.verify else {
             return Err(config_refusal("verify: required"));
