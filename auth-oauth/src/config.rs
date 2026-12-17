@@ -90,6 +90,7 @@ impl Style {
                 r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
                 r#""token_url":{"type":["string","null"]},"scope":{"type":["string","null"]},"#,
                 r#""token_uri":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
+                r#""token_endpoint_auth_method":{"enum":["client_secret_basic","client_secret_post",null]},"#,
                 r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
             ),
             Style::TokenExchange => concat!(
@@ -118,7 +119,12 @@ impl Style {
     pub(crate) const fn reads(self) -> &'static [&'static str] {
         match self {
             Style::JwtBearer => &["token_uri", "scope", "subject", "max_response_bytes"],
-            Style::ClientCredentials => &["token_url", "scope", "max_response_bytes"],
+            Style::ClientCredentials => &[
+                "token_url",
+                "scope",
+                "token_endpoint_auth_method",
+                "max_response_bytes",
+            ],
             Style::TokenExchange => &[
                 "token_url",
                 "resource",
@@ -594,6 +600,8 @@ pub(crate) struct Client {
     pub credential: SecretHandle,
     pub token_url: String,
     pub scope: Option<String>,
+    /// How the client authenticates at `token_url` (`token_endpoint_auth_method`; default `client_secret_post`).
+    pub auth: ClientAuth,
     pub max_response: u64,
 }
 
@@ -743,6 +751,17 @@ impl Binding {
                 credential: credential()?,
                 token_url: url_of(&settings.token_url, "token_url")?.to_owned(),
                 scope: optional_nonblank(&settings.scope, "scope")?,
+                // RFC 6749 section 2.3.1. The form body stays the default, as earlier releases sent it; an
+                // authorization server that holds the client to HTTP Basic is configured explicitly.
+                auth: match settings.token_endpoint_auth_method.as_deref() {
+                    None => ClientAuth::Post,
+                    Some(word) => ClientAuth::from_word(word).ok_or_else(|| {
+                        config_refusal(
+                            "settings.token_endpoint_auth_method: one of client_secret_basic, \
+                             client_secret_post",
+                        )
+                    })?,
+                },
                 max_response,
             }),
             Style::TokenExchange => Binding::Exchange(Exchange {
