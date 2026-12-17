@@ -165,11 +165,22 @@ fn resolver_trim(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
+/// Upper bound on a migrated key-file path length so resolved key material is never written as a file ref.
+const MAX_KEY_FILE_PATH_BYTES: usize = 4_096;
+
+fn looks_like_key_file_path(text: &str) -> bool {
+    text.len() <= MAX_KEY_FILE_PATH_BYTES
+        && !text.starts_with('\u{feff}')
+        && !text.contains('\0')
+        && !text.contains("-----BEGIN")
+}
+
 /// The 1.5.5 classification of a marked jwt-bearer credential's resolved text.
 ///
 /// # Errors
 /// `R_CONFIG`, naming `credential` and never echoing the value: the text is empty once its trailing CR/LF are
-/// stripped, or it is not UTF-8 and not an inline JSON (a key-file name is text).
+/// stripped, or it is not UTF-8 and not an inline JSON (a key-file name is text), or it looks like raw key
+/// material rather than a path.
 pub(crate) fn classify(resolved: &[u8]) -> Result<KeyText<'_>, Fail> {
     let text = resolver_trim(resolved);
     if text.is_empty() {
@@ -177,7 +188,10 @@ pub(crate) fn classify(resolved: &[u8]) -> Result<KeyText<'_>, Fail> {
     }
     match core::str::from_utf8(text) {
         Ok(text) if text.trim_start().starts_with('{') => Ok(KeyText::Inline),
-        Ok(text) => Ok(KeyText::KeyFile(text)),
+        Ok(text) if looks_like_key_file_path(text) => Ok(KeyText::KeyFile(text)),
+        Ok(_) => Err(config_refusal(
+            "credential: not a valid service-account JSON or key-file path",
+        )),
         // Preserve the inline classification so open reports a malformed service account.
         Err(_) if text.trim_ascii_start().starts_with(b"{") => Ok(KeyText::Inline),
         Err(_) => Err(config_refusal(

@@ -584,25 +584,30 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
             },
         },
     };
+    let endpoint_scope = server
+        .authorization_endpoint
+        .split_once('?')
+        .and_then(|(_, query)| form::query_secret(query, "scope"));
+    let query_scope = if endpoint_scope.is_some() {
+        None
+    } else {
+        server.scope.as_deref()
+    };
+    let state_scope = endpoint_scope
+        .as_deref()
+        .map(credential_text)
+        .filter(|scope| !scope.is_empty())
+        .or(server.scope.as_deref());
     let query = Form::new()
         .pair("response_type", "code")
         .pair("client_id", server.client_id)
         .pair("redirect_uri", redirect_uri)
-        .pair_opt("scope", server.scope.as_deref())
+        .pair_opt("scope", query_scope)
         .pair("state", state_key)
         .pair("code_challenge", &challenge)
         .pair("code_challenge_method", "S256")
         .pair("resource", server.resource)
         .into_query();
-    let endpoint_scope = if server.scope.is_none() {
-        server
-            .authorization_endpoint
-            .split_once('?')
-            .and_then(|(_, query)| form::query_secret(query, "scope"))
-            .filter(|scope| !scope.is_empty())
-    } else {
-        None
-    };
     let state = State {
         issuer: server.issuer,
         resource: server.resource,
@@ -614,10 +619,7 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
             .and_then(|f| f.client.secret.as_deref())
             .map(credential_text),
         auth: found.as_ref().map(|f| f.client.auth.word()),
-        scope: server
-            .scope
-            .as_deref()
-            .or_else(|| endpoint_scope.as_deref().map(credential_text)),
+        scope: state_scope,
         iss_required: found.as_ref().is_some_and(|f| f.iss_required),
     }
     .encode()?;
