@@ -184,7 +184,7 @@ fn native_token_projection_keeps_first_shape_null_and_scalar_conversions() {
         ("1.9", 1),
         ("-0", 0),
         ("18446744073709551616", u64::MAX),
-        ("null", 0),
+        ("null", crate::token::SILENT_EXPIRES_IN_S),
         ("true", 0),
         ("[]", 0),
         ("{}", 0),

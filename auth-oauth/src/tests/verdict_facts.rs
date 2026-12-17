@@ -1608,29 +1608,77 @@ fn resource_and_signer() -> (Signer, Resource) {
 }
 
 #[test]
-fn the_borrowed_reader_judges_every_corpus_token_as_the_dom_reader_did() {
+fn the_borrowed_reader_refuses_selected_non_canonical_typ_alg_and_numeric_dates_in_corpus() {
     let (signer, resource) = resource_and_signer();
     let mut answers = std::collections::BTreeSet::new();
     let mut count = 0_usize;
+    let mut non_canonical_refused = 0_usize;
+    let patterns = [
+        (true, r#""typ":"application/at+jwtx""#),
+        (true, r#""typ":"at+jw""#),
+        (true, r#""typ":"JWT""#),
+        (true, r#""typ":5"#),
+        (true, r#""typ":null"#),
+        (true, r#""alg":"es256""#),
+        (true, r#""alg":"none""#),
+        (true, r#""alg":"HS256""#),
+        (true, r#""alg":null"#),
+        (false, r#""exp":"1700000600""#),
+        (false, r#""nbf":"1700000600""#),
+    ];
+    let mut matched = vec![0_usize; patterns.len()];
     for (header, payload) in corpus() {
+        let h_str = std::str::from_utf8(&header).unwrap_or("");
+        let p_str = std::str::from_utf8(&payload).unwrap_or("");
+        let mut must_refuse = false;
+        for (i, &(in_hdr, pat)) in patterns.iter().enumerate() {
+            let hay = if in_hdr { h_str } else { p_str };
+            if hay.contains(pat) {
+                matched[i] += 1;
+                must_refuse = true;
+            }
+        }
         let jwt = jws_bytes(&signer, &header, &payload);
         let bearer = [("authorization", format!("Bearer {jwt}"))];
-        answers.insert(same_answer(&resource, &bearer));
+        let bearer_ans = same_answer(&resource, &bearer);
         let dpop = [("authorization", format!("DPoP {jwt}"))];
-        answers.insert(same_answer(&resource, &dpop));
+        let dpop_ans = same_answer(&resource, &dpop);
+        if must_refuse {
+            assert!(
+                !bearer_ans.contains("Live(") && !dpop_ans.contains("Live("),
+                "non-canonical RFC 9068/7519 token must be refused: h={h_str} p={p_str} -> bearer={bearer_ans} dpop={dpop_ans}"
+            );
+            non_canonical_refused += 1;
+        }
+        answers.insert(bearer_ans);
+        answers.insert(dpop_ans);
         count += 2;
     }
     let live = answers.iter().filter(|a| a.contains("Live(")).count();
     println!(
-        "corpus: {count} requests, {} distinct answers, {live} live",
+        "corpus: {count} requests, {} distinct answers, {live} live, {non_canonical_refused} non-canonical refused",
         answers.len()
     );
     assert!(answers.len() >= 25, "{answers:#?}");
     assert!(live >= 4);
+    for (i, (_, pat)) in patterns.iter().enumerate() {
+        assert!(matched[i] >= 1, "pattern {pat} never matched corpus");
+    }
 }
 
 #[test]
-fn the_borrowed_reader_judges_malformed_documents_as_the_dom_reader_did() {
+fn token_parse_treats_null_expires_in_and_null_scope_as_absent() {
+    let parsed = crate::token::parse(
+        br#"{"access_token":"tok-1","token_type":"Bearer","expires_in":null,"scope":null}"#,
+    )
+    .expect("null expires_in and null scope must be treated as absent");
+    assert_eq!(parsed.expires_in, crate::token::SILENT_EXPIRES_IN_S);
+    assert!(parsed.scope.is_none());
+    assert!(!parsed.invalid_scope_report);
+}
+
+#[test]
+fn the_borrowed_reader_refuses_every_malformed_document() {
     let (signer, resource) = resource_and_signer();
     let header = object(&BASE_HEADER).into_bytes();
     let payload = object(&BASE_PAYLOAD).into_bytes();
@@ -1651,7 +1699,7 @@ fn the_borrowed_reader_judges_malformed_documents_as_the_dom_reader_did() {
 }
 
 #[test]
-fn the_borrowed_reader_judges_bound_tokens_and_their_proofs_as_the_dom_reader_did() {
+fn the_borrowed_reader_judges_bound_tokens_and_their_proofs() {
     let (signer, resource) = resource_and_signer();
     let client = Signer::new();
     let thumb = client.thumbprint();
@@ -1698,7 +1746,7 @@ fn the_borrowed_reader_judges_bound_tokens_and_their_proofs_as_the_dom_reader_di
 }
 
 #[test]
-fn the_borrowed_reader_judges_mutated_tokens_as_the_dom_reader_did() {
+fn the_borrowed_reader_never_panics_on_mutated_tokens() {
     struct Xorshift(u64);
     impl Xorshift {
         fn next(&mut self) -> u64 {

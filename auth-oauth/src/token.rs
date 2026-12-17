@@ -237,8 +237,9 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
             .with_error(errors::MINT_FAILED));
         }
     }
-    let scope_present = fields.scope.is_some();
-    let scope = field_text(fields.scope)
+    let scope_raw = fields.scope.filter(|raw| raw.kind() != JsonType::Null);
+    let scope_present = scope_raw.is_some();
+    let scope = field_text(scope_raw)
         .filter(|text| !text.is_empty())
         .map(|text| credential_text(&text).to_owned());
     let invalid_scope_report = fields.scope_repeated
@@ -255,6 +256,7 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
         access,
         expires_in: fields
             .expires
+            .filter(|raw| raw.kind() != JsonType::Null)
             .map_or(SILENT_EXPIRES_IN_S, |v| expires_in_s(v).unwrap_or(0)),
         refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
         scope,

@@ -149,7 +149,7 @@ Binding `settings` by style. A key a style does not read is refused by name, exc
 |---|---|---|---|
 | `issuer` | string | **required** | non-blank; compared to the token's `iss` exactly, never dialled |
 | `jwks_url` | string | **required** | http(s) URL, no userinfo; plaintext only toward loopback |
-| `jwks_ttl_secs` | integer | default `3600` | at least 1 |
+| `jwks_ttl_secs` | integer | default `3600` | 1 to 86400 |
 | `max_response_bytes` | integer | default `262144` | 1024 to 1048576 |
 
 Refusals are `R_CONFIG`. They name the field at fault where one is known and never echo its value, except that an endpoint refusal may name the URL's parsed host. The full JSON Schema is [`auth-oauth/schema.json`](auth-oauth/schema.json).
