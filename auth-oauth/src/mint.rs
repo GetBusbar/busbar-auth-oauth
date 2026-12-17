@@ -384,7 +384,13 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         expires_at: io.now_s().saturating_add(expires_in),
         scope: token.scope.or(grant.scope),
     };
-    let update = next.encode_bound(ask.binding.as_ref())?;
+    let update = next.encode_bound(ask.binding.as_ref()).map_err(|fail| {
+        if fail.code() == failed::F_LIMIT {
+            connect_required("the refreshed grant exceeds the sealed grant size limit")
+        } else {
+            fail
+        }
+    })?;
     Ok(Answer {
         token: next.access,
         cache_s: expires_in,

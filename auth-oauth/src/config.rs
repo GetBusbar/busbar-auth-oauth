@@ -274,6 +274,8 @@ pub(crate) struct VerifySettings {
 /// The default interval a successful key-set refresh reports to the host. An unknown named key can trigger
 /// an earlier host refresh.
 pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3_600;
+/// The longest interval a verifier may suggest before refreshing its issuer key set (24 hours).
+pub(crate) const MAX_JWKS_TTL_SECS: u64 = 86_400;
 
 /// The validated access-token verifier: the one authorization server whose tokens it judges and where its keys are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,8 +315,12 @@ impl AccessCfg {
         }
         let jwks_ttl_secs = match verify.jwks_ttl_secs {
             None => DEFAULT_JWKS_TTL_SECS,
-            Some(0) => return Err(config_refusal("verify.jwks_ttl_secs: must be at least 1")),
-            Some(n) => n,
+            Some(n) if (1..=MAX_JWKS_TTL_SECS).contains(&n) => n,
+            Some(_) => {
+                return Err(config_refusal(
+                    "verify.jwks_ttl_secs: must be from 1 to 86400",
+                ));
+            }
         };
         let max_response = match verify.max_response_bytes {
             None => DEFAULT_MAX_RESPONSE,
