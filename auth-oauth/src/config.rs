@@ -560,6 +560,22 @@ fn client_metadata_url(url: &str) -> Result<(), Fail> {
         )
     };
     let parsed = Url::parse(url).map_err(|_| refuse())?;
+    // The raw string is the client_id sent; parsing drops `.`/`..` segments, which a client id may not carry.
+    let raw_path = url.split_once("://").map_or("", |(_, rest)| {
+        rest.split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .split_once(['/', '\\'])
+            .map_or("", |(_, p)| p)
+    });
+    if raw_path.split(['/', '\\']).any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().replace("%2e", ".").as_str(),
+            "." | ".."
+        )
+    }) {
+        return Err(refuse());
+    }
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
         || parsed.path().is_empty()
@@ -829,6 +845,10 @@ impl Binding {
                     let pin = optional_nonblank(&settings.issuer, "issuer")?;
                     if let Some(pin) = &pin {
                         validate_endpoint_setting(pin, "issuer")?;
+                        // Discovery never accepts an issuer with a query, so such a pin could never match.
+                        if Url::parse(pin).is_ok_and(|u| u.query().is_some()) {
+                            return Err(config_refusal("settings.issuer: must have no query"));
+                        }
                     }
                     let client_id = optional_nonblank(&settings.client_id, "client_id")?;
                     if client_id.is_some() && pin.is_none() {
@@ -874,37 +894,13 @@ impl Binding {
                 let authorization_endpoint =
                     url_of(&settings.authorization_endpoint, "authorization_endpoint")?;
                 if let Some((_, query)) = authorization_endpoint.split_once('?') {
-                    let mut scope_seen = settings
+                    let scope_allowed = settings
                         .scopes
                         .as_ref()
-                        .is_some_and(|scopes| !scopes.is_empty());
-                    let mut response_mode_seen = false;
-                    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-                        match name.as_ref() {
-                            "scope" if !scope_seen => scope_seen = true,
-                            "response_mode" if value != "query" => {
-                                return Err(config_refusal(
-                                    "settings.authorization_endpoint: response_mode must be query",
-                                ));
-                            }
-                            "response_mode" if !response_mode_seen => response_mode_seen = true,
-                            "response_type"
-                            | "client_id"
-                            | "redirect_uri"
-                            | "state"
-                            | "code_challenge"
-                            | "code_challenge_method"
-                            | "resource"
-                            | "scope"
-                            | "response_mode" => {
-                                return Err(config_refusal(
-                                    "settings.authorization_endpoint: \
-                                     query repeats a login parameter",
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
+                        .is_none_or(|scopes| scopes.is_empty());
+                    crate::form::authorization_query(query, scope_allowed).map_err(|why| {
+                        config_refusal(format!("settings.authorization_endpoint: {why}"))
+                    })?;
                 }
                 Binding::Connection(Connection {
                     issuer,

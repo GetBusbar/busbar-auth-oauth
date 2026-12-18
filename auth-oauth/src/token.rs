@@ -211,9 +211,16 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
     let access = match field_text(fields.access) {
         Some(a) if !a.is_empty() => a,
         _ => {
+            // A non-RFC server may state an error with a 2xx status: name its plain code.
+            let named = field_text(fields.error)
+                .filter(|code| plain_word(credential_text(code)))
+                .map(|code| credential_text(&code).to_owned());
             return Err(Fail::failed_because(
                 failed::F_PROTOCOL,
-                "the token endpoint answered no access_token",
+                match named {
+                    Some(code) => format!("the token endpoint answered no access_token ({code})"),
+                    None => "the token endpoint answered no access_token".to_owned(),
+                },
             )
             .with_error(errors::EMPTY_ACCESS_TOKEN));
         }
