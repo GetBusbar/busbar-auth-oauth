@@ -834,16 +834,23 @@ fn a_confidential_registration_is_never_remembered() {
     assert_eq!(remembered(), 0);
 }
 
-/// A host on which another login of the same instance registers with the same server, and finishes, while this
-/// login's own registration is in flight.
-struct Racing<'a> {
+/// A host whose first `/register` post yields once cooperatively so a second concurrent login can race into
+/// `discover::client` before the first completes.
+struct YieldingRegister<'a> {
     script: &'a Script,
-    other: &'a Script,
-    conn: &'a crate::config::Connection,
-    raced: std::sync::atomic::AtomicBool,
+    yielded_once: std::sync::atomic::AtomicBool,
 }
 
-impl Io for Racing<'_> {
+impl<'a> YieldingRegister<'a> {
+    fn new(script: &'a Script) -> Self {
+        Self {
+            script,
+            yielded_once: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Io for YieldingRegister<'_> {
     fn now_s(&self) -> u64 {
         self.script.now_s()
     }
@@ -865,39 +872,77 @@ impl Io for Racing<'_> {
     }
 
     async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
-        if call.url.ends_with("/register") && !self.raced.swap(true, Ordering::SeqCst) {
-            block_on(connect::login(
-                self.other,
-                self.conn,
-                login_in(kind::LOGIN_BEGIN, &begin_with(&[])),
-            ))
-            .unwrap();
+        if call.url.ends_with("/register") && !self.yielded_once.swap(true, Ordering::SeqCst) {
+            let mut resumed = false;
+            std::future::poll_fn(|cx| {
+                if resumed {
+                    std::task::Poll::Ready(())
+                } else {
+                    resumed = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
         }
         self.script.post(call).await
     }
 }
 
-/// Two logins that register with the same server for the same redirect URI at once leave one remembered client
-/// (the one remembered first), not two entries for one server.
+fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = core::pin::pin!(a);
+    let mut b = core::pin::pin!(b);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut out_a = None;
+    let mut out_b = None;
+    loop {
+        if out_a.is_none() {
+            if let std::task::Poll::Ready(v) = a.as_mut().poll(&mut cx) {
+                out_a = Some(v);
+            }
+        }
+        if out_b.is_none() {
+            if let std::task::Poll::Ready(v) = b.as_mut().poll(&mut cx) {
+                out_b = Some(v);
+            }
+        }
+        match (out_a.take(), out_b.take()) {
+            (Some(a), Some(b)) => return (a, b),
+            (a, b) => {
+                out_a = a;
+                out_b = b;
+            }
+        }
+    }
+}
+
+/// Two concurrent cache-miss logins that register with the same server for the same redirect URI coalesce on
+/// the first public registration, sending 1 total registration POST instead of 2.
 #[test]
 fn concurrent_registrations_with_one_server_are_remembered_once() {
     let b = binding(DISCOVERED);
     let conn = b.connection().unwrap();
-    let script = registering(Script::new(5_000, ""), "dyn-b");
-    let other = registering(Script::new(5_000, ""), "dyn-a");
-    let racing = Racing {
-        script: &script,
-        other: &other,
-        conn,
-        raced: std::sync::atomic::AtomicBool::new(false),
+    let script = registering(Script::new(5_000, ""), "dyn-a");
+    let other = registering(Script::new(5_000, ""), "dyn-b");
+    let io_a = YieldingRegister::new(&script);
+    let (res_a, res_b) = join2(
+        connect::login(&io_a, conn, login_in(kind::LOGIN_BEGIN, &begin_with(&[]))),
+        connect::login(&other, conn, login_in(kind::LOGIN_BEGIN, &begin_with(&[]))),
+    );
+    let LoginAnswer::Redirect { url: url_a, .. } = res_a.unwrap() else {
+        panic!("expected redirect a");
     };
-    let (url, _) = begin_on(&racing, &b, &begin_with(&[])).unwrap();
-    assert_eq!(registrations(&other), 1);
-    assert_eq!(registrations(&script), 1);
-    // This login presents the client its own registration made.
+    let LoginAnswer::Redirect { url: url_b, .. } = res_b.unwrap() else {
+        panic!("expected redirect b");
+    };
+    assert_eq!(registrations(&script) + registrations(&other), 1);
     assert_eq!(
-        form::query_value(query_of(&url), "client_id").as_deref(),
-        Some("dyn-b")
+        form::query_value(query_of(&url_a), "client_id").as_deref(),
+        Some("dyn-a")
+    );
+    assert_eq!(
+        form::query_value(query_of(&url_b), "client_id").as_deref(),
+        Some("dyn-a")
     );
     assert_eq!(conn.registered.lock().unwrap().remembered.len(), 1);
     // The next login re-uses the client remembered first.
@@ -910,6 +955,83 @@ fn concurrent_registrations_with_one_server_are_remembered_once() {
     assert_eq!(
         form::query_value(query_of(&url), "client_id").as_deref(),
         Some("dyn-a")
+    );
+}
+
+#[test]
+fn concurrent_confidential_registrations_stay_isolated() {
+    let b = binding(DISCOVERED);
+    let conn = b.connection().unwrap();
+    let script_a = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .reply(
+            201,
+            &[],
+            r#"{"client_id":"conf-a","client_secret":"secret-a","token_endpoint_auth_method":"client_secret_basic"}"#,
+        )
+        .draw([4; 32]);
+    let script_b = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .reply(
+            201,
+            &[],
+            r#"{"client_id":"conf-b","client_secret":"secret-b","token_endpoint_auth_method":"client_secret_basic"}"#,
+        )
+        .draw([5; 32]);
+    let io_a = YieldingRegister::new(&script_a);
+    let (res_a, res_b) = join2(
+        connect::login(&io_a, conn, login_in(kind::LOGIN_BEGIN, &begin_with(&[]))),
+        connect::login(
+            &script_b,
+            conn,
+            login_in(kind::LOGIN_BEGIN, &begin_with(&[])),
+        ),
+    );
+    let LoginAnswer::Redirect { url: url_a, .. } = res_a.unwrap() else {
+        panic!("expected redirect a");
+    };
+    let LoginAnswer::Redirect { url: url_b, .. } = res_b.unwrap() else {
+        panic!("expected redirect b");
+    };
+    assert_eq!(registrations(&script_a), 1);
+    assert_eq!(registrations(&script_b), 1);
+    assert_eq!(
+        form::query_value(query_of(&url_a), "client_id").as_deref(),
+        Some("conf-a")
+    );
+    assert_eq!(
+        form::query_value(query_of(&url_b), "client_id").as_deref(),
+        Some("conf-b")
+    );
+    assert_eq!(conn.registered.lock().unwrap().remembered.len(), 0);
+}
+
+#[test]
+fn incompatible_fixed_endpoint_scope_is_refused_before_dynamic_registration() {
+    let fixed_meta = server_metadata(AS, "").replace(
+        &format!(r#""authorization_endpoint":"{AS}/authorize""#),
+        &format!(r#""authorization_endpoint":"{AS}/authorize?scope=fixed""#),
+    );
+    let io = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &fixed_meta)
+        .reply(201, &[], r#"{"client_id":"wasted"}"#)
+        .draw([4; 32]);
+    let fail = fail_of(run_begin(
+        &io,
+        DISCOVERED,
+        &begin_with(&[(atag::L_SCOPE, "other")]),
+    ));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UPSTREAM)
+    );
+    assert_eq!(
+        registrations(&io),
+        0,
+        "no registration POST when endpoint scope conflicts"
     );
 }
 
@@ -943,7 +1065,7 @@ fn many_supported_scopes_are_joined_in_first_seen_order() {
 
 #[test]
 fn begin_fails_when_supported_scopes_exceed_the_sealed_state_limit() {
-    let fail = fail_of(begin_with_supported_scopes(100_000));
+    let fail = fail_of(begin_with_supported_scopes(12_000));
     assert_eq!(
         (fail.status(), fail.code()),
         (Status::FAILED, failed::F_LIMIT)
@@ -1463,4 +1585,120 @@ fn a_prior_grants_confidential_client_is_reused_only_where_the_server_states_iss
         form::query_value(query_of(&url), "client_id").as_deref(),
         Some("pre-1")
     );
+}
+
+#[test]
+fn a_step_up_with_a_changed_or_absent_redirect_uri_registers_a_new_client() {
+    let b = binding(DISCOVERED);
+    let first = registering(Script::new(5_000, ""), "dyn-1").reply(
+        200,
+        &[],
+        r#"{"access_token":"tok","token_type":"Bearer","expires_in":120,"refresh_token":"ref"}"#,
+    );
+    let (_, state) = begin_on(&first, &b, &begin_at(HOST_CALLBACK)).unwrap();
+    let LoginAnswer::Grant(initial) = block_on(connect::login(
+        &first,
+        b.connection().unwrap(),
+        login_in(
+            kind::LOGIN_COMPLETE,
+            &complete_input("code=first&state=state-key", &state),
+        ),
+    ))
+    .unwrap() else {
+        panic!("COMPLETE answers a grant");
+    };
+    let initial_text = std::str::from_utf8(&initial).unwrap();
+    let initial_json: sonic_rs::Value = sonic_rs::from_str(initial_text).unwrap();
+    assert_eq!(
+        initial_json.get("redirect_uri").and_then(|v| v.as_str()),
+        Some(HOST_CALLBACK)
+    );
+
+    // Refresh preserves `redirect_uri` in GRANT_UPDATE.
+    let ask = ask_of(&b, grant_records(&[initial.as_slice()], 121).as_bytes()).unwrap();
+    let refreshed_io = Script::new(5_000, "").reply(
+        200,
+        &[],
+        r#"{"access_token":"tok2","token_type":"Bearer","expires_in":120,"refresh_token":"ref2"}"#,
+    );
+    let answer = mint_with(&refreshed_io, DISCOVERED, &ask).unwrap();
+    let refreshed = answer.grant_update.unwrap();
+    let refreshed_str = std::str::from_utf8(&refreshed).unwrap();
+    let refreshed_json: sonic_rs::Value = sonic_rs::from_str(refreshed_str).unwrap();
+    assert_eq!(
+        refreshed_json.get("redirect_uri").and_then(|v| v.as_str()),
+        Some(HOST_CALLBACK)
+    );
+
+    // Same redirect_uri on a fresh instance (empty remembered cache): reuses dyn-1.
+    let same_uri = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &server_metadata(AS, ""))
+        .draw([4; 32]);
+    let mut same_records = begin_at(HOST_CALLBACK);
+    same_records
+        .put(atag::L_PRIOR_GRANT, refreshed.as_slice())
+        .unwrap();
+    let (url, _) = run_begin(&same_uri, DISCOVERED, &same_records).unwrap();
+    assert_eq!(registrations(&same_uri), 0);
+    assert_eq!(
+        form::query_value(query_of(&url), "client_id").as_deref(),
+        Some("dyn-1")
+    );
+
+    // Changed redirect_uri on the original instance (even with dyn-1 remembered for HOST_CALLBACK):
+    // registers a new client dyn-2 for the new redirect_uri.
+    let changed_callback = "https://public.example/v2/cb";
+    let changed_io = registering(Script::new(5_000, ""), "dyn-2");
+    let mut changed_records = begin_at(changed_callback);
+    changed_records
+        .put(atag::L_PRIOR_GRANT, refreshed.as_slice())
+        .unwrap();
+    let (url, _) = begin_on(&changed_io, &b, &changed_records).unwrap();
+    assert_eq!(registrations(&changed_io), 1);
+    let reg: sonic_rs::Value = sonic_rs::from_str(&changed_io.posts()[2].1).unwrap();
+    assert_eq!(
+        reg,
+        sonic_rs::from_str::<sonic_rs::Value>(&format!(
+            r#"{{"client_name":"Busbar","redirect_uris":["{changed_callback}"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"client_secret_basic","application_type":"web"}}"#
+        ))
+        .unwrap()
+    );
+    let query = query_of(&url);
+    assert_eq!(
+        form::query_value(query, "client_id").as_deref(),
+        Some("dyn-2")
+    );
+    assert_eq!(
+        form::query_value(query, "redirect_uri").as_deref(),
+        Some(changed_callback)
+    );
+
+    // Prior grant with absent or empty redirect_uri: falls through to fresh registration.
+    for extra in ["", r#","redirect_uri":"""#] {
+        let legacy = format!(
+            r#"{{"access":"old","expires_at":9000,"scope":"read","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"dyn-legacy","auth":"none"{extra}}}"#
+        );
+        let io = registering(Script::new(5_000, ""), "dyn-3");
+        let (url, _) = run_begin(
+            &io,
+            DISCOVERED,
+            &begin_with(&[(atag::L_PRIOR_GRANT, &legacy)]),
+        )
+        .unwrap();
+        assert_eq!(registrations(&io), 1, "{extra}");
+        assert_eq!(
+            form::query_value(query_of(&url), "client_id").as_deref(),
+            Some("dyn-3"),
+            "{extra}"
+        );
+    }
+
+    // A pinned or unpinned grant carrying redirect_uri is rejected as a partial binding.
+    for bad in [
+        br#"{"access":"a","expires_at":9000,"redirect_uri":"https://public.example/cb"}"#.as_slice(),
+        br#"{"access":"a","expires_at":9000,"issuer":"https://as.example","resource":"https://rs.example","token_endpoint":"https://as.example/token","redirect_uri":"https://public.example/cb"}"#,
+    ] {
+        assert!(Grant::decode_bound(bad).is_none());
+    }
 }

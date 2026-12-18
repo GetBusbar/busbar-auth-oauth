@@ -119,7 +119,7 @@ Top-level keys of an instance's `settings:`. Unknown keys and mistyped values ar
 | Key | Type | Required | Notes |
 |---|---|---|---|
 | `style` | string | for a binding | `jwt-bearer`, `oauth-client-credentials`, `token-exchange` or `caller-connection`. An unknown or missing style is refused. |
-| `credential` | secret reference | all styles except `caller-connection` | See the style table above. In the discovered `caller-connection` form, a `credential` is used only beside a pre-registered `client_id` (if supplied without `client_id`, the parser accepts it and discovery ignores it). |
+| `credential` | secret reference | all styles except `caller-connection` | See the style table above. In the discovered `caller-connection` form, supplying a `credential` requires a non-blank pre-registered `client_id` (and therefore pinned `issuer`); config validation refuses a `credential` without `client_id`. |
 | `settings` | map | no | The style's settings (below). Absent or `null` is `{}`. |
 | `verify` | map | for a verifier | Excludes `style`, `credential` and `settings`. |
 

@@ -138,7 +138,7 @@ fn rotating() -> impl FnMut(&[u8]) -> Vec<u8> {
     move |need| {
         if has(need, b"https://") && has(need, b"/jwks") {
             fetched += 1;
-            if fetched == 1 {
+            if fetched <= 2 {
                 json(200, &keys())
             } else {
                 json(
@@ -318,6 +318,7 @@ fn the_wire_is_the_recorded_golden() {
         VERIFIER,
         &[
             verify(&g),
+            verify(&h_stale),
             AuthCall::Refresh,
             verify(&h_stale),
             AuthCall::Refresh,

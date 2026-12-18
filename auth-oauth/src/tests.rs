@@ -1549,7 +1549,60 @@ fn other_bindings_ignore_an_unreadable_caller_grant() {
     let records = grant_records(&[b"junk"], 0);
     for config in [CLIENT, JWT, EXCHANGE] {
         let ask = ask_of(&binding(config), records.as_bytes()).unwrap();
-        assert!(ask.grant.is_none());
+        assert!(!ask.has_grant());
+    }
+}
+
+#[test]
+fn prepared_grant_skips_refresh_allocations_on_cache_hit() {
+    const DISCOVERED_CONN: &str = r#"{"style":"caller-connection","settings":{"resource":"http://localhost:7001/api","redirect_uri":"https://busbar.example/cb"}}"#;
+    let conn_binding = binding(DISCOVERED_CONN);
+    let conn = conn_binding.connection().unwrap();
+    let grant = sonic_rs::json!({
+        "access": "cached-access",
+        "refresh": "refresh-secret",
+        "expires_at": 1_500,
+        "scope": "read",
+        "issuer": "https://as.example",
+        "resource": "http://localhost:7001/api",
+        "token_endpoint": "https://as.example/token",
+        "client_id": "conf-1",
+        "client_secret": "very-secret-client-credential",
+        "auth": "client_secret_basic",
+        "redirect_uri": "https://busbar.example/cb",
+    });
+    let raw = sonic_rs::to_vec(&grant).unwrap();
+
+    match Grant::prepare_outbound(&raw, conn, 1_000, 300).unwrap() {
+        crate::connect::PreparedOutcome::Cached { access, cache_s } => {
+            assert_eq!(credential_text(&access), "cached-access");
+            assert_eq!(cache_s, 500);
+        }
+        _ => panic!("expected Cached outcome on valid unexpired grant"),
+    }
+
+    let ask = Ask::new_at(&conn_binding, None, Some(&raw), 300, 1_000).unwrap();
+    let io = Script::new(1_000, "");
+    let ans = mint_with(&io, DISCOVERED_CONN, &ask).unwrap();
+    assert_eq!(credential_text(&ans.token), "cached-access");
+    assert_eq!(ans.cache_s, 500);
+    assert!(ans.grant_update.is_none());
+    assert!(io.posts().is_empty());
+
+    match Grant::prepare_outbound(&raw, conn, 1_300, 300).unwrap() {
+        crate::connect::PreparedOutcome::Refresh(refresh) => {
+            let crate::connect::RefreshGrant { grant, binding } = *refresh;
+            assert!(grant.access.is_empty());
+            assert_eq!(
+                grant.refresh.as_deref().map(credential_text),
+                Some("refresh-secret")
+            );
+            assert!(matches!(
+                binding,
+                Some(crate::connect::GrantBinding::Found(_))
+            ));
+        }
+        _ => panic!("expected Refresh outcome when remaining < min_valid_s"),
     }
 }
 
@@ -3100,6 +3153,7 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
         .expect("$migrated.legacy is declared");
     assert_eq!(legacy.get("type").and_then(|v| v.as_str()), Some("array"));
     assert_eq!(legacy.get("minItems").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(legacy.get("maxItems").and_then(|v| v.as_u64()), Some(1));
     assert_eq!(
         legacy.get("uniqueItems").and_then(|v| v.as_bool()),
         Some(true)
@@ -3109,6 +3163,10 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
     assert_eq!(
         items.get("format").and_then(|v| v.as_str()),
         Some("json-pointer")
+    );
+    assert_eq!(
+        items.get("const").and_then(|v| v.as_str()),
+        Some("/credential")
     );
     // Only beside jwt-bearer: a bag that carries the marker must name that style.
     assert_eq!(
@@ -3133,6 +3191,53 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
             .and_then(|v| v.as_str()),
         Some("jwt-bearer")
     );
+}
+
+#[test]
+fn every_style_declares_required_settings_in_its_schema_and_root_schema() {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    let root: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).unwrap();
+    let branch0 = &root["oneOf"].as_array().unwrap()[0];
+    let rules = branch0["allOf"].as_array().unwrap();
+    for (style, required_keys) in [
+        (Style::ClientCredentials, vec!["token_url"]),
+        (Style::TokenExchange, vec!["token_url", "resource"]),
+        (Style::Connection, vec!["resource", "redirect_uri"]),
+    ] {
+        let style_schema: sonic_rs::Value = sonic_rs::from_str(style.settings_schema()).unwrap();
+        assert_eq!(
+            style_schema.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "{}",
+            style.word()
+        );
+        let style_req: Vec<&str> = style_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(style_req, required_keys, "{}", style.word());
+        for key in &required_keys {
+            let prop = &style_schema["properties"][*key];
+            assert_eq!(prop["type"].as_str(), Some("string"));
+            assert_eq!(prop["minLength"].as_u64(), Some(1));
+        }
+
+        let rule = rules
+            .iter()
+            .find(|r| r["if"]["properties"]["style"]["const"].as_str() == Some(style.word()))
+            .expect("root schema enforces style settings rule");
+        let root_settings = &rule["then"]["properties"]["settings"];
+        assert_eq!(root_settings["type"].as_str(), Some("object"));
+        let root_req: Vec<&str> = root_settings["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(root_req, required_keys, "root {}", style.word());
+    }
 }
 
 #[test]
