@@ -321,12 +321,14 @@ impl Auth for OAuth {
         out: &mut Outbound<'_>,
     ) -> Result<(), Fail> {
         let binding = self.serving()?;
+        let now_s = cx.services().now_s();
         let ask = req.read(|r| {
-            mint::Ask::new(
+            mint::Ask::new_at(
                 binding,
                 r.scope(),
                 r.caller_grant(),
                 r.min_valid_s().unwrap_or(0),
+                now_s,
             )
         })?;
         // A failed mint carries its error number on the Fail (`Fail::with_error`); core logs and renders it.
