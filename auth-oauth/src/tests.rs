@@ -738,6 +738,22 @@ fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
         assert_eq!(fail.code(), failed::F_PROTOCOL, "{body}");
         assert_eq!(fail.error(), number, "{body}");
     }
+    // A 2xx body stating an error names its plain code; an unreadable one is not echoed.
+    for (body, text) in [
+        (
+            r#"{"error":"bad_refresh_token"}"#,
+            "the token endpoint answered no access_token (bad_refresh_token)",
+        ),
+        (
+            r#"{"error":"SECRET MARK"}"#,
+            "the token endpoint answered no access_token",
+        ),
+    ] {
+        let io = Script::new(1, "id:sec").reply(200, &[], body);
+        let fail = fail_of(mint_with(&io, CLIENT, &Ask::default()));
+        assert_eq!(fail.error(), errors::EMPTY_ACCESS_TOKEN, "{body}");
+        assert_eq!(fail.text(), text, "{body}");
+    }
     // Both ends of the range are a usable bearer value.
     let io = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"!~"}"#);
     let answer = mint_with(&io, CLIENT, &Ask::default()).unwrap();
@@ -2556,7 +2572,85 @@ fn a_connection_allows_one_fixed_scope_when_it_configures_no_scopes() {
             (Status::REFUSED, refused::R_CONFIG)
         );
         assert!(fail.text().contains("query repeats a login parameter"));
+
+        let blank = config.replace(endpoint, "https://as.example/authorize?scope=");
+        let fail = fail_of(migrate::settle(blank.as_bytes()));
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        assert!(fail.text().contains("a fixed scope must not be blank"));
     }
+}
+
+#[test]
+fn a_fixed_endpoint_scope_refuses_a_login_asking_for_another_and_states_what_was_sent() {
+    let config = CONNECTION.replace(r#","scopes":["a","b"]"#, "").replace(
+        "https://as.example/authorize",
+        "https://as.example/authorize?scope=read",
+    );
+    let b = connection_cfg(&config);
+    let begin = |scope: &str| {
+        login_records(&[
+            (atag::L_CONNECT, "docs"),
+            (atag::L_REDIRECT_URI, HOST_CALLBACK),
+            (atag::L_STATE_KEY, "state-key"),
+            (atag::L_SCOPE, scope),
+        ])
+    };
+    let io = Script::new(5_000, "").draw([4; 32]);
+    let fail = fail_of(block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &begin("write")),
+    )));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, refused::R_INVALID)
+    );
+    // The same scope asked for is sent once, by the endpoint, and recorded.
+    let io = Script::new(5_000, "").draw([4; 32]);
+    let LoginAnswer::Redirect { url, state } = block_on(connect::login(
+        &io,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &begin("read")),
+    ))
+    .unwrap() else {
+        panic!("BEGIN answers a redirect");
+    };
+    assert_eq!(url.matches("scope=").count(), 1, "{url}");
+    assert!(std::str::from_utf8(&state)
+        .unwrap()
+        .contains(r#""scope":"read""#));
+}
+
+#[test]
+fn a_discovered_issuer_pin_with_a_query_and_a_dotted_metadata_document_are_refused() {
+    let discovered = r#"{"style":"caller-connection","settings":{"resource":"https://rs.example/api","redirect_uri":"https://busbar.example/cb"}}"#;
+    let with = |extra: &str| {
+        discovered.replace(
+            r#""redirect_uri":"https://busbar.example/cb""#,
+            &format!(r#""redirect_uri":"https://busbar.example/cb",{extra}"#),
+        )
+    };
+    let fail = fail_of(migrate::settle(
+        with(r#""issuer":"https://as.example/t?x=1""#).as_bytes(),
+    ));
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("settings.issuer"), "{}", fail.text());
+    binding(&with(r#""issuer":"https://as.example/t""#));
+
+    for url in [
+        "https://busbar.example/oauth/../client.json",
+        "https://busbar.example/./client.json",
+        "https://busbar.example/oauth/%2E%2e/client.json",
+    ] {
+        let fail = fail_of(migrate::settle(
+            with(&format!(r#""client_id_metadata_document":"{url}""#)).as_bytes(),
+        ));
+        assert_eq!(fail.code(), refused::R_CONFIG, "{url}");
+        assert!(fail.text().contains("client_id_metadata_document"), "{url}");
+    }
+    binding(&with(
+        r#""client_id_metadata_document":"https://busbar.example/oauth/client.json""#,
+    ));
 }
 
 #[test]
@@ -2709,6 +2803,16 @@ fn the_1_5_5_classification_of_a_marked_credential() {
     assert_eq!(fail.code(), refused::R_CONFIG);
     assert!(fail.text().starts_with("credential: "));
     assert!(!fail.text().contains("SECRET-MARK"));
+    // A bare base64 key body is key material, never written out as a file reference.
+    let encoded_key = format!("MIIEvgIBADANBgkqhkiG9w0BAQEFAASC{}", "QUFB".repeat(100));
+    let fail = fail_of(classify(encoded_key.as_bytes()));
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(!fail.text().contains("MIIE"));
+    let long_path = format!("/keys/{}.json", "a".repeat(400));
+    assert_eq!(
+        classify(long_path.as_bytes()).unwrap(),
+        KeyText::KeyFile(&long_path)
+    );
 }
 
 #[test]
@@ -2816,6 +2920,7 @@ fn a_marker_this_plugin_cannot_honour_is_refused_naming_it() {
     for bag in [
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":["/settings/scope"]}}"#,
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":[]}}"#,
+        r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":["/credential","/credential"]}}"#,
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":"/credential"}}"#,
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":{"legacy":["/credential"],"other":1}}"#,
         r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},"$migrated":[]}"#,
