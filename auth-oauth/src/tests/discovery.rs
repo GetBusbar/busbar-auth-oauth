@@ -318,7 +318,7 @@ fn a_step_up_joins_the_granted_scope_and_reuses_the_client_registered_with_the_s
         .reply(200, &[], &server_metadata(AS, ""))
         .draw([9; 32]);
     let prior = format!(
-        r#"{{"access":"old","expires_at":9000,"scope":"read","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none"}}"#
+        r#"{{"access":"old","expires_at":9000,"scope":"read","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none","redirect_uri":"{HOST_CALLBACK}"}}"#
     );
     let begin = begin_with(&[
         (
@@ -705,7 +705,7 @@ fn discovery_presents_shared_clients_only_where_they_are_safe() {
 
     // L2: a held grant made for another resource is never refreshed.
     let held = format!(
-        r#"{{"access":"old","refresh":"r","expires_at":1,"issuer":"{AS}","resource":"http://localhost:7001/other","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none"}}"#
+        r#"{{"access":"old","refresh":"r","expires_at":1,"issuer":"{AS}","resource":"http://localhost:7001/other","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none","redirect_uri":"{HOST_CALLBACK}"}}"#
     );
     let ask = ask_of(
         &binding(DISCOVERED),
@@ -913,11 +913,8 @@ fn concurrent_registrations_with_one_server_are_remembered_once() {
     );
 }
 
-/// A server that publishes many scopes: they are de-duplicated in first-seen order.
-#[test]
-fn many_supported_scopes_are_joined_in_first_seen_order() {
-    const SCOPES: usize = 100_000;
-    let mut listed: Vec<String> = (0..SCOPES).map(|i| format!(r#""s{i}""#)).collect();
+fn begin_with_supported_scopes(count: usize) -> Result<(String, String), Fail> {
+    let mut listed: Vec<String> = (0..count).map(|i| format!(r#""s{i}""#)).collect();
     listed.push(r#""s0""#.to_owned());
     let io = Script::new(5_000, "")
         .reply(
@@ -932,9 +929,25 @@ fn many_supported_scopes_are_joined_in_first_seen_order() {
         .reply(200, &[], &server_metadata(AS, ""))
         .reply(201, &[], r#"{"client_id":"dyn-1"}"#)
         .draw([4; 32]);
-    let (url, _) = run_begin(&io, DISCOVERED, &begin_with(&[])).unwrap();
+    run_begin(&io, DISCOVERED, &begin_with(&[]))
+}
+
+#[test]
+fn many_supported_scopes_are_joined_in_first_seen_order() {
+    // The joined scope takes 58,889 bytes, leaving room for the other fields in sealed STATE.
+    const SCOPES: usize = 10_000;
+    let (url, _) = begin_with_supported_scopes(SCOPES).unwrap();
     let scope = form::query_value(query_of(&url), "scope").unwrap();
     assert!(scope.split(' ').eq((0..SCOPES).map(|i| format!("s{i}"))));
+}
+
+#[test]
+fn begin_fails_when_supported_scopes_exceed_the_sealed_state_limit() {
+    let fail = fail_of(begin_with_supported_scopes(100_000));
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_LIMIT)
+    );
 }
 
 /// RFC 9110 section 15.5.9 and RFC 6585 section 4: a metadata location that timed out or is rate limited may hold
@@ -1377,7 +1390,7 @@ fn the_discovered_scope_follows_its_precedence_and_the_first_authorization_serve
     assert_eq!(scope.as_deref(), Some("core:s"));
 
     let prior = format!(
-        r#"{{"access":"old","expires_at":9000,"scope":"read write","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none"}}"#
+        r#"{{"access":"old","expires_at":9000,"scope":"read write","issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none","redirect_uri":"{HOST_CALLBACK}"}}"#
     );
     let step_up = challenge("write admin");
     let (scope, _) = scope_of(
@@ -1412,7 +1425,7 @@ fn the_discovered_scope_follows_its_precedence_and_the_first_authorization_serve
 #[test]
 fn a_prior_grants_confidential_client_is_reused_only_where_the_server_states_iss() {
     let prior = format!(
-        r#"{{"access":"old","expires_at":9000,"issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"pre-1","client_secret":"s","auth":"client_secret_basic"}}"#
+        r#"{{"access":"old","expires_at":9000,"issuer":"{AS}","resource":"{RESOURCE}","token_endpoint":"{AS}/token","client_id":"pre-1","client_secret":"s","auth":"client_secret_basic","redirect_uri":"{HOST_CALLBACK}"}}"#
     );
     let records = [
         (

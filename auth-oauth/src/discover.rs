@@ -559,6 +559,14 @@ pub(crate) async fn discover<I: Io>(
         &metadata.token_endpoint,
         "the authorization server states no usable token_endpoint",
     )?;
+    // The configured form's query rules, before any registration: COMPLETE reads only a query callback.
+    if let Some((_, query)) = authorization_endpoint.split_once('?') {
+        crate::form::authorization_query(query, true).map_err(|_| {
+            upstream(
+                "the authorization server's authorization_endpoint query cannot carry this login",
+            )
+        })?;
+    }
 
     // 3. The client.
     let client = client(io, conn, ask, &issuer, &token_endpoint, &metadata).await?;
@@ -609,7 +617,7 @@ pub(crate) struct Remembered {
 #[derive(Default)]
 pub(crate) struct Registrations {
     pub(crate) remembered: Vec<Remembered>,
-    /// A refused public client can still be named by a caller's retained grant.
+    /// Refused clients (any kind): a retained grant or the metadata document may still name one.
     rejected: Vec<RegistrationId>,
 }
 
@@ -665,25 +673,25 @@ async fn client<I: Io>(
     // configured one, or any client id that is an https URL; or a client with a secret) is re-used only while the
     // server's current metadata states `iss`; otherwise the client is chosen as a fresh login chooses it.
     if let Some(found) = ask.prior_found {
-        let shared_client = conn.client_id_metadata_document.as_deref()
+        let metadata_document = conn.client_id_metadata_document.as_deref()
             == Some(found.client_id.as_str())
             || found
                 .client_id
                 .get(..8)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+        let shared_client = metadata_document
             // A confidential client: this instance remembers only public registrations, so one with a secret may
             // be a formerly configured client the server does not hold alone.
             || found.auth != TokenAuth::None
             || found.client_secret.is_some();
+        // A registration names one callback: a grant registered for another (or not recording it) registers anew.
+        let same_callback =
+            metadata_document || found.redirect_uri.as_deref() == Some(ask.redirect_uri);
         if found.issuer == issuer
             && found.token_endpoint == token_endpoint
             && (states_iss || !shared_client)
-            && (found.auth != TokenAuth::None
-                || !conn.registered.lock().is_ok_and(|held| {
-                    held.rejected
-                        .iter()
-                        .any(|id| id.matches(issuer, token_endpoint, &found.client_id))
-                }))
+            && same_callback
+            && !rejected(conn, issuer, token_endpoint, &found.client_id)
         {
             return Ok(Client {
                 id: found.client_id.clone(),
@@ -694,11 +702,14 @@ async fn client<I: Io>(
     }
     if metadata.client_id_metadata_document_supported == Some(true) {
         if let Some(url) = &conn.client_id_metadata_document {
-            return shared(Client {
-                id: url.clone(),
-                secret: None,
-                auth: TokenAuth::None,
-            });
+            // A metadata-document client the token endpoint refused falls through to registration.
+            if !rejected(conn, issuer, token_endpoint, url) {
+                return shared(Client {
+                    id: url.clone(),
+                    secret: None,
+                    auth: TokenAuth::None,
+                });
+            }
         }
     }
     // A public client this instance already registered with this server, for this redirect URI.
@@ -726,10 +737,10 @@ async fn client<I: Io>(
         ));
     };
     let client = register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await?;
-    if client.auth == TokenAuth::None {
-        if let Ok(mut held) = conn.registered.lock() {
-            held.rejected
-                .retain(|id| !id.matches(issuer, token_endpoint, &client.id));
+    if let Ok(mut held) = conn.registered.lock() {
+        held.rejected
+            .retain(|id| !id.matches(issuer, token_endpoint, &client.id));
+        if client.auth == TokenAuth::None {
             remember(
                 &mut held.remembered,
                 Remembered {
@@ -897,7 +908,16 @@ pub(crate) fn basic(id: &str, secret: &[u8]) -> Result<SecureVec, Fail> {
     }
 }
 
-/// Stop re-using a refused public client, including when a prior grant still names it.
+/// Whether the token endpoint has refused this client (any kind) since this instance last registered it.
+fn rejected(conn: &Connection, issuer: &str, token_endpoint: &str, client_id: &str) -> bool {
+    conn.registered.lock().is_ok_and(|held| {
+        held.rejected
+            .iter()
+            .any(|id| id.matches(issuer, token_endpoint, client_id))
+    })
+}
+
+/// Stop re-using a refused client (public, confidential or metadata document), even when a prior grant names it.
 pub(crate) fn forget(conn: &Connection, issuer: &str, token_endpoint: &str, client_id: &str) {
     if let Ok(mut held) = conn.registered.lock() {
         held.remembered

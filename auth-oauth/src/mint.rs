@@ -378,7 +378,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         }
         Err(Rejected::Client(fail)) => {
             if let Some(GrantBinding::Found(found)) = &ask.binding {
-                found.forget_public_registration(cfg);
+                found.forget_rejected_client(cfg);
             }
             return Err(fail);
         }

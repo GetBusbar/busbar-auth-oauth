@@ -67,6 +67,8 @@ pub(crate) struct Found {
     pub client_id: String,
     pub client_secret: Option<SecureVec>,
     pub auth: TokenAuth,
+    /// The login's callback, which a registration names; None in a grant written before it was recorded.
+    pub redirect_uri: Option<String>,
 }
 
 /// The configured server and resource a non-discovered connection's grant is bound to.
@@ -103,10 +105,9 @@ pub(crate) enum GrantBinding {
 }
 
 impl Found {
-    pub(crate) fn forget_public_registration(&self, conn: &Connection) {
-        if self.auth == TokenAuth::None {
-            discover::forget(conn, &self.issuer, &self.token_endpoint, &self.client_id);
-        }
+    /// The token endpoint refused this client: later logins stop presenting it, whatever its kind.
+    pub(crate) fn forget_rejected_client(&self, conn: &Connection) {
+        discover::forget(conn, &self.issuer, &self.token_endpoint, &self.client_id);
     }
 }
 
@@ -131,6 +132,8 @@ struct WireRef<'a> {
     client_secret: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     auth: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_uri: Option<&'a str>,
 }
 
 /// The encoded grant, borrowed from guarded input and the shared decoder's guarded arena.
@@ -155,6 +158,8 @@ struct Wire<'a> {
     client_secret: Option<&'a str>,
     #[serde(default, borrow)]
     auth: Option<&'a str>,
+    #[serde(default, borrow)]
+    redirect_uri: Option<&'a str>,
 }
 
 /// The serialized JSON byte limit within the published host's 64 KiB record, after its 16-byte IV and 32-byte MAC.
@@ -189,24 +194,22 @@ impl Grant {
     /// Encode the grant within the host's sealed record limit, with its server binding (configured pin or
     /// discovered server and client) beside the tokens.
     pub(crate) fn encode_bound(&self, binding: Option<&GrantBinding>) -> Result<SecureVec, Fail> {
-        let (issuer, resource, token_endpoint, client_id, client_secret, auth) = match binding {
-            None => (None, None, None, None, None, None),
+        let (issuer, resource, token_endpoint) = match binding {
+            None => (None, None, None),
             Some(GrantBinding::Pinned(p)) => (
                 Some(p.issuer.as_str()),
                 Some(p.resource.as_str()),
                 Some(p.token_endpoint.as_str()),
-                None,
-                None,
-                None,
             ),
             Some(GrantBinding::Found(f)) => (
                 Some(f.issuer.as_str()),
                 Some(f.resource.as_str()),
                 Some(f.token_endpoint.as_str()),
-                Some(f.client_id.as_str()),
-                f.client_secret.as_deref().map(credential_text),
-                Some(f.auth.word()),
             ),
+        };
+        let found = match binding {
+            Some(GrantBinding::Found(f)) => Some(f),
+            _ => None,
         };
         let wire = WireRef {
             access: credential_text(&self.access),
@@ -216,9 +219,12 @@ impl Grant {
             issuer,
             resource,
             token_endpoint,
-            client_id,
-            client_secret,
-            auth,
+            client_id: found.map(|f| f.client_id.as_str()),
+            client_secret: found
+                .and_then(|f| f.client_secret.as_deref())
+                .map(credential_text),
+            auth: found.map(|f| f.auth.word()),
+            redirect_uri: found.and_then(|f| f.redirect_uri.as_deref()),
         };
         let mut writer = GrantWriter(SecureVec::new());
         sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
@@ -270,9 +276,14 @@ impl Grant {
             wire.client_id,
             wire.auth,
         ) {
-            (None, None, None, None, None) if wire.client_secret.is_none() => None,
+            (None, None, None, None, None)
+                if wire.client_secret.is_none() && wire.redirect_uri.is_none() =>
+            {
+                None
+            }
             (Some(issuer), Some(resource), Some(token_endpoint), None, None)
                 if wire.client_secret.is_none()
+                    && wire.redirect_uri.is_none()
                     && !issuer.is_empty()
                     && !resource.is_empty()
                     && !token_endpoint.is_empty() =>
@@ -302,6 +313,10 @@ impl Grant {
                     client_id: client_id.to_owned(),
                     client_secret,
                     auth,
+                    redirect_uri: wire
+                        .redirect_uri
+                        .filter(|uri| !uri.is_empty())
+                        .map(str::to_owned),
                 }))
             }
             _ => return None,
@@ -358,11 +373,20 @@ fn is_false(value: &bool) -> bool {
 
 impl State<'_> {
     /// The STATE core seals.
+    /// Capped like a grant: an oversized STATE fails at BEGIN, before COMPLETE spends the code.
     fn encode(&self) -> Result<SecureVec, Fail> {
-        let mut encoded = SecureVec::new();
-        sonic_rs::to_writer_io(&mut encoded, self)
-            .map_err(|_| internal("the login state could not be encoded"))?;
-        Ok(encoded)
+        let mut writer = GrantWriter(SecureVec::new());
+        sonic_rs::to_writer_io(&mut writer, self).map_err(|err| {
+            if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                Fail::failed_because(
+                    failed::F_LIMIT,
+                    "the login state exceeds the host's sealed record limit",
+                )
+            } else {
+                internal("the login state could not be encoded")
+            }
+        })?;
+        Ok(writer.0)
     }
 }
 
@@ -588,16 +612,30 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
         .authorization_endpoint
         .split_once('?')
         .and_then(|(_, query)| form::query_secret(query, "scope"));
-    let query_scope = if endpoint_scope.is_some() {
+    let fixed_scope = endpoint_scope.as_deref().map(credential_text);
+    // A scope the endpoint fixes is what is sent: a login asking for another is refused, never silently
+    // narrowed, and STATE records the scope actually sent.
+    if let (Some(fixed), Some(asked)) = (fixed_scope, server.scope.as_deref()) {
+        if !same_scope(fixed, asked) {
+            return Err(if found.is_some() {
+                Fail::failed_because(
+                    failed::F_UPSTREAM,
+                    "the authorization server's authorization_endpoint fixes a scope other than the one asked for",
+                )
+            } else {
+                Fail::refused_because(
+                    refused::R_INVALID,
+                    "the login asks for a scope other than the one settings.authorization_endpoint fixes",
+                )
+            });
+        }
+    }
+    let query_scope = if fixed_scope.is_some() {
         None
     } else {
         server.scope.as_deref()
     };
-    let state_scope = endpoint_scope
-        .as_deref()
-        .map(credential_text)
-        .filter(|scope| !scope.is_empty())
-        .or(server.scope.as_deref());
+    let state_scope = fixed_scope.or(server.scope.as_deref());
     let query = Form::new()
         .pair("response_type", "code")
         .pair("client_id", server.client_id)
@@ -636,6 +674,15 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
         }
     })?;
     Ok(LoginAnswer::Redirect { url, state })
+}
+
+/// Whether two space-separated scope lists name the same scopes (RFC 6749 section 3.3: order is not significant).
+fn same_scope(a: &str, b: &str) -> bool {
+    fn names(s: &str) -> std::collections::BTreeSet<&str> {
+        s.split(' ').filter(|n| !n.is_empty()).collect()
+    }
+
+    names(a) == names(b)
 }
 
 /// What COMPLETE sends the token endpoint, checked against the sealed STATE.
@@ -701,6 +748,8 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
             client_id: client_id.to_owned(),
             client_secret,
             auth,
+            // The callback this login's client was registered (or re-used) for.
+            redirect_uri: Some(redirect_uri.to_owned()),
         })
     } else {
         if state.issuer != conn.issuer
@@ -838,9 +887,9 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     )
     .await
     .map_err(|rejected| {
-        // An explicit client refusal invalidates the cached public registration and prior-grant reuse.
+        // An explicit client refusal invalidates the cached registration and prior-grant reuse.
         if let (Rejected::Client(_), Some(found)) = (&rejected, &exchange.found) {
-            found.forget_public_registration(conn);
+            found.forget_rejected_client(conn);
         }
         match rejected {
             Rejected::InvalidGrant => {
