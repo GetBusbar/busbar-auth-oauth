@@ -87,23 +87,23 @@ impl Style {
                 r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
             ),
             Style::ClientCredentials => concat!(
-                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
-                r#""token_url":{"type":["string","null"]},"scope":{"type":["string","null"]},"#,
+                r#"{"type":"object","required":["token_url"],"additionalProperties":false,"properties":{"#,
+                r#""token_url":{"type":"string","minLength":1},"scope":{"type":["string","null"]},"#,
                 r#""token_uri":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
                 r#""token_endpoint_auth_method":{"enum":["client_secret_basic","client_secret_post",null]},"#,
                 r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
             ),
             Style::TokenExchange => concat!(
-                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
-                r#""token_url":{"type":["string","null"]},"resource":{"type":["string","null"]},"#,
+                r#"{"type":"object","required":["token_url","resource"],"additionalProperties":false,"properties":{"#,
+                r#""token_url":{"type":"string","minLength":1},"resource":{"type":"string","minLength":1},"#,
                 r#""subject_token_type":{"type":["string","null"]},"token_uri":{"type":["string","null"]},"#,
                 r#""scope":{"type":["string","null"]},"subject":{"type":["string","null"]},"#,
                 r#""max_response_bytes":{"type":["integer","null"],"minimum":1024,"maximum":1048576}}}"#
             ),
             Style::Connection => concat!(
-                r#"{"type":["object","null"],"additionalProperties":false,"properties":{"#,
-                r#""issuer":{"type":["string","null"]},"resource":{"type":["string","null"]},"#,
-                r#""client_id":{"type":["string","null"]},"redirect_uri":{"type":["string","null"]},"#,
+                r#"{"type":"object","required":["resource","redirect_uri"],"additionalProperties":false,"properties":{"#,
+                r#""issuer":{"type":["string","null"]},"resource":{"type":"string","minLength":1},"#,
+                r#""client_id":{"type":["string","null"]},"redirect_uri":{"type":"string","minLength":1},"#,
                 r#""authorization_endpoint":{"type":["string","null"]},"token_endpoint":{"type":["string","null"]},"#,
                 r#""scopes":{"type":["array","null"],"items":{"type":"string"}},"#,
                 r#""client_id_metadata_document":{"type":["string","null"]},"#,
@@ -660,7 +660,7 @@ pub(crate) struct Connection {
     pub client_id_metadata_document: Option<String>,
     /// The public clients this instance registered (RFC 7591), by authorization server: a login re-uses one
     /// instead of registering again. Bounded; a confidential registration's secret is never kept here.
-    pub registered: std::sync::Mutex<crate::discover::Registrations>,
+    pub registered: Box<std::sync::Mutex<crate::discover::Registrations>>,
 }
 
 impl Connection {
@@ -868,7 +868,7 @@ impl Binding {
                         discovered: true,
                         client_secret,
                         client_id_metadata_document,
-                        registered: std::sync::Mutex::default(),
+                        registered: Box::default(),
                     }));
                 }
                 if endpoints.iter().any(|stated| !stated) {
@@ -913,7 +913,7 @@ impl Binding {
                     discovered: false,
                     client_secret,
                     client_id_metadata_document,
-                    registered: std::sync::Mutex::default(),
+                    registered: Box::default(),
                 })
             }
         })

@@ -27,6 +27,10 @@
 //! Nothing here is logged; a refusal names what failed, never a URL or a value.
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::need::egress;
@@ -568,10 +572,8 @@ pub(crate) async fn discover<I: Io>(
         })?;
     }
 
-    // 3. The client.
-    let client = client(io, conn, ask, &issuer, &token_endpoint, &metadata).await?;
-
-    // 4. The scope.
+    // 3. The scope: resolve and validate against any query-fixed authorization_endpoint scope BEFORE client
+    // selection / dynamic registration so an incompatible request never performs a wasted registration POST.
     let scope = match ask.scope.filter(|s| !s.trim().is_empty()) {
         Some(scope) => Some(scope.to_owned()),
         None => match param(&params, "scope").filter(|s| !s.trim().is_empty()) {
@@ -582,6 +584,20 @@ pub(crate) async fn discover<I: Io>(
                 .and_then(|scopes| join_scopes(scopes.iter().map(String::as_str))),
         },
     };
+    let endpoint_scope = authorization_endpoint
+        .split_once('?')
+        .and_then(|(_, query)| crate::form::query_secret(query, "scope"));
+    let fixed_scope = endpoint_scope.as_deref().map(credential_text);
+    if let (Some(fixed), Some(asked)) = (fixed_scope, scope.as_deref()) {
+        if !crate::connect::same_scope(fixed, asked) {
+            return Err(upstream(
+                "the authorization server's authorization_endpoint fixes a scope other than the one asked for",
+            ));
+        }
+    }
+
+    // 4. The client.
+    let client = client(io, conn, ask, &issuer, &token_endpoint, &metadata).await?;
 
     Ok(Found {
         iss_required: metadata.authorization_response_iss_parameter_supported == Some(true),
@@ -614,11 +630,83 @@ pub(crate) struct Remembered {
     redirect_uri: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RegistrationKey {
+    issuer: String,
+    token_endpoint: String,
+    redirect_uri: String,
+}
+
+#[derive(Default)]
+struct InFlightState {
+    done: bool,
+    public_id: Option<String>,
+    wakers: Vec<Waker>,
+}
+
+struct WaitInFlight(Arc<Mutex<InFlightState>>);
+
+impl Future for WaitInFlight {
+    type Output = Option<String>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done {
+            Poll::Ready(state.public_id.clone())
+        } else {
+            if !state
+                .wakers
+                .iter()
+                .any(|existing| existing.will_wake(cx.waker()))
+            {
+                state.wakers.push(cx.waker().clone());
+            }
+            Poll::Pending
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    conn: &'a Connection,
+    key: RegistrationKey,
+    shared: Arc<Mutex<InFlightState>>,
+    completed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn finish(&mut self, public_id: Option<String>) {
+        if let Ok(mut held) = self.conn.registered.lock() {
+            held.in_flight
+                .retain(|(k, s)| !(k == &self.key && Arc::ptr_eq(s, &self.shared)));
+        }
+        let wakers = {
+            let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.public_id = public_id;
+            state.done = true;
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.finish(None);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Registrations {
     pub(crate) remembered: Vec<Remembered>,
     /// Refused clients (any kind): a retained grant or the metadata document may still name one.
     rejected: Vec<RegistrationId>,
+    /// In-flight registrations keyed by `(issuer, token_endpoint, redirect_uri)` to coalesce concurrent cache misses.
+    in_flight: Vec<(RegistrationKey, Arc<Mutex<InFlightState>>)>,
 }
 
 /// The most registrations one instance remembers; the oldest is forgotten first.
@@ -712,49 +800,108 @@ async fn client<I: Io>(
             }
         }
     }
-    // A public client this instance already registered with this server, for this redirect URI.
-    let remembered = conn.registered.lock().ok().and_then(|held| {
-        held.remembered
-            .iter()
-            .find(|r| {
-                r.id.issuer == issuer
-                    && r.id.token_endpoint == token_endpoint
-                    && r.redirect_uri == ask.redirect_uri
-            })
-            .map(|r| r.id.client_id.clone())
-    });
-    if let Some(id) = remembered {
-        return Ok(Client {
-            id,
-            secret: None,
-            auth: TokenAuth::None,
-        });
-    }
-    let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
-        return Err(upstream(
-            "the authorization server offers no client registration this connection can use; configure its \
-             client_id",
-        ));
+    let key = RegistrationKey {
+        issuer: issuer.to_owned(),
+        token_endpoint: token_endpoint.to_owned(),
+        redirect_uri: ask.redirect_uri.to_owned(),
     };
-    let client = register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await?;
-    if let Ok(mut held) = conn.registered.lock() {
-        held.rejected
-            .retain(|id| !id.matches(issuer, token_endpoint, &client.id));
-        if client.auth == TokenAuth::None {
-            remember(
-                &mut held.remembered,
-                Remembered {
-                    id: RegistrationId {
-                        issuer: issuer.to_owned(),
-                        token_endpoint: token_endpoint.to_owned(),
-                        client_id: client.id.clone(),
-                    },
-                    redirect_uri: ask.redirect_uri.to_owned(),
-                },
-            );
+    enum Lookup {
+        Remembered(String),
+        Wait(Arc<Mutex<InFlightState>>),
+        Register(Arc<Mutex<InFlightState>>),
+    }
+    loop {
+        // A public client this instance already registered with this server, for this redirect URI, or an
+        // in-flight registration for the same `(issuer, token_endpoint, redirect_uri)` key.
+        let action = conn.registered.lock().ok().map(|mut held| {
+            if let Some(id) = held
+                .remembered
+                .iter()
+                .find(|r| {
+                    r.id.issuer == issuer
+                        && r.id.token_endpoint == token_endpoint
+                        && r.redirect_uri == ask.redirect_uri
+                })
+                .map(|r| r.id.client_id.clone())
+            {
+                return Lookup::Remembered(id);
+            }
+            if let Some((_, shared)) = held.in_flight.iter().find(|(k, _)| k == &key) {
+                return Lookup::Wait(Arc::clone(shared));
+            }
+            let shared = Arc::new(Mutex::new(InFlightState::default()));
+            held.in_flight.push((key.clone(), Arc::clone(&shared)));
+            Lookup::Register(shared)
+        });
+        match action {
+            Some(Lookup::Remembered(id)) => {
+                return Ok(Client {
+                    id,
+                    secret: None,
+                    auth: TokenAuth::None,
+                });
+            }
+            Some(Lookup::Wait(shared)) => {
+                if let Some(id) = WaitInFlight(shared).await {
+                    return Ok(Client {
+                        id,
+                        secret: None,
+                        auth: TokenAuth::None,
+                    });
+                }
+                continue;
+            }
+            Some(Lookup::Register(shared)) => {
+                let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
+                    return Err(upstream(
+                        "the authorization server offers no client registration this connection can use; configure its \
+                         client_id",
+                    ));
+                };
+                let mut guard = InFlightGuard {
+                    conn,
+                    key,
+                    shared,
+                    completed: false,
+                };
+                let client =
+                    register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await?;
+                let public_id = if client.auth == TokenAuth::None {
+                    Some(client.id.clone())
+                } else {
+                    None
+                };
+                if let Ok(mut held) = conn.registered.lock() {
+                    held.rejected
+                        .retain(|id| !id.matches(issuer, token_endpoint, &client.id));
+                    if client.auth == TokenAuth::None {
+                        remember(
+                            &mut held.remembered,
+                            Remembered {
+                                id: RegistrationId {
+                                    issuer: issuer.to_owned(),
+                                    token_endpoint: token_endpoint.to_owned(),
+                                    client_id: client.id.clone(),
+                                },
+                                redirect_uri: ask.redirect_uri.to_owned(),
+                            },
+                        );
+                    }
+                }
+                guard.finish(public_id);
+                return Ok(client);
+            }
+            None => {
+                let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
+                    return Err(upstream(
+                        "the authorization server offers no client registration this connection can use; configure its \
+                         client_id",
+                    ));
+                };
+                return register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await;
+            }
         }
     }
-    Ok(client)
 }
 
 /// Remember a public registration, at most one per (issuer, token endpoint, redirect URI). The lookup and the

@@ -87,12 +87,6 @@ impl Pinned {
             token_endpoint: conn.token_endpoint.clone(),
         }
     }
-
-    pub(crate) fn matches(&self, conn: &Connection) -> bool {
-        self.issuer == conn.issuer
-            && self.resource == conn.resource
-            && self.token_endpoint == conn.token_endpoint
-    }
 }
 
 /// The upstream server binding stored alongside a caller-connection grant.
@@ -256,71 +250,68 @@ impl Grant {
         Some((grant, found))
     }
 
+    /// Validated caller-grant preparation for one outbound request, postponing refresh-only allocations
+    /// (`client_secret`, `refresh`, and binding strings) until a refresh is actually needed.
+    #[cfg(test)]
+    pub(crate) fn validate_bound(bytes: &[u8]) -> bool {
+        let mut decoded = SecureVec::zeroed(bytes.len());
+        parse_bound_wire(bytes, &mut decoded).is_some()
+    }
+
+    pub(crate) fn prepare_outbound(
+        bytes: &[u8],
+        cfg: &Connection,
+        now: u64,
+        min_valid_s: u64,
+    ) -> Option<PreparedOutcome> {
+        let mut decoded = SecureVec::zeroed(bytes.len());
+        let (wire, borrowed_binding) = parse_bound_wire(bytes, &mut decoded)?;
+        let admissible = match (&borrowed_binding, cfg.discovered) {
+            (Some(BorrowedBinding::Found(found)), true)
+                if cfg.allows_issuer(found.issuer)
+                    && crate::discover::covers(found.resource, &cfg.resource) =>
+            {
+                true
+            }
+            (Some(BorrowedBinding::Pinned(pinned)), false)
+                if pinned.issuer == cfg.issuer
+                    && pinned.resource == cfg.resource
+                    && pinned.token_endpoint == cfg.token_endpoint =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !admissible {
+            return Some(PreparedOutcome::BindingMismatch);
+        }
+        let remaining = wire.expires_at.saturating_sub(now);
+        if remaining > 0 && remaining >= min_valid_s {
+            return Some(PreparedOutcome::Cached {
+                access: SecureVec::from(wire.access.as_bytes()),
+                cache_s: remaining,
+            });
+        }
+        let Some(refresh) = wire.refresh.filter(|r| !r.is_empty()) else {
+            return Some(PreparedOutcome::MissingRefresh);
+        };
+        let binding = borrowed_binding.map(BorrowedBinding::into_owned);
+        Some(PreparedOutcome::Refresh(Box::new(RefreshGrant {
+            grant: Grant {
+                access: SecureVec::new(),
+                refresh: Some(SecureVec::from(refresh.as_bytes())),
+                expires_at: wire.expires_at,
+                scope: wire.scope.map(str::to_owned),
+            },
+            binding,
+        })))
+    }
+
     /// The grant `bytes` hold, or None when they are not one this plugin wrote, with its server binding
     /// (configured pin or discovered server and client) when the grant states it.
     pub(crate) fn decode_bound(bytes: &[u8]) -> Option<(Grant, Option<GrantBinding>)> {
         let mut decoded = SecureVec::zeroed(bytes.len());
-        let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, &mut decoded);
-        // No stack scrub here: this runs on every proxied request and the grant already lives in core's
-        // store and the request buffer (OAUTH-HOTPATH); the cold decodes scrub.
-        let wire = wire.ok()?;
-        if wire.access.is_empty() {
-            return None;
-        }
-        // A grant states either no binding (legacy unpinned), a configured (issuer, resource, token_endpoint)
-        // pin, or a full discovered server+client tuple; any partial combination is rejected.
-        let binding = match (
-            wire.issuer,
-            wire.resource,
-            wire.token_endpoint,
-            wire.client_id,
-            wire.auth,
-        ) {
-            (None, None, None, None, None)
-                if wire.client_secret.is_none() && wire.redirect_uri.is_none() =>
-            {
-                None
-            }
-            (Some(issuer), Some(resource), Some(token_endpoint), None, None)
-                if wire.client_secret.is_none()
-                    && wire.redirect_uri.is_none()
-                    && !issuer.is_empty()
-                    && !resource.is_empty()
-                    && !token_endpoint.is_empty() =>
-            {
-                Some(GrantBinding::Pinned(Pinned {
-                    issuer: issuer.to_owned(),
-                    resource: resource.to_owned(),
-                    token_endpoint: token_endpoint.to_owned(),
-                }))
-            }
-            (Some(issuer), Some(resource), Some(token_endpoint), Some(client_id), Some(auth)) => {
-                let auth = TokenAuth::from_word(auth)?;
-                let client_secret = wire
-                    .client_secret
-                    .filter(|s| !s.is_empty())
-                    .map(|s| SecureVec::from(s.as_bytes()));
-                if (auth == TokenAuth::None) != client_secret.is_none()
-                    || client_id.is_empty()
-                    || token_endpoint.is_empty()
-                {
-                    return None;
-                }
-                Some(GrantBinding::Found(Found {
-                    issuer: issuer.to_owned(),
-                    resource: resource.to_owned(),
-                    token_endpoint: token_endpoint.to_owned(),
-                    client_id: client_id.to_owned(),
-                    client_secret,
-                    auth,
-                    redirect_uri: wire
-                        .redirect_uri
-                        .filter(|uri| !uri.is_empty())
-                        .map(str::to_owned),
-                }))
-            }
-            _ => return None,
-        };
+        let (wire, binding) = parse_bound_wire(bytes, &mut decoded)?;
         Some((
             Grant {
                 access: SecureVec::from(wire.access.as_bytes()),
@@ -331,9 +322,127 @@ impl Grant {
                 expires_at: wire.expires_at,
                 scope: wire.scope.map(str::to_owned),
             },
-            binding,
+            binding.map(BorrowedBinding::into_owned),
         ))
     }
+}
+
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct RefreshGrant {
+    pub grant: Grant,
+    pub binding: Option<GrantBinding>,
+}
+
+#[cfg_attr(test, derive(Clone))]
+pub(crate) enum PreparedOutcome {
+    Cached { access: SecureVec, cache_s: u64 },
+    Refresh(Box<RefreshGrant>),
+    BindingMismatch,
+    MissingRefresh,
+}
+
+struct BorrowedFound<'a> {
+    issuer: &'a str,
+    resource: &'a str,
+    token_endpoint: &'a str,
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    auth: TokenAuth,
+    redirect_uri: Option<&'a str>,
+}
+
+struct BorrowedPinned<'a> {
+    issuer: &'a str,
+    resource: &'a str,
+    token_endpoint: &'a str,
+}
+
+enum BorrowedBinding<'a> {
+    Pinned(BorrowedPinned<'a>),
+    Found(BorrowedFound<'a>),
+}
+
+impl BorrowedBinding<'_> {
+    fn into_owned(self) -> GrantBinding {
+        match self {
+            BorrowedBinding::Pinned(p) => GrantBinding::Pinned(Pinned {
+                issuer: p.issuer.to_owned(),
+                resource: p.resource.to_owned(),
+                token_endpoint: p.token_endpoint.to_owned(),
+            }),
+            BorrowedBinding::Found(f) => GrantBinding::Found(Found {
+                issuer: f.issuer.to_owned(),
+                resource: f.resource.to_owned(),
+                token_endpoint: f.token_endpoint.to_owned(),
+                client_id: f.client_id.to_owned(),
+                client_secret: f.client_secret.map(|s| SecureVec::from(s.as_bytes())),
+                auth: f.auth,
+                redirect_uri: f.redirect_uri.map(str::to_owned),
+            }),
+        }
+    }
+}
+
+fn parse_bound_wire<'a>(
+    bytes: &'a [u8],
+    decoded: &'a mut SecureVec,
+) -> Option<(Wire<'a>, Option<BorrowedBinding<'a>>)> {
+    let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, decoded);
+    // No stack scrub here: this runs on every proxied request and the grant already lives in core's
+    // store and the request buffer (OAUTH-HOTPATH); the cold decodes scrub.
+    let wire = wire.ok()?;
+    if wire.access.is_empty() {
+        return None;
+    }
+    // A grant states either no binding (legacy unpinned), a configured (issuer, resource, token_endpoint)
+    // pin, or a full discovered server+client tuple; any partial combination is rejected.
+    let binding = match (
+        wire.issuer,
+        wire.resource,
+        wire.token_endpoint,
+        wire.client_id,
+        wire.auth,
+    ) {
+        (None, None, None, None, None)
+            if wire.client_secret.is_none() && wire.redirect_uri.is_none() =>
+        {
+            None
+        }
+        (Some(issuer), Some(resource), Some(token_endpoint), None, None)
+            if wire.client_secret.is_none()
+                && wire.redirect_uri.is_none()
+                && !issuer.is_empty()
+                && !resource.is_empty()
+                && !token_endpoint.is_empty() =>
+        {
+            Some(BorrowedBinding::Pinned(BorrowedPinned {
+                issuer,
+                resource,
+                token_endpoint,
+            }))
+        }
+        (Some(issuer), Some(resource), Some(token_endpoint), Some(client_id), Some(auth)) => {
+            let auth = TokenAuth::from_word(auth)?;
+            let client_secret = wire.client_secret.filter(|s| !s.is_empty());
+            if (auth == TokenAuth::None) != client_secret.is_none()
+                || client_id.is_empty()
+                || token_endpoint.is_empty()
+            {
+                return None;
+            }
+            Some(BorrowedBinding::Found(BorrowedFound {
+                issuer,
+                resource,
+                token_endpoint,
+                client_id,
+                client_secret,
+                auth,
+                redirect_uri: wire.redirect_uri.filter(|uri| !uri.is_empty()),
+            }))
+        }
+        _ => return None,
+    };
+    Some((wire, binding))
 }
 
 /// The random bytes one code_verifier draws (RFC 7636 section 4.1: 32 octets).
@@ -677,7 +786,7 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
 }
 
 /// Whether two space-separated scope lists name the same scopes (RFC 6749 section 3.3: order is not significant).
-fn same_scope(a: &str, b: &str) -> bool {
+pub(crate) fn same_scope(a: &str, b: &str) -> bool {
     fn names(s: &str) -> std::collections::BTreeSet<&str> {
         s.split(' ').filter(|n| !n.is_empty()).collect()
     }

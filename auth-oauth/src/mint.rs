@@ -18,7 +18,7 @@ use busbar_plugin_sdk::typed::auth::Outbound;
 use busbar_plugin_sdk::typed::Full;
 
 use crate::config::{config_refusal, Binding, Client, Connection, Exchange, Jwt};
-use crate::connect::{self, Grant, GrantBinding};
+use crate::connect::{self, Grant, GrantBinding, PreparedOutcome, RefreshGrant};
 use crate::discover::TokenAuth;
 use crate::errors;
 use crate::form::Form;
@@ -37,39 +37,78 @@ const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 const BEARER_PREFIX: &[u8] = b"Bearer ";
 
-/// What one `outbound` call asks: the per-call down-scope (O_SCOPE, only for a STYLE_SCOPE style), the caller's
-/// stored grant (O_CALLER_GRANT, only for a STYLE_CALLER style) and core's margin (`F_MIN_VALID_S`).
+#[cfg_attr(test, derive(Clone))]
+pub(crate) enum CallerGrant {
+    Prepared(PreparedOutcome),
+    #[cfg(test)]
+    Pending {
+        raw: SecureVec,
+        min_valid_s: u64,
+    },
+}
+
+/// What one `outbound` call asks: the per-call down-scope (O_SCOPE, only for a STYLE_SCOPE style)
+/// and the caller's stored grant (O_CALLER_GRANT, only for a STYLE_CALLER style, already checked
+/// against core's `F_MIN_VALID_S` margin in production).
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct Ask {
     pub scope: Option<String>,
-    pub grant: Option<Grant>,
-    /// The grant's server binding: configured `(issuer, resource, token_endpoint)` pin or discovered server+client.
-    pub binding: Option<GrantBinding>,
-    pub min_valid_s: u64,
+    pub caller_grant: Option<CallerGrant>,
 }
 
 impl Ask {
-    /// One outbound request's ask, as core sent it. A caller grant is decoded only for a connection.
+    #[cfg(test)]
+    pub(crate) fn has_grant(&self) -> bool {
+        self.caller_grant.is_some()
+    }
+
+    /// One outbound request's ask, as core sent it. A caller grant is validated for a connection without
+    /// eagerly allocating refresh-only metadata or `client_secret` before expiry is checked.
+    #[cfg(test)]
     pub(crate) fn new(
         binding: &Binding,
         scope: Option<&str>,
         grant: Option<&[u8]>,
         min_valid_s: u64,
     ) -> Result<Ask, Fail> {
-        let (grant, grant_binding) = match (binding, grant) {
+        let caller_grant = match (binding, grant) {
             (Binding::Connection(_), Some(blob)) => {
-                let (grant, grant_binding) = Grant::decode_bound(blob)
-                    .ok_or_else(|| connect_required("the held connection could not be read"))?;
-                (Some(grant), grant_binding)
+                if !Grant::validate_bound(blob) {
+                    return Err(connect_required("the held connection could not be read"));
+                }
+                Some(CallerGrant::Pending {
+                    raw: SecureVec::from(blob),
+                    min_valid_s,
+                })
             }
-            _ => (None, None),
+            _ => None,
         };
         Ok(Ask {
             scope: scope.map(str::to_owned),
-            grant,
-            binding: grant_binding,
-            min_valid_s,
+            caller_grant,
+        })
+    }
+
+    /// Production path: prepares the borrowed caller grant against `now` before any refresh-only allocation.
+    pub(crate) fn new_at(
+        binding: &Binding,
+        scope: Option<&str>,
+        grant: Option<&[u8]>,
+        min_valid_s: u64,
+        now: u64,
+    ) -> Result<Ask, Fail> {
+        let caller_grant = match (binding, grant) {
+            (Binding::Connection(conn), Some(blob)) => {
+                let prepared = Grant::prepare_outbound(blob, conn, now, min_valid_s)
+                    .ok_or_else(|| connect_required("the held connection could not be read"))?;
+                Some(CallerGrant::Prepared(prepared))
+            }
+            _ => None,
+        };
+        Ok(Ask {
+            scope: scope.map(str::to_owned),
+            caller_grant,
         })
     }
 }
@@ -298,32 +337,38 @@ fn connect_required(why: &'static str) -> Fail {
 }
 
 async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer, Fail> {
-    let Some(grant) = ask.grant else {
-        return Err(connect_required("no connection is held for this upstream"));
+    let prepared = match ask.caller_grant {
+        None => return Err(connect_required("no connection is held for this upstream")),
+        Some(CallerGrant::Prepared(outcome)) => outcome,
+        #[cfg(test)]
+        Some(CallerGrant::Pending { raw, min_valid_s }) => {
+            Grant::prepare_outbound(&raw, cfg, io.now_s(), min_valid_s)
+                .ok_or_else(|| connect_required("the held connection could not be read"))?
+        }
     };
-    // Every held grant (discovered or configured) is presented only for the server and resource it was issued for.
-    match (&ask.binding, cfg.discovered) {
-        (Some(GrantBinding::Found(found)), true)
-            if cfg.allows_issuer(&found.issuer)
-                && crate::discover::covers(&found.resource, &cfg.resource) => {}
-        (Some(GrantBinding::Pinned(pinned)), false) if pinned.matches(cfg) => {}
-        _ => {
+    let (grant, binding) = match prepared {
+        PreparedOutcome::BindingMismatch => {
             return Err(connect_required(
                 "the held connection was made for another resource or authorization server",
             ));
         }
-    }
-    let now = io.now_s();
-    let remaining = grant.expires_at.saturating_sub(now);
-    if remaining > 0 && remaining >= ask.min_valid_s {
-        return Ok(Answer {
-            token: grant.access,
-            cache_s: remaining,
-            grant_update: None,
-        });
-    }
-    // The refreshed response replaces this access token. Release it before the endpoint call.
-    drop(grant.access);
+        PreparedOutcome::Cached { access, cache_s } => {
+            return Ok(Answer {
+                token: access,
+                cache_s,
+                grant_update: None,
+            });
+        }
+        PreparedOutcome::MissingRefresh => {
+            return Err(connect_required(
+                "the held connection needs a refresh but holds no refresh token",
+            ));
+        }
+        PreparedOutcome::Refresh(refresh) => {
+            let RefreshGrant { grant, binding } = *refresh;
+            (grant, binding)
+        }
+    };
     let Some(refresh) = grant.refresh.as_deref() else {
         return Err(connect_required(
             "the held connection needs a refresh but holds no refresh token",
@@ -335,7 +380,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     // A discovered grant refreshes at the server it came from, with the client it was issued to; a configured one
     // at the configured server. The admissibility check above has already refused a grant of the other form, and
     // a discovered one made for another resource.
-    let exchange = match &ask.binding {
+    let exchange = match &binding {
         Some(GrantBinding::Found(found)) => {
             let (form, basic) = connect::client_auth(
                 form,
@@ -377,7 +422,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
             ));
         }
         Err(Rejected::Client(fail)) => {
-            if let Some(GrantBinding::Found(found)) = &ask.binding {
+            if let Some(GrantBinding::Found(found)) = &binding {
                 found.forget_rejected_client(cfg);
             }
             return Err(fail);
@@ -391,7 +436,7 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
         expires_at: io.now_s().saturating_add(expires_in),
         scope: token.scope.or(grant.scope),
     };
-    let update = next.encode_bound(ask.binding.as_ref()).map_err(|fail| {
+    let update = next.encode_bound(binding.as_ref()).map_err(|fail| {
         if fail.code() == failed::F_LIMIT {
             connect_required("the refreshed grant exceeds the sealed grant size limit")
         } else {
