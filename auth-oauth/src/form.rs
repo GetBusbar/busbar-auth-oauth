@@ -118,6 +118,39 @@ pub(crate) fn decode(text: &str) -> Option<SecureVec> {
     Some(decoded)
 }
 
+/// Check an authorization endpoint's own query, configured or discovered: no login parameter repeated,
+/// `response_mode` only `query` (COMPLETE reads a query callback), and one non-blank fixed `scope` only when
+/// `scope_allowed`.
+pub(crate) fn authorization_query(query: &str, scope_allowed: bool) -> Result<(), &'static str> {
+    let mut scope_seen = !scope_allowed;
+    let mut response_mode_seen = false;
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match name.as_ref() {
+            "scope" if !scope_seen => {
+                if value.trim().is_empty() {
+                    return Err("a fixed scope must not be blank");
+                }
+                scope_seen = true;
+            }
+            "response_mode" if value != "query" => return Err("response_mode must be query"),
+            "response_mode" if !response_mode_seen => response_mode_seen = true,
+            "response_type"
+            | "client_id"
+            | "redirect_uri"
+            | "state"
+            | "code_challenge"
+            | "code_challenge_method"
+            | "resource"
+            | "scope"
+            | "response_mode" => {
+                return Err("query repeats a login parameter");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Append the generated OAuth query to an endpoint, refusing existing names that the login also sends.
 pub(crate) fn with_query(base: &str, query: &str) -> Option<String> {
     let sep = if let Some((_, existing)) = base.split_once('?') {

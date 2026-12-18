@@ -135,6 +135,12 @@ fn legacy_slots(marker: &sonic_rs::Value, style: Option<Style>) -> Result<bool, 
             "$migrated.legacy: names a position that is not this plugin's credential",
         ));
     }
+    // The schema's `uniqueItems`: the one slot named twice is refused here too.
+    if pointers.len() > 1 {
+        return Err(config_refusal(
+            "$migrated.legacy: names the credential position more than once",
+        ));
+    }
     match style {
         Some(Style::JwtBearer) => Ok(true),
         Some(other) => Err(config_refusal(format!(
@@ -168,8 +174,19 @@ fn resolver_trim(bytes: &[u8]) -> &[u8] {
 /// Upper bound on a migrated key-file path length so resolved key material is never written as a file ref.
 const MAX_KEY_FILE_PATH_BYTES: usize = 4_096;
 
+/// Beyond this length, text made only of base64 characters is taken for an encoded key, not a path.
+const MAX_BASE64_LIKE_PATH_BYTES: usize = 256;
+
 fn looks_like_key_file_path(text: &str) -> bool {
+    // A bare base64 PKCS#8 body or base64 service-account JSON has no `.` and only base64 characters.
+    let base64_like = text.len() > MAX_BASE64_LIKE_PATH_BYTES
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                || b.is_ascii_whitespace()
+        });
     text.len() <= MAX_KEY_FILE_PATH_BYTES
+        && !base64_like
         && !text.starts_with('\u{feff}')
         && !text.contains('\0')
         && !text.contains("-----BEGIN")
