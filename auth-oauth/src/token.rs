@@ -33,7 +33,8 @@ pub(crate) struct Token {
     pub scope: Option<String>,
     /// A supplied scope was not a unique, syntactically valid OAuth scope string.
     pub invalid_scope_report: bool,
-    /// RFC 8693's `issued_token_type`, when the reply states one.
+    /// RFC 8693's `issued_token_type`, when the reply states one. A supplied non-string value
+    /// maps to `Some("")` so token exchange rejects it rather than treating it as omitted.
     pub issued_token_type: Option<String>,
 }
 
@@ -268,7 +269,11 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
         refresh: field_text(fields.refresh).filter(|t| !t.is_empty()),
         scope,
         invalid_scope_report,
-        issued_token_type: field_text(fields.issued).map(|text| credential_text(&text).to_owned()),
+        issued_token_type: fields.issued.map(|raw| {
+            field_text(Some(raw))
+                .map(|text| credential_text(&text).to_owned())
+                .unwrap_or_default()
+        }),
     })
 }
 
