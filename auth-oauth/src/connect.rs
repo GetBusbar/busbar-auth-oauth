@@ -876,9 +876,11 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
     let issuer = form::query_issuer(query).map_err(security)?;
     match issuer.as_deref() {
         Some(stated) if stated != state.issuer.as_bytes() => {
-            return Err(security(
-                "the authorization response names an issuer other than the configured one",
-            ));
+            return Err(security(if conn.discovered && conn.issuer.is_empty() {
+                "the authorization response names an issuer other than the one recorded at BEGIN"
+            } else {
+                "the authorization response names an issuer other than the configured one"
+            }));
         }
         None if state.iss_required => {
             return Err(security(
