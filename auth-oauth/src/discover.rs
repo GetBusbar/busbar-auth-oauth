@@ -852,17 +852,17 @@ async fn client<I: Io>(
                 continue;
             }
             Some(Lookup::Register(shared)) => {
-                let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
-                    return Err(upstream(
-                        "the authorization server offers no client registration this connection can use; configure its \
-                         client_id",
-                    ));
-                };
                 let mut guard = InFlightGuard {
                     conn,
                     key,
                     shared,
                     completed: false,
+                };
+                let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
+                    return Err(upstream(
+                        "the authorization server offers no client registration this connection can use; configure its \
+                         client_id",
+                    ));
                 };
                 let client =
                     register(io, conn, ask.redirect_uri, registration_endpoint, metadata).await?;
