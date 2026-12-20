@@ -1702,3 +1702,30 @@ fn a_step_up_with_a_changed_or_absent_redirect_uri_registers_a_new_client() {
         assert!(Grant::decode_bound(bad).is_none());
     }
 }
+
+#[test]
+fn missing_registration_endpoint_releases_the_next_login() {
+    let b = binding(DISCOVERED);
+    let metadata = server_metadata(AS, "")
+        .replace(&format!(r#","registration_endpoint":"{AS}/register""#), "");
+    let first = Script::new(5_000, "")
+        .reply(200, &[], &prm(RESOURCE, AS, ""))
+        .reply(200, &[], &metadata);
+    let begin = begin_with(&[]);
+    let fail = fail_of(begin_on(&first, &b, &begin));
+    assert_eq!(fail.code(), failed::F_UPSTREAM);
+
+    // All scripted replies are ready. A pending retry would wait forever on the first login.
+    let next = registering(Script::new(5_000, ""), "dyn-recovered");
+    let mut retry = core::pin::pin!(connect::login(
+        &next,
+        b.connection().unwrap(),
+        login_in(kind::LOGIN_BEGIN, &begin),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        retry.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(LoginAnswer::Redirect { .. }))
+    ));
+    assert_eq!(registrations(&next), 1);
+}
