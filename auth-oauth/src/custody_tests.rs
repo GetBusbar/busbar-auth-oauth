@@ -114,7 +114,7 @@ fn ignored_grant_subtrees_keep_the_existing_typed_decoder_depth_policy() {
         access: String,
         expires_at: u64,
     }
-    for depth in [1, 64, 127, 128, 129, 256, 1_024] {
+    for depth in [1, 64, 127, 128, 129] {
         let body = format!(
             "{{\"access\":\"a\",\"expires_at\":1,\"unknown\":{}0{}}}",
             "[".repeat(depth),
@@ -125,6 +125,14 @@ fn ignored_grant_subtrees_keep_the_existing_typed_decoder_depth_policy() {
         if let Ok(previous) = previous {
             assert_eq!((previous.access.as_str(), previous.expires_at), ("a", 1));
         }
+    }
+    for depth in [256, 1_024] {
+        let body = format!(
+            "{{\"access\":\"a\",\"expires_at\":1,\"unknown\":{}0{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        assert!(Grant::decode(body.as_bytes()).is_none(), "depth={depth}");
     }
 }
 
@@ -145,18 +153,25 @@ fn token_response_keeps_the_original_native_document_numeric_and_depth_acceptanc
             "native numeric acceptance for {numeric}"
         );
     }
-    for depth in [1, 64, 127, 128, 129, 256] {
-        let body = format!(
-            "{{\"access_token\":\"t\",\"unknown\":{}0{}}}",
-            "[".repeat(depth),
-            "]".repeat(depth)
-        );
-        assert_eq!(
-            token::parse(body.as_bytes()).is_ok(),
-            sonic_rs::from_slice::<sonic_rs::Value>(body.as_bytes()).is_ok(),
-            "original native depth acceptance at {depth}"
-        );
-    }
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            for depth in [1, 64, 127, 128, 129, 256] {
+                let body = format!(
+                    "{{\"access_token\":\"t\",\"unknown\":{}0{}}}",
+                    "[".repeat(depth),
+                    "]".repeat(depth)
+                );
+                assert_eq!(
+                    token::parse(body.as_bytes()).is_ok(),
+                    sonic_rs::from_slice::<sonic_rs::Value>(body.as_bytes()).is_ok(),
+                    "original native depth acceptance at {depth}"
+                );
+            }
+        })
+        .expect("isolated depth test thread")
+        .join()
+        .expect("depth test thread must not overflow");
 }
 
 #[test]
