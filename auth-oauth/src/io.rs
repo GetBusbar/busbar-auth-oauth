@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What a mint or a login asks of the host: the clock, an RS256 signature, random bytes, a SHA-256 digest, a secret
-//! by handle and one FETCH. The production [`HostIo`] maps each onto the one host service or Need step it is (IF
-//! §5.1, §6.3); the unit tests drive the same mint and login code through a scripted double, so the token-endpoint
-//! behaviour is tested without an ABI host. `random` and `digest` serve the login's PKCE pair, which this plugin
-//! mints itself (E01 phase 2). Core supplies the state key and nonce. The plugin holds no DRBG and no hash of
-//! its own.
+//! Host I/O abstraction (clock, signing, DRBG, SHA-256, secret resolution, HTTP fetch) and stack scrubbing.
 
 use core::future::Future;
 use zeroize::Zeroize;
@@ -15,23 +10,16 @@ use busbar_plugin_sdk::host::{Digest, Hash, HostExt, SignAlg};
 use busbar_plugin_sdk::need::{egress, SecretHandle, TrustHandle};
 use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Fetch, Fetched, NeedErr, SecureVec};
 
-/// One FETCH this plugin makes: a token-endpoint POST of an `application/x-www-form-urlencoded` body (RFC 6749
-/// §3.2, [`TokenCall::token`]), and, for a discovered connection's login, the GET of a metadata document (RFC 9728,
-/// RFC 8414) or the POST of a client registration (RFC 7591).
 pub(crate) struct TokenCall<'a> {
     pub url: &'a str,
     pub body: &'a [u8],
     pub max_body: u64,
-    /// `GET` or `POST`.
     pub method: &'a str,
-    /// The request headers. A confidential client's `authorization` value is guarded by its caller.
     pub headers: &'a [(&'a str, &'a [u8])],
-    /// The egress class of the dial; core's guard judges the destination.
     pub egress: u32,
 }
 
 impl<'a> TokenCall<'a> {
-    /// A token-endpoint POST of the form `body` (the class of a dial to an upstream data source).
     pub(crate) fn token(
         url: &'a str,
         body: &'a [u8],
@@ -49,43 +37,31 @@ impl<'a> TokenCall<'a> {
     }
 }
 
-/// The request headers of every token call. FETCH passes encoded response bodies through unchanged.
+// Request `identity` because FETCH returns compressed response bodies without decoding them.
 pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
     ("content-type", b"application/x-www-form-urlencoded"),
     ("accept", b"application/json"),
     ("accept-encoding", b"identity"),
 ];
 
-/// A token endpoint's answer, as the FETCH returned it: header names lowercase (the host's), the body (it holds
-/// the access and refresh tokens) zeroized on drop.
 pub(crate) type TokenReply = Fetched;
 
-/// The host as a mint and a login see it.
 pub(crate) trait Io: Sync {
-    /// Wall-clock seconds.
     fn now_s(&self) -> u64;
-    /// An RS256 (RSASSA-PKCS1-v1_5 SHA-256) signature of `msg` with the PKCS#8 key `pkcs8` (`Host::sign`).
     fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail>;
-    /// Fills `buf` from the host DRBG (`HostExt::random_into`). Any failure is FAILED and `buf` is not used:
-    /// there is no fallback source.
+    // Must fail closed on DRBG error with no fallback source.
     fn random(&self, buf: &mut [u8]) -> Result<(), Fail>;
-    /// The SHA-256 of `data` (`HostExt::digest(Hash::Sha256, ..)`).
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail>;
-    /// The value behind a secret handle (the SECRET Need).
     fn secret(
         &self,
         handle: SecretHandle,
     ) -> impl Future<Output = Result<SecureVec, NeedErr>> + Send;
-    /// One FETCH (the FETCH Need, the policy roots): a token-endpoint POST (egress class PROVIDER), or a discovered
-    /// connection's metadata GET or registration POST (the class the call names).
     fn post(
         &self,
         call: &TokenCall<'_>,
     ) -> impl Future<Output = Result<TokenReply, NeedErr>> + Send;
 }
 
-/// The host as an access-token verifier's key fetch sees it: one GET of the authorization server's key set (the
-/// FETCH Need, egress class OPEN_WEB, the policy roots), in `open` and `refresh` only.
 pub(crate) trait KeysIo: Sync {
     fn get(
         &self,
@@ -94,7 +70,6 @@ pub(crate) trait KeysIo: Sync {
     ) -> impl Future<Output = Result<TokenReply, NeedErr>> + Send;
 }
 
-/// The production host: the call's context, its services and its Needs.
 pub(crate) struct HostIo {
     cx: Ctx<'static>,
 }
@@ -147,15 +122,12 @@ impl Io for HostIo {
             max_body: call.max_body,
             trust: TrustHandle::NONE,
             cert: None,
-            // The call's class (a token endpoint: an upstream data source, core's generic providers library; a
-            // metadata document: the open web); core's guard judges the destination.
             egress: call.egress,
         };
         self.cx.need(&fetch).await
     }
 }
 
-/// The request headers of a key-set fetch.
 const JWKS_HEADERS: &[(&str, &[u8])] = &[
     ("accept", b"application/jwk-set+json, application/json"),
     ("accept-encoding", b"identity"),
@@ -171,37 +143,27 @@ impl KeysIo for HostIo {
             max_body,
             trust: TrustHandle::NONE,
             cert: None,
-            // A public document of the authorization server; core's guard judges the destination.
             egress: egress::OPEN_WEB,
         };
         self.cx.need(&fetch).await
     }
 }
 
-/// Text that was validated before entering the byte owner.
 pub(crate) fn credential_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("credential text was validated")
 }
 
-/// One scrub frame's block of words, under clippy's `large_stack_arrays` limit (16 KiB): 512 u64 = 4 KiB.
+// 4 KiB per frame (under clippy's 16 KiB `large_stack_arrays` limit); 16 frames scrub 64 KiB.
 const SCRUB_WORDS: usize = 512;
-/// Nested scrub frames: 16 of [`SCRUB_WORDS`] words zero 64 KiB below the caller, past the deepest
-/// frames a JSON decode of a secret reaches (an unoptimised build's are the deepest).
 const SCRUB_FRAMES: u32 = 16;
 
-/// Zero the stack below the caller, where a returned decode of a secret left lanes of it. The JSON
-/// decoder scans strings with SIMD loads, and the vectors it spills (16- and 32-byte lanes of the
-/// input) stay in its dead frames after it returns; Q24 found ten such copies of the login STATE's
-/// code_verifier on the stack of a pending COMPLETE. Call it from the frame that called the decode,
-/// once the decode has returned, on every path. Cold paths only (login, mint, refresh, assertion):
-/// it costs a few microseconds, so not the per-request grant decode.
+// Zero dead stack frames below the caller so SIMD vector spills from secret JSON decodes do not linger.
+// Cold paths only (login, mint, refresh, assertion), not per-request grant decodes.
 pub(crate) fn scrub_stack() {
     scrub_frames(SCRUB_FRAMES);
 }
 
-/// One block zeroed with `zeroize` (volatile writes plus a fence, which the compiler may not elide),
-/// then the next frame below it while `left` lasts. The block stays live across the call, so each
-/// frame sits below the last and the blocks cover the stack contiguously.
+// Keep `block` live across recursion so consecutive stack frames are zeroed contiguously without elision.
 #[inline(never)]
 fn scrub_frames(left: u32) {
     let mut block = [u64::MAX; SCRUB_WORDS];
