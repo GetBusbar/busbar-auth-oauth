@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The verdict facts of an external access token (E01: VF_AUDIENCE, VF_BOUND, VF_LIVE_UNTIL), judged by an
-//! access-token verifier over keys it holds: synthetic P-256 key fixtures (the authorization server's and the
-//! client's DPoP key) whose signatures are a deterministic key-bound mock ([`TestCrypto`]) standing in for the host's
-//! `verify`; real ES256 verification runs in engine conformance.
-//!
-//! A sender-constrained token (RFC 9449) answers VF_BOUND only with a valid proof; the same token with no proof, or
-//! a proof for another URL, key or token, is refused, never admitted without the fact. An audience is answered as
-//! the opaque text the token carries.
+//! External access-token verification and DPoP sender-constraint tests (RFC 9068, RFC 9449).
+//! Uses synthetic P-256 fixtures and a deterministic key-bound MAC (`TestCrypto`); real ES256 runs in conformance.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,8 +28,6 @@ const AUDIENCE: &str = "https://rs.example/api";
 const VERIFIER: &str =
     r#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"}}"#;
 
-/// The host's signature check and digest, stood in for with a deterministic key-bound MAC (ES256 only: the keys
-/// here are P-256 uncompressed points; real cryptographic verification runs in engine conformance).
 struct TestCrypto;
 
 impl access::Crypto for TestCrypto {
@@ -57,7 +49,6 @@ impl access::Crypto for TestCrypto {
     }
 }
 
-/// One synthetic P-256 key fixture (65-byte uncompressed SEC1 point), unique per call.
 struct Signer {
     point: [u8; 65],
 }
@@ -73,7 +64,6 @@ impl Signer {
         Signer { point }
     }
 
-    /// The public point's coordinates, base64url.
     fn xy(&self) -> (String, String) {
         (b64url(&self.point[1..33]), b64url(&self.point[33..65]))
     }
@@ -83,7 +73,6 @@ impl Signer {
         format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}"}}"#)
     }
 
-    /// RFC 7638: SHA-256 of the required members in lexicographic order.
     fn thumbprint(&self) -> String {
         let (x, y) = self.xy();
         b64url(&sha256(
@@ -102,7 +91,6 @@ impl Signer {
     }
 }
 
-/// The authorization server's key set holding `signer` under kid `as-1`.
 fn key_set(signer: &Signer) -> JwkSet {
     let (x, y) = signer.xy();
     let body = format!(
@@ -318,7 +306,6 @@ fn jose_objects_require_unique_names_even_for_unknown_members() {
     assert!(set.contains_kid("ok"));
 }
 
-/// A verifier opened from its config, holding `signer`'s key set.
 fn verifier(signer: &Signer) -> Resource {
     let Instance::Verify(cfg) =
         Instance::parse(migrate::settle(VERIFIER.as_bytes()).unwrap().bag()).unwrap()
@@ -330,7 +317,6 @@ fn verifier(signer: &Signer) -> Resource {
     resource
 }
 
-/// An RFC 9068 access token from `issuer`, its `aud` the JSON `aud`, bound to `jkt` when one is given.
 fn token(issuer: &Signer, aud: &str, jkt: Option<&str>) -> String {
     let cnf = jkt
         .map(|j| format!(r#","cnf":{{"jkt":"{j}"}}"#))
@@ -345,7 +331,6 @@ fn token(issuer: &Signer, aud: &str, jkt: Option<&str>) -> String {
     )
 }
 
-/// A DPoP proof by `client` for `htm` `htu`, over `token` (its `ath`).
 fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
     let ath = b64url(&sha256(token.as_bytes()));
     client.jws(
@@ -357,7 +342,6 @@ fn proof(client: &Signer, htm: &str, htu: &str, token: &str) -> String {
     )
 }
 
-/// A GET of `https://rs.example/api/items` carrying `headers`.
 fn request<'r>(headers: &'r [Header<'r>]) -> Request<'r> {
     Request {
         method: "GET",
@@ -400,10 +384,8 @@ fn refused_bad(verdict: Verdict) -> String {
     }
 }
 
-/// The records of a live answer, in the order `answer_of` returns them.
 type Answer3 = (Vec<(u32, u64)>, Vec<(u32, String)>, Vec<(u64, String)>);
 
-/// Core's identity sink as records: what a live answer writes after its subject, in order.
 struct Recorded(Reply);
 
 impl access::Admit for Recorded {
@@ -428,7 +410,6 @@ impl access::Admit for Recorded {
     }
 }
 
-/// What a live answer writes: its facts (key, value), its text facts (key, text) and its replay claims (ttl, key).
 fn answer_of(live: &Live) -> Answer3 {
     let mut recorded = Recorded(Reply::new());
     live.write(&mut recorded).unwrap();
@@ -481,7 +462,6 @@ fn a_bound_token_with_a_valid_proof_answers_vf_bound() {
         "{facts:?}"
     );
     assert_eq!(texts, vec![(kind::VF_AUDIENCE, AUDIENCE.to_owned())]);
-    // The proof's jti is single use, claimed under its key for as long as the proof would still pass.
     assert_eq!(
         replays,
         vec![(
@@ -500,7 +480,6 @@ fn the_bound_token_with_no_proof_is_refused() {
         &format!(r#""{AUDIENCE}""#),
         Some(&client.thumbprint()),
     );
-    // Under DPoP with no proof, and presented as a plain bearer: both refused, neither admitted without VF_BOUND.
     let why = refused_bad(judge(
         &resource,
         &[("authorization", format!("DPoP {token}"))],
@@ -511,7 +490,6 @@ fn the_bound_token_with_no_proof_is_refused() {
         &[("authorization", format!("Bearer {token}"))],
     ));
     assert!(why.contains("as a bearer"), "{why}");
-    // Two proofs: which one is meant is not decidable.
     let one = proof(&client, "GET", "https://rs.example/api/items", &token);
     refused_bad(judge(
         &resource,
@@ -559,7 +537,6 @@ fn a_proof_for_another_url_method_key_or_token_is_refused() {
         let why = refused_bad(judge(&resource, &headers));
         assert!(why.contains(words), "{words}: {why}");
     }
-    // A proof whose signature is not its key's.
     let good = proof(&client, "GET", "https://rs.example/api/items", &token);
     let (head, _) = good.rsplit_once('.').unwrap();
     let forged = format!("{head}.{}", b64url(&[7u8; 64]));
@@ -568,7 +545,6 @@ fn a_proof_for_another_url_method_key_or_token_is_refused() {
         &[("authorization", format!("DPoP {token}")), ("dpop", forged)],
     ));
     assert!(why.contains("signature"), "{why}");
-    // The query is no part of htu: a proof for the same URL matches.
     let with_query = proof(
         &client,
         "GET",
@@ -588,7 +564,6 @@ fn a_proof_for_another_url_method_key_or_token_is_refused() {
 fn an_audience_is_answered_as_opaque_text() {
     let issuer = Signer::new();
     let resource = verifier(&issuer);
-    // Not a URL, not normalised, not compared: core compares it with the route's configured audience.
     for (aud, want) in [
         (
             r#""urn:example:Resource A/ x""#,
@@ -612,14 +587,12 @@ fn an_audience_is_answered_as_opaque_text() {
             want.map(|w| vec![(kind::VF_AUDIENCE, w.to_owned())])
                 .unwrap_or_default()
         );
-        // An unbound token is never stated bound and claims no replay.
         assert!(
             !facts.iter().any(|(k, _)| *k == kind::VF_BOUND),
             "{facts:?}"
         );
         assert!(replays.is_empty());
     }
-    // RFC 9068 makes aud required.
     let token = token(&issuer, "[]", None);
     refused_bad(judge(
         &resource,
@@ -681,7 +654,6 @@ fn a_token_without_a_key_id_is_refused_when_multiple_held_keys_fit() {
 fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_refused() {
     let (issuer, stranger) = (Signer::new(), Signer::new());
     let resource = verifier(&issuer);
-    // Not a JWT, and a JWT of another issuer: the next instance in the chain may own them.
     for credential in ["opaque-token".to_owned(), {
         stranger.jws(
             r#"{"typ":"at+jwt","alg":"ES256"}"#,
@@ -711,7 +683,6 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
         }
     }
     assert!(matches!(judge(&resource, &[]), Verdict::NotMine(_)));
-    // This issuer, a key id the held set does not name: core refreshes once and asks again.
     let rotated = stranger.jws(
         r#"{"typ":"at+jwt","alg":"ES256","kid":"as-2"}"#,
         &format!(
@@ -723,7 +694,6 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
         judge(&resource, &[("authorization", format!("Bearer {rotated}"))]),
         Verdict::KeysStale
     );
-    // This issuer's key, but signed by another: refused.
     let forged = stranger.jws(
         r#"{"typ":"at+jwt","alg":"ES256","kid":"as-1"}"#,
         &format!(
@@ -735,7 +705,6 @@ fn another_issuer_is_not_mine_an_unknown_key_is_stale_and_an_expired_token_is_re
         &resource,
         &[("authorization", format!("Bearer {forged}"))],
     ));
-    // Not an access token (RFC 9068 typ).
     let id_token = issuer.jws(
         r#"{"typ":"JWT","alg":"ES256","kid":"as-1"}"#,
         &format!(
@@ -789,7 +758,6 @@ fn the_verifier_config_is_its_own_shape() {
             max_response: 256 * 1024,
         }
     );
-    // The settled bag is unchanged: a verifier names no settings, so none is filled in.
     let settled = migrate::settle(VERIFIER.as_bytes()).unwrap();
     assert!(!settled.changed);
     for bad in [
@@ -813,8 +781,6 @@ fn the_verifier_config_is_its_own_shape() {
         );
     }
 
-    // Plaintext key sets are refused off loopback, naming the field and not the URL; loopback literals and
-    // localhost may use http.
     for host in [
         "as.example",
         "10.0.0.1",
@@ -836,7 +802,6 @@ fn the_verifier_config_is_its_own_shape() {
         assert!(!fail.text().contains(host), "{bad}: {}", fail.text());
     }
 
-    // The inclusive limits of each range are accepted and read as stated.
     let opened = |verify: &str| {
         let bag = format!(r#"{{"verify":{{"issuer":"i",{verify}}}}}"#);
         let settled =
@@ -901,7 +866,6 @@ fn a_signing_entry_the_verifier_cannot_use_is_a_known_kid_and_a_token_naming_it_
     );
 }
 
-/// One authorization header line holding raw bytes, as `judge_result` builds them from text.
 fn judge_lines(resource: &Resource, lines: &[Vec<u8>]) -> Verdict {
     let headers: Vec<_> = lines
         .iter()
@@ -928,7 +892,6 @@ fn a_bearer_line_with_a_non_text_byte_counts_toward_more_than_one() {
         let why = refused_bad(judge_lines(&resource, &lines));
         assert!(why.contains("more than one"), "{why}");
     }
-    // Alone it is no credential this verifier reads.
     assert!(matches!(
         judge_lines(&resource, &[odd]),
         Verdict::NotMine(_)
@@ -936,7 +899,6 @@ fn a_bearer_line_with_a_non_text_byte_counts_toward_more_than_one() {
     live(judge_lines(&resource, &[good]));
 }
 
-/// A key set fetch double: the replies in order.
 struct Fetches(std::sync::Mutex<std::collections::VecDeque<Result<TokenReply, NeedErr>>>);
 
 impl Fetches {
@@ -983,7 +945,6 @@ fn a_failed_key_set_refresh_keeps_the_set_already_held() {
     }
 }
 
-/// A DPoP proof by `client` over `token` with `jti_member` (a JSON member with its comma, or nothing) and `iat`.
 fn proof_with(client: &Signer, token: &str, jti_member: &str, iat: u64) -> String {
     let ath = b64url(&sha256(token.as_bytes()));
     client.jws(
@@ -1116,16 +1077,12 @@ fn an_audience_is_stated_up_to_512_bytes_and_none_beyond() {
     }
 }
 
-// ---- the borrowed claim reader over corpus, malformed, bound and mutated tokens ----
-
-/// A compact JWS over exactly these header and payload bytes, signed by `signer`.
 fn jws_bytes(signer: &Signer, header: &[u8], payload: &[u8]) -> String {
     let input = format!("{}.{}", b64url(header), b64url(payload));
     let signature = mock_sig(&signer.point, input.as_bytes());
     format!("{input}.{}", b64url(&signature))
 }
 
-/// `judge`'s answer to the request, as its debug text.
 fn same_answer(resource: &Resource, headers: &[(&str, String)]) -> String {
     let pairs: Vec<_> = headers
         .iter()
@@ -1163,7 +1120,6 @@ const BASE_PAYLOAD: [(&str, &str); 8] = [
     ("scope", r#""read write""#),
 ];
 
-/// `base` with `name` set to `value` (or dropped when `None`), then `extra` appended as written.
 fn vary(
     base: &[(&'static str, &'static str)],
     name: &str,
@@ -1334,7 +1290,6 @@ const CONFIRMATIONS: &[&str] = &[
     r#"{"jkt":"abc"}x"#,
 ];
 
-/// Every (header, payload) pair the readers are compared on, as bytes.
 fn corpus() -> Vec<(Vec<u8>, Vec<u8>)> {
     let header = object(&BASE_HEADER).into_bytes();
     let payload = object(&BASE_PAYLOAD).into_bytes();
@@ -1559,8 +1514,6 @@ fn corpus() -> Vec<(Vec<u8>, Vec<u8>)> {
     all
 }
 
-/// Malformed variants of `doc`, a valid JSON object (BASE_HEADER or BASE_PAYLOAD): every claim the verifier reads is
-/// left intact, so only the malformation (or a repeated member name) separates a variant from the Live base.
 fn malformed_from(doc: &str) -> Vec<Vec<u8>> {
     let open = doc.strip_suffix('}').expect("an object");
     let first = &open[1..open.find(',').expect("more than one member")];
@@ -1635,7 +1588,6 @@ fn malformed_from(doc: &str) -> Vec<Vec<u8>> {
     docs
 }
 
-/// Variants of `doc` that are still one valid JSON object with the same claims: the reader must keep them Live.
 fn tolerated_from(doc: &str) -> Vec<String> {
     let open = doc.strip_suffix('}').expect("an object");
     vec![
@@ -1735,7 +1687,6 @@ fn the_borrowed_reader_refuses_every_malformed_document() {
         let jwt = jws_bytes(&signer, h, p);
         same_answer(&resource, &[("authorization", format!("Bearer {jwt}"))])
     };
-    // The control: the well-formed base pair is Live, so a refusal below is the malformation's alone.
     let base = live(header.as_bytes(), payload.as_bytes());
     assert!(base.contains("Live("), "{base}");
     let mut count = 0_usize;
@@ -1906,7 +1857,7 @@ fn the_borrowed_reader_never_panics_on_mutated_tokens() {
     assert!(answers.len() >= 10, "{answers:#?}");
 }
 
-/// One verify of a valid token builds at most this many JSON DOMs or name sets: a per-request DOM must not return.
+// Guard against reintroducing per-request JSON DOM allocations on valid access-token verify.
 const VERIFY_DOM_BUDGET: usize = 0;
 
 #[test]
@@ -1986,7 +1937,6 @@ fn unescaped_claim_text_borrows_its_original_json_bytes() {
     assert_eq!(crate::jwks::text_of(raw).as_deref(), Some("the-subject"));
 }
 
-/// The JOSE header of `client`'s DPoP proofs.
 fn proof_header(client: &Signer) -> String {
     format!(
         r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{}}}"#,
@@ -1994,8 +1944,6 @@ fn proof_header(client: &Signer) -> String {
     )
 }
 
-/// A DPoP proof by `client` over `token` for this module's request, with `header` as its JOSE header and `iat`
-/// as written in JSON.
 fn proof_parts(client: &Signer, header: &str, token: &str, iat: &str) -> String {
     let ath = b64url(&sha256(token.as_bytes()));
     client.jws(
@@ -2006,10 +1954,7 @@ fn proof_parts(client: &Signer, header: &str, token: &str, iat: &str) -> String 
     )
 }
 
-/// RFC 7519 section 2: a NumericDate need not be an integer. `exp` rounds down and `nbf` up, each toward refusal; a
-/// proof's `iat` rounds down, which ages it toward the past bound of its window but moves it away from the future
-/// bound (a proof up to `CLOCK_SKEW_S` plus a fraction of a second ahead is taken). A negative date, or one no u64
-/// holds, is refused.
+// RFC 7519 §2 fractional NumericDate rounding: `exp` and `iat` floor, `nbf` ceils.
 #[test]
 fn numeric_dates_with_a_fraction_are_read_and_rounded() {
     let (issuer, client) = (Signer::new(), Signer::new());
@@ -2065,7 +2010,6 @@ fn numeric_dates_with_a_fraction_are_read_and_rounded() {
     }
 }
 
-/// The host's crypto, counting the signatures it is asked to check.
 struct Counting(std::sync::atomic::AtomicUsize);
 
 impl access::Crypto for Counting {
@@ -2085,8 +2029,6 @@ impl access::Crypto for Counting {
     }
 }
 
-/// A proof by a key the token is not bound to is refused on the key's thumbprint, before its signature (which may
-/// be an expensive one to check) is verified.
 #[test]
 fn a_proof_by_another_key_is_refused_before_its_signature_is_checked() {
     let (issuer, client, other) = (Signer::new(), Signer::new(), Signer::new());
@@ -2120,9 +2062,6 @@ fn a_proof_by_another_key_is_refused_before_its_signature_is_checked() {
     );
 }
 
-/// RFC 9449 section 4.3: a proof whose JOSE header or key this verifier does not take is refused, each by name:
-/// another `typ`, a `crit` header, `b64` false, a symmetric or absent algorithm, an algorithm its key does not fit,
-/// a key carrying private material, no key at all.
 #[test]
 fn a_dpop_proof_header_or_key_this_verifier_does_not_take_is_refused() {
     let (issuer, client) = (Signer::new(), Signer::new());
@@ -2183,7 +2122,6 @@ fn a_dpop_proof_header_or_key_this_verifier_does_not_take_is_refused() {
         let why = refused_bad(judge(&resource, &headers));
         assert!(why.contains(words), "{header}: {why}");
     }
-    // The same proof with its own header is live.
     let headers = [
         ("authorization", format!("DPoP {bound}")),
         (

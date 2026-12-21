@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Consumer shape and custody cases; Linux Q24 runs require the sanctioned jemalloc settings.
+//! Secret-custody and native-JSON-parity tests.
 
 use super::*;
 
