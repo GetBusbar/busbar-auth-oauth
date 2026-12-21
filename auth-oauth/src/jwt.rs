@@ -57,7 +57,8 @@ fn account<'a>(
     credential: &'a [u8],
     decoded: &'a mut SecureVec,
 ) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
-    let sa = sonic_rs::from_slice_borrowed::<ServiceAccount<'a>>(credential, decoded);
+    let sa =
+        busbar_plugin_sdk::json::from_slice_borrowed::<ServiceAccount<'a>>(credential, decoded);
     scrub_stack();
     let sa = sa.map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
     if sa.client_email.trim().is_empty() {
@@ -111,7 +112,7 @@ pub(crate) fn assertion<I: Io>(
         sub: cfg.subject.as_deref(),
     };
     let mut body = SecureVec::new();
-    sonic_rs::to_writer_io(&mut body, &claims)
+    busbar_plugin_sdk::json::to_writer(&mut body, &claims)
         .map_err(|_| config_refusal("the assertion's claims could not be written"))?;
     const HEADER: &[u8] = br#"{"alg":"RS256","typ":"JWT"}"#;
     let mut signed = SecureVec::new();

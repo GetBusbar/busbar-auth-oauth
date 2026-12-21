@@ -119,21 +119,35 @@ struct Wire<'a> {
 // Host sealed record cap (64 KiB) minus 16-byte IV and 32-byte MAC.
 const MAX_STORED_GRANT: usize = 64 * 1024 - 16 - 32;
 
-struct GrantWriter(SecureVec);
+struct GrantWriter {
+    buf: SecureVec,
+    limit_hit: bool,
+}
+
+impl GrantWriter {
+    fn new(buf: SecureVec) -> Self {
+        Self {
+            buf,
+            limit_hit: false,
+        }
+    }
+}
 
 impl Write for GrantWriter {
     fn write(&mut self, fragment: &[u8]) -> io::Result<usize> {
-        let remaining = MAX_STORED_GRANT
-            .checked_sub(self.0.len())
-            .ok_or(io::ErrorKind::FileTooLarge)?;
+        let Some(remaining) = MAX_STORED_GRANT.checked_sub(self.buf.len()) else {
+            self.limit_hit = true;
+            return Err(io::ErrorKind::FileTooLarge.into());
+        };
         if fragment.len() > remaining {
+            self.limit_hit = true;
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        self.0.write(fragment)
+        self.buf.write(fragment)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.buf.flush()
     }
 }
 
@@ -176,9 +190,9 @@ impl Grant {
             auth: found.map(|f| f.auth.word()),
             redirect_uri: found.and_then(|f| f.redirect_uri.as_deref()),
         };
-        let mut writer = GrantWriter(SecureVec::new());
-        sonic_rs::to_writer_io(&mut writer, &wire).map_err(|err| {
-            if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+        let mut writer = GrantWriter::new(SecureVec::new());
+        busbar_plugin_sdk::json::to_writer(&mut writer, &wire).map_err(|_| {
+            if writer.limit_hit {
                 Fail::failed_because(
                     failed::F_LIMIT,
                     "the OAuth connection grant exceeds the host's sealed record limit",
@@ -187,7 +201,7 @@ impl Grant {
                 internal("the grant could not be encoded")
             }
         })?;
-        Ok(writer.0)
+        Ok(writer.buf)
     }
 
     #[cfg(test)]
@@ -338,7 +352,7 @@ fn parse_bound_wire<'a>(
     bytes: &'a [u8],
     decoded: &'a mut SecureVec,
 ) -> Option<(Wire<'a>, Option<BorrowedBinding<'a>>)> {
-    let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, decoded);
+    let wire = busbar_plugin_sdk::json::from_slice_borrowed::<Wire<'_>>(bytes, decoded);
     // Hot path: skip stack scrubbing here since the grant is already resident in core's store and request buffer.
     let wire = wire.ok()?;
     if wire.access.is_empty() {
@@ -428,9 +442,9 @@ fn is_false(value: &bool) -> bool {
 impl State<'_> {
     // Enforce the sealed record cap at BEGIN so an oversized state fails before COMPLETE spends the code.
     fn encode(&self) -> Result<SecureVec, Fail> {
-        let mut writer = GrantWriter(SecureVec::new());
-        sonic_rs::to_writer_io(&mut writer, self).map_err(|err| {
-            if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+        let mut writer = GrantWriter::new(SecureVec::new());
+        busbar_plugin_sdk::json::to_writer(&mut writer, self).map_err(|_| {
+            if writer.limit_hit {
                 Fail::failed_because(
                     failed::F_LIMIT,
                     "the login state exceeds the host's sealed record limit",
@@ -439,7 +453,7 @@ impl State<'_> {
                 internal("the login state could not be encoded")
             }
         })?;
-        Ok(writer.0)
+        Ok(writer.buf)
     }
 }
 
@@ -745,7 +759,7 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
         .as_deref()
         .ok_or_else(|| security("the login state is missing or unreadable"))?;
     let mut arena = SecureVec::zeroed(sealed.len());
-    let state: State<'_> = sonic_rs::from_slice_borrowed(sealed, &mut arena)
+    let state: State<'_> = busbar_plugin_sdk::json::from_slice_borrowed(sealed, &mut arena)
         .map_err(|_| security("the login state is missing or unreadable"))?;
     if !is_verifier(state.verifier) {
         return Err(security("the login state holds no code verifier"));
@@ -934,15 +948,16 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
 
 #[cfg(test)]
 mod grant_tests {
-    use super::{io, GrantWriter, SecureVec, MAX_STORED_GRANT};
+    use super::{GrantWriter, SecureVec, MAX_STORED_GRANT};
 
     #[test]
     fn grant_writer_rejects_an_escape_before_writing_it() {
         let start = MAX_STORED_GRANT - 2;
-        let mut writer = GrantWriter(SecureVec::zeroed(start));
-        let error = sonic_rs::to_writer_io(&mut writer, "\"").unwrap_err();
-        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
+        let mut writer = GrantWriter::new(SecureVec::zeroed(start));
+        let error = busbar_plugin_sdk::json::to_writer(&mut writer, "\"").unwrap_err();
+        assert_eq!(error.classify(), busbar_plugin_sdk::json::Category::Io);
+        assert!(writer.limit_hit);
         // The opening quote fits, then the two-byte escape exceeds the remaining byte.
-        assert_eq!(&writer.0[start..], b"\"");
+        assert_eq!(&writer.buf[start..], b"\"");
     }
 }

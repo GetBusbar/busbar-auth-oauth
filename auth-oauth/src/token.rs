@@ -5,11 +5,11 @@
 //! provider response bodies and secret values never enter Fail text or logs.
 
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::json::{BorrowedError, BorrowedRaw, JsonType};
 use busbar_plugin_sdk::need::egress;
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::NeedErr;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use sonic_rs::{BorrowedError, BorrowedRaw, JsonType};
 
 use crate::errors;
 use crate::form::Form;
@@ -356,9 +356,9 @@ fn response_fields<'a>(
         .copied()
         .find(|&byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
     if first == Some(b'{') {
-        sonic_rs::from_slice_borrowed_native(body, decoded)
+        busbar_plugin_sdk::json::from_slice_borrowed_native(body, decoded)
     } else {
-        sonic_rs::from_slice_borrowed_native::<BorrowedRaw<'_>>(body, decoded)?;
+        busbar_plugin_sdk::json::from_slice_borrowed_native::<BorrowedRaw<'_>>(body, decoded)?;
         Ok(ResponseFields::default())
     }
 }
@@ -375,7 +375,7 @@ fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
         return Some(SecureVec::from(content));
     }
     let mut decoded = SecureVec::zeroed(raw.len());
-    let text = sonic_rs::from_slice_borrowed::<&str>(raw, &mut decoded);
+    let text = busbar_plugin_sdk::json::from_slice_borrowed::<&str>(raw, &mut decoded);
     let text = text.ok()?;
     Some(SecureVec::from(text.as_bytes()))
 }

@@ -891,9 +891,10 @@ async fn register<I: Io>(
 
 fn registered(body: &[u8], asked: &str) -> Result<Client, Fail> {
     let mut arena = SecureVec::zeroed(body.len());
-    let answer: Registered<'_> = sonic_rs::from_slice_borrowed(body, &mut arena).map_err(|_| {
-        upstream("the client registration response is not the JSON object RFC 7591 defines")
-    })?;
+    let answer: Registered<'_> = busbar_plugin_sdk::json::from_slice_borrowed(body, &mut arena)
+        .map_err(|_| {
+            upstream("the client registration response is not the JSON object RFC 7591 defines")
+        })?;
     if answer.client_id.is_empty() {
         return Err(upstream(
             "the client registration response names no client_id",
