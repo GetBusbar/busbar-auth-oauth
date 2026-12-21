@@ -8,10 +8,11 @@ use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt, Key, Sig};
+use busbar_plugin_sdk::json::{BorrowedRaw, JsonType};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::{Deny, Header, Identity, Request as Sent, Sink};
 use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Full};
-use sonic_rs::{BorrowedRaw, JsonType, JsonValueTrait};
+use sonic_rs::JsonValueTrait;
 
 use crate::config::AccessCfg;
 use crate::io::KeysIo;
@@ -593,7 +594,7 @@ fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'sta
         JsonType::Array => {
             let invalid_entry = "the token's aud holds a value that is not a string";
             let mut arena = SecureVec::zeroed(aud.as_json().len());
-            let entries = sonic_rs::from_slice_borrowed::<Vec<BorrowedRaw<'_>>>(
+            let entries = busbar_plugin_sdk::json::from_slice_borrowed::<Vec<BorrowedRaw<'_>>>(
                 aud.as_json().as_bytes(),
                 &mut arena,
             )
@@ -629,9 +630,11 @@ fn confirmation_raw(payload: &Members<'_>) -> Result<Option<String>, &'static st
         return Err(not_an_object);
     }
     let mut arena = SecureVec::zeroed(cnf.as_json().len());
-    let members =
-        sonic_rs::from_slice_borrowed::<Members<'_>>(cnf.as_json().as_bytes(), &mut arena)
-            .map_err(|_| not_an_object)?;
+    let members = busbar_plugin_sdk::json::from_slice_borrowed::<Members<'_>>(
+        cnf.as_json().as_bytes(),
+        &mut arena,
+    )
+    .map_err(|_| not_an_object)?;
     match members.text("jkt") {
         Some(jkt) if members.len() == 1 && !jkt.is_empty() => Ok(Some(jkt.into_owned())),
         _ => Err("the token is bound by a confirmation method this verifier does not verify"),
@@ -682,9 +685,9 @@ fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use busbar_plugin_sdk::json::BorrowedRaw;
     use busbar_plugin_sdk::secure::SecureVec;
     use busbar_plugin_sdk::typed::auth::Header;
-    use sonic_rs::BorrowedRaw;
 
     use super::{
         audience_of_raw, check_not_before_raw, proof_ttl, Headers, Request, CLOCK_SKEW_S,
@@ -693,9 +696,11 @@ mod tests {
 
     fn with_raw<R>(json: &str, read: impl FnOnce(BorrowedRaw<'_>) -> R) -> R {
         let mut arena = SecureVec::zeroed(json.len());
-        let raw =
-            sonic_rs::from_slice_borrowed_native::<BorrowedRaw<'_>>(json.as_bytes(), &mut arena)
-                .unwrap();
+        let raw = busbar_plugin_sdk::json::from_slice_borrowed_native::<BorrowedRaw<'_>>(
+            json.as_bytes(),
+            &mut arena,
+        )
+        .unwrap();
         read(raw)
     }
 

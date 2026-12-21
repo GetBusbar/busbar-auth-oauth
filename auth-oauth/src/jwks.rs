@@ -8,11 +8,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
 use busbar_plugin_sdk::host::{Key, Sig};
+use busbar_plugin_sdk::json::{BorrowedRaw, JsonType};
 use busbar_plugin_sdk::secure::SecureVec;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use sonic_rs::{
-    BorrowedRaw, JsonContainerTrait, JsonNumberTrait, JsonType, JsonValueTrait, Number, Value,
-};
+use sonic_rs::{JsonContainerTrait, JsonNumberTrait, JsonValueTrait, Number, Value};
 
 // RFC 7518 §3.3 / §3.5 2048-bit RSA floor and host verifier 8192-bit ceiling.
 const RSA_MIN_MODULUS_BYTES: usize = 256;
@@ -510,9 +509,11 @@ fn raw_member_uniqueness_across_small_and_large_objects() {
         for (suffix, expected) in [("", true), (r#","member\u0030":1"#, false)] {
             let object = format!("{{{distinct}{suffix}}}");
             let mut arena = SecureVec::zeroed(object.len());
-            let members =
-                sonic_rs::from_slice_borrowed::<Members<'_>>(object.as_bytes(), &mut arena)
-                    .unwrap();
+            let members = busbar_plugin_sdk::json::from_slice_borrowed::<Members<'_>>(
+                object.as_bytes(),
+                &mut arena,
+            )
+            .unwrap();
             assert_eq!(members.unique(), expected, "{object}");
         }
     }
@@ -528,7 +529,8 @@ pub(crate) fn text_of(raw: BorrowedRaw<'_>) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(content));
     }
     let mut arena = SecureVec::zeroed(json.len());
-    let text = sonic_rs::from_slice_borrowed::<&str>(json.as_bytes(), &mut arena).ok()?;
+    let text =
+        busbar_plugin_sdk::json::from_slice_borrowed::<&str>(json.as_bytes(), &mut arena).ok()?;
     Some(Cow::Owned(text.to_owned()))
 }
 
@@ -617,10 +619,12 @@ impl Claims {
             header_arena,
             payload_arena,
         } = self;
-        let header =
-            sonic_rs::from_slice_borrowed_native::<Members<'_>>(&header[..], &mut header_arena[..])
-                .ok()?;
-        let payload = sonic_rs::from_slice_borrowed_native::<Members<'_>>(
+        let header = busbar_plugin_sdk::json::from_slice_borrowed_native::<Members<'_>>(
+            &header[..],
+            &mut header_arena[..],
+        )
+        .ok()?;
+        let payload = busbar_plugin_sdk::json::from_slice_borrowed_native::<Members<'_>>(
             &payload[..],
             &mut payload_arena[..],
         )
