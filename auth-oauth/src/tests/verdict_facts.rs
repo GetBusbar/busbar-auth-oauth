@@ -1920,8 +1920,10 @@ fn fractional_pre_epoch_not_before_dates_are_already_valid() {
 fn unescaped_claim_text_borrows_its_original_json_bytes() {
     let json = br#""the-subject""#;
     let mut arena = SecureVec::zeroed(json.len());
-    let raw = sonic_rs::from_slice_borrowed_native::<sonic_rs::BorrowedRaw<'_>>(json, &mut arena)
-        .unwrap();
+    let raw = busbar_plugin_sdk::json::from_slice_borrowed_native::<
+        busbar_plugin_sdk::json::BorrowedRaw<'_>,
+    >(json, &mut arena)
+    .unwrap();
     let text = crate::jwks::text_of(raw).unwrap();
     assert_eq!(text, "the-subject");
     assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
@@ -1931,9 +1933,10 @@ fn unescaped_claim_text_borrows_its_original_json_bytes() {
 
     let escaped = br#""the\u002dsubject""#;
     let mut arena = SecureVec::zeroed(escaped.len());
-    let raw =
-        sonic_rs::from_slice_borrowed_native::<sonic_rs::BorrowedRaw<'_>>(escaped, &mut arena)
-            .unwrap();
+    let raw = busbar_plugin_sdk::json::from_slice_borrowed_native::<
+        busbar_plugin_sdk::json::BorrowedRaw<'_>,
+    >(escaped, &mut arena)
+    .unwrap();
     assert_eq!(crate::jwks::text_of(raw).as_deref(), Some("the-subject"));
 }
 
