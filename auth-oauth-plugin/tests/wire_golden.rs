@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open of each instance kind, every verify, login, outbound and refresh, with their NEED
-//! steps) was recorded from baseline pipeline 67332, job 282294, against engine-green 64b59aaf after the typed port.
-//! Runner continuation framing was removed and bytes reconfirmed against pipeline 68297, job 286525.
-//! The image must answer exactly that transcript; it is a regression record, not a byte match to 1.5.5.
-//! A changed byte fails here with the transcript.
+//! Byte-for-byte wire regression test against `wire_golden.txt` for all plugin ABI crossings.
 
 mod golden;
 
@@ -36,7 +31,6 @@ fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// A compact JWS the deterministic host verifies: its signature is its signing input.
 fn jwt(header: &str, payload: &str) -> String {
     let input = format!("{}.{}", b64(header.as_bytes()), b64(payload.as_bytes()));
     format!("{input}.{}", b64(input.as_bytes()))
@@ -62,7 +56,6 @@ fn keys() -> String {
     )
 }
 
-/// The authorization server and the secret store: a FETCH is answered by its URL, a SECRET with `secret`.
 fn server(secret: &'static [u8]) -> impl FnMut(&[u8]) -> Vec<u8> {
     move |need| {
         if has(need, b"https://") {
@@ -93,7 +86,6 @@ fn server(secret: &'static [u8]) -> impl FnMut(&[u8]) -> Vec<u8> {
     }
 }
 
-/// The provider is down: the secret store answers (`id:sec`), every FETCH is UNAVAILABLE, so a mint is reached and fails.
 fn down(need: &[u8]) -> Vec<u8> {
     if has(need, b"https://") {
         need_res(op::FETCH, need_status::UNAVAILABLE, 0, b"", &[])
@@ -102,7 +94,6 @@ fn down(need: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The secret store answers (`id:sec`) but egress refuses every FETCH.
 fn fetch_denied(need: &[u8]) -> Vec<u8> {
     if has(need, b"https://") {
         need_res(op::FETCH, need_status::DENIED, 0, b"", &[])
@@ -111,7 +102,6 @@ fn fetch_denied(need: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The token endpoint answers `status` with a Retry-After header; the secret store answers (`id:sec`).
 fn token_error(status: u64) -> impl FnMut(&[u8]) -> Vec<u8> {
     move |need| {
         if has(need, b"https://") {
@@ -131,8 +121,6 @@ fn token_error(status: u64) -> impl FnMut(&[u8]) -> Vec<u8> {
     }
 }
 
-/// An authorization server whose key set gains kid "zz" after its first fetch (a key rotation): the first JWKS
-/// answers k1 only, every later one k1 and zz.
 fn rotating() -> impl FnMut(&[u8]) -> Vec<u8> {
     let mut fetched = 0;
     move |need| {
@@ -263,7 +251,6 @@ fn the_wire_is_the_recorded_golden() {
     let mut wire = golden::auth(plugin, VERIFIER, &calls, server(b""));
     wire += &golden::auth(plugin, VERIFIER, &[verify(&g), AuthCall::Refresh], down);
 
-    // The outbound styles: a mint, a mint with a down-scope, a refused credential, a provider outage.
     wire += &golden::auth(
         plugin,
         CLIENT,
@@ -312,7 +299,6 @@ fn the_wire_is_the_recorded_golden() {
         server(b"not a service account"),
     );
 
-    // The key set rotates: KEYS_STALE, refresh (still without kid zz), KEYS_STALE, refresh (now with it), verified.
     wire += &golden::auth(
         plugin,
         VERIFIER,
@@ -327,12 +313,8 @@ fn the_wire_is_the_recorded_golden() {
         ],
         rotating(),
     );
-    // A token whose audience is not the resource: the audience is stated as a fact, never judged.
     wire += &golden::auth(plugin, VERIFIER, &[verify(&g), verify(&h_aud)], server(b""));
 
-    // The caller connection: a login, its callback in each outcome, and outbounds over legacy unpinned grants,
-    // each refused as made for another server. A pinned grant's header, refresh and update are
-    // `a_pinned_grant_crosses_the_wire`.
     let begin = records(&[
         (atag::L_CONNECT, b"up"),
         (atag::L_REDIRECT_URI, b"https://busbar.example/cb"),
@@ -395,7 +377,6 @@ fn the_wire_is_the_recorded_golden() {
         ],
         server(b""),
     );
-    // The login completes while the token endpoint is unreachable.
     wire += &golden::auth(
         plugin,
         CONNECTION,
@@ -405,7 +386,6 @@ fn the_wire_is_the_recorded_golden() {
         )],
         down,
     );
-    // Refused settings, and an older shape.
     for bad in [&br#"{}"#[..], br#"{"style":"nope"}"#, br#"{"verify":{"issuer":"x"}}"#, br#"not json"#, br#"{"verify":{"issuer":"https://as.example","jwks_url":"https://as.example/jwks"},"style":null,"settings":null,"credential":null}"#] {
         wire += &golden::auth(plugin, bad, &[], server(b""));
     }
@@ -415,7 +395,6 @@ fn the_wire_is_the_recorded_golden() {
     );
 }
 
-/// A grant pinned to [`CONNECTION`]'s server, as login.2.1's update states it: `fields` then the pin.
 fn pinned(fields: &str) -> Vec<u8> {
     format!(
         r#"{{{fields},"issuer":"https://as.example","resource":"https://rs.example","token_endpoint":"https://as.example/token"}}"#
@@ -423,7 +402,6 @@ fn pinned(fields: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A transcript's crossings: each line's label, status and answer bytes.
 fn crossings(wire: &str) -> Vec<(&str, u32, Vec<u8>)> {
     wire.lines()
         .map(|line| {
@@ -445,7 +423,6 @@ fn crossings(wire: &str) -> Vec<(&str, u32, Vec<u8>)> {
         .collect()
 }
 
-/// The status and answer of the crossing labelled `label`, which must be in `all`.
 fn crossing<'w>(all: &'w [(&'w str, u32, Vec<u8>)], label: &str) -> (u32, &'w [u8]) {
     let (_, status, bytes) = all
         .iter()
@@ -454,9 +431,6 @@ fn crossing<'w>(all: &'w [(&'w str, u32, Vec<u8>)], label: &str) -> (u32, &'w [u
     (*status, bytes.as_slice())
 }
 
-/// An outbound over a pinned held grant, through the exported adapter: a live grant is presented without a
-/// FETCH; a near-expiry one is refreshed at the configured token endpoint and its update keeps the pin; a revoked
-/// refresh token and a grant with none answer "connect again"; a legacy unpinned grant is refused.
 #[test]
 fn a_pinned_grant_crosses_the_wire() {
     let live = pinned(r#""access":"acc","refresh":"ref","expires_at":1800003600,"scope":"a b""#);

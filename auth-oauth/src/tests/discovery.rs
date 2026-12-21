@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A caller-connection that configures no authorization server discovers it at each BEGIN: the protected resource
-//! metadata (RFC 9728) from the upstream's `Bearer` challenge or its well-known locations, the authorization server
-//! metadata (RFC 8414, OpenID Connect Discovery), and its client (configured, re-used from the prior grant, a
-//! Client ID Metadata Document, or a dynamic registration, RFC 7591). COMPLETE and every refresh then go to the
-//! server and client BEGIN found, never to another.
+//! Dynamic authorization-server discovery tests (RFC 9728, RFC 8414, OpenID Connect Discovery, RFC 7591).
 
 use super::*;
 use busbar_plugin_sdk::need::egress;
@@ -14,7 +10,6 @@ use sonic_rs::JsonValueTrait;
 const RESOURCE: &str = "http://localhost:7001/api";
 const AS: &str = "http://localhost:7002/tenant1";
 
-/// A discovered connection: no issuer, endpoints or client configured.
 const DISCOVERED: &str = r#"{"style":"caller-connection","settings":{
     "resource":"http://localhost:7001/api","redirect_uri":"https://busbar.example/cb"}}"#;
 
@@ -184,7 +179,6 @@ fn a_discovered_connection_reads_the_challenge_registers_completes_and_refreshes
         b64url(&[7; 32])
     );
     assert_eq!(form::query_value(&body, "client_secret"), None);
-    // The grant keeps the server and client it came from, and (the token answer stating none) the scope asked for.
     let held: sonic_rs::Value = sonic_rs::from_str(&grant).unwrap();
     for (key, want) in [
         ("token_endpoint", "http://localhost:7002/tenant1/token"),
@@ -197,7 +191,6 @@ fn a_discovered_connection_reads_the_challenge_registers_completes_and_refreshes
         assert_eq!(held.get(key).and_then(|v| v.as_str()), Some(want), "{key}");
     }
 
-    // A refresh goes to that token endpoint with that client, never to a configured one.
     let with_refresh = grant.replace(r#""access":"tok""#, r#""access":"tok","refresh":"r1""#);
     let ask = ask_of(
         &binding(DISCOVERED),
@@ -270,7 +263,6 @@ fn without_a_challenge_the_path_then_the_root_metadata_is_read_and_a_metadata_do
         form::query_value(query, "client_id").as_deref(),
         Some("https://client.example/busbar.json")
     );
-    // The resource indicator is the metadata's `resource`, exactly as published (an origin covers its paths).
     assert_eq!(
         form::query_value(query, "resource").as_deref(),
         Some("http://localhost:7001")
@@ -343,7 +335,6 @@ fn a_step_up_joins_the_granted_scope_and_reuses_the_client_registered_with_the_s
         Some("read write")
     );
 
-    // The same prior grant from another server registers anew: a client is never presented to another server.
     let other = Script::new(5_000, "")
         .reply(200, &[], &prm(RESOURCE, "http://localhost:7003", ""))
         .reply(200, &[], &server_metadata("http://localhost:7003", ""))
@@ -362,7 +353,6 @@ fn a_step_up_joins_the_granted_scope_and_reuses_the_client_registered_with_the_s
 
 #[test]
 fn a_registered_or_configured_secret_client_authenticates_as_registered() {
-    // A registration that issues a secret for client_secret_post: the secret rides in the token form.
     let io = Script::new(5_000, "")
         .reply(200, &[], &prm(RESOURCE, AS, ""))
         .reply(
@@ -401,8 +391,6 @@ fn a_registered_or_configured_secret_client_authenticates_as_registered() {
     );
     assert!(io.calls()[3].header("authorization").is_empty());
 
-    // A pre-registered client with the instance credential as its secret, sent with HTTP Basic by default: neither
-    // the secret nor the client id is in the form.
     let config = discovered_with(r#""client_id":"pre-1","issuer":"http://localhost:7002/tenant1""#)
         .replace(
             r#""style":"caller-connection""#,
@@ -458,7 +446,6 @@ fn base64_standard(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(text)
 }
 
-/// The HTTP Basic value form-encodes the id and the secret before joining them (RFC 6749 section 2.3.1).
 #[test]
 fn the_basic_client_authentication_form_encodes_the_id_and_the_secret() {
     let value = crate::discover::basic("a b:c", b"s%e:c").unwrap();
@@ -468,9 +455,6 @@ fn the_basic_client_authentication_form_encodes_the_id_and_the_secret() {
     );
 }
 
-/// Every discovery dial is a public document of the open web: the metadata GETs (no body, JSON asked for), the
-/// registration POST and the code exchange at the discovered token endpoint. A configured connection's token
-/// endpoint is a provider dial.
 #[test]
 fn discovery_dials_the_open_web_and_a_configured_token_endpoint_is_a_provider() {
     let io = registering(Script::new(5_000, ""), "dyn-1").reply(200, &[], OK_TOKEN);
@@ -612,13 +596,9 @@ fn a_discovered_connection_takes_a_secret_only_with_its_client_and_states_its_re
     assert_eq!(configured.endpoints(), vec![RESOURCE]);
 }
 
-/// Review findings H1, M1, M2, M3, L1, L2, L5: a configured client is presented only to its pinned issuer; a client
-/// the server does not hold alone needs RFC 9207 `iss`; a challenge's metadata on another origin is not trusted;
-/// a named metadata document that is missing refuses; a public registration is re-used; a refresh is for the
-/// configured resource only; an issuer with a query is not usable.
 #[test]
 fn discovery_presents_shared_clients_only_where_they_are_safe() {
-    // H1: a pre-registered client needs its issuer pinned, and is never presented to another server.
+    // Pre-registered client requires issuer pin and is never presented to another server.
     let unpinned = discovered_with(r#""client_id":"pre-1""#).replace(
         r#""style":"caller-connection""#,
         r#""style":"caller-connection","credential":{"$secret":1}"#,
@@ -642,7 +622,7 @@ fn discovery_presents_shared_clients_only_where_they_are_safe() {
     let fail = fail_of(run_begin(&io, &pinned, &begin_with(&challenge)));
     assert_eq!((fail.code(), io.posts().len()), (kind::SECURITY_CHECK, 1));
 
-    // M1: a metadata-document client goes only to a server that states `iss`.
+    // Metadata-document client requires RFC 9207 `iss`.
     let config =
         discovered_with(r#""client_id_metadata_document":"https://client.example/busbar.json""#);
     let io = Script::new(5_000, "")
@@ -658,8 +638,7 @@ fn discovery_presents_shared_clients_only_where_they_are_safe() {
         (Status::FAILED, failed::F_UPSTREAM)
     );
 
-    // M2: a challenge naming metadata on another origin is ignored; the well-known locations are read.
-    // M3: the public client registered by the first login is re-used by the second.
+    // Cross-origin challenge metadata is ignored; first public registration is reused.
     let b = binding(DISCOVERED);
     let io = Script::new(5_000, "")
         .reply(200, &[], &prm(RESOURCE, AS, ""))
@@ -692,18 +671,18 @@ fn discovery_presents_shared_clients_only_where_they_are_safe() {
         ]
     );
 
-    // L1: the metadata the challenge names is missing: refused, never taken for a 2025-03-26 server.
+    // Missing challenge-named metadata fails instead of falling back to 2025-03-26 defaults.
     let io = Script::new(5_000, "").reply(404, &[], "");
     let fail = fail_of(run_begin(&io, DISCOVERED, &begin_with(&challenge)));
     assert_eq!((fail.status(), io.posts().len()), (Status::FAILED, 1));
 
-    // L5: an authorization server identifier with a query is not usable.
+    // Issuer with query string is rejected.
     let io =
         Script::new(5_000, "").reply(200, &[], &prm(RESOURCE, "http://localhost:7002/t?x=1", ""));
     let fail = fail_of(run_begin(&io, DISCOVERED, &begin_with(&challenge)));
     assert_eq!((fail.status(), io.posts().len()), (Status::FAILED, 1));
 
-    // L2: a held grant made for another resource is never refreshed.
+    // Grant bound to a different resource is not refreshed.
     let held = format!(
         r#"{{"access":"old","refresh":"r","expires_at":1,"issuer":"{AS}","resource":"http://localhost:7001/other","token_endpoint":"{AS}/token","client_id":"dyn-1","auth":"none","redirect_uri":"{HOST_CALLBACK}"}}"#
     );
@@ -718,7 +697,6 @@ fn discovery_presents_shared_clients_only_where_they_are_safe() {
     assert!(io.posts().is_empty());
 }
 
-/// BEGIN on one instance: its remembered registrations persist from one call to the next.
 fn begin_on<I: Io>(io: &I, b: &Binding, begin: &Reply) -> Result<(String, String), Fail> {
     match block_on(connect::login(
         io,
@@ -732,7 +710,6 @@ fn begin_on<I: Io>(io: &I, b: &Binding, begin: &Reply) -> Result<(String, String
     }
 }
 
-/// COMPLETE on one instance.
 fn complete_on(io: &Script, b: &Binding, query: &str, state: &str) -> Result<(), Fail> {
     block_on(connect::login(
         io,
@@ -742,7 +719,6 @@ fn complete_on(io: &Script, b: &Binding, query: &str, state: &str) -> Result<(),
     .map(|_| ())
 }
 
-/// The protected resource metadata, the server metadata and a public registration of one discovered BEGIN.
 fn registering(io: Script, client_id: &str) -> Script {
     io.reply(200, &[], &prm(RESOURCE, AS, ""))
         .reply(200, &[], &server_metadata(AS, ""))
@@ -757,8 +733,6 @@ fn registrations(io: &Script) -> usize {
         .count()
 }
 
-/// A token endpoint that fails for its own reasons (a 5xx) keeps the public client this instance remembered: the
-/// next login re-uses it rather than registering again.
 #[test]
 fn a_failed_exchange_keeps_the_remembered_client() {
     let b = binding(DISCOVERED);
@@ -783,8 +757,6 @@ fn a_failed_exchange_keeps_the_remembered_client() {
     );
 }
 
-/// Only public registrations are remembered. A registration that issues a secret is not, so the next BEGIN on the
-/// same instance registers again instead of presenting that client without its secret.
 #[test]
 fn a_confidential_registration_is_never_remembered() {
     let b = binding(DISCOVERED);
@@ -834,8 +806,7 @@ fn a_confidential_registration_is_never_remembered() {
     assert_eq!(remembered(), 0);
 }
 
-/// A host whose first `/register` post yields once cooperatively so a second concurrent login can race into
-/// `discover::client` before the first completes.
+// Yields once on the first `/register` POST so a concurrent login can race into `discover::client`.
 struct YieldingRegister<'a> {
     script: &'a Script,
     yielded_once: std::sync::atomic::AtomicBool,
@@ -916,8 +887,6 @@ fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     }
 }
 
-/// Two concurrent cache-miss logins that register with the same server for the same redirect URI coalesce on
-/// the first public registration, sending 1 total registration POST instead of 2.
 #[test]
 fn concurrent_registrations_with_one_server_are_remembered_once() {
     let b = binding(DISCOVERED);
@@ -1072,8 +1041,6 @@ fn begin_fails_when_supported_scopes_exceed_the_sealed_state_limit() {
     );
 }
 
-/// RFC 9110 section 15.5.9 and RFC 6585 section 4: a metadata location that timed out or is rate limited may hold
-/// a document; the login fails rather than reading it as absent (and falling back to the 2025-03-26 defaults).
 #[test]
 fn a_rate_limited_or_timed_out_metadata_answer_fails_the_login() {
     for status in [408, 429] {
@@ -1095,8 +1062,6 @@ fn a_rate_limited_or_timed_out_metadata_answer_fails_the_login() {
     }
 }
 
-/// RFC 9728 section 3.1: the well-known suffix goes between the host and the resource's path and query; only a
-/// terminating slash directly after the host is removed. The root location is still read next.
 #[test]
 fn the_metadata_location_keeps_the_resource_path_its_trailing_slash_and_its_query() {
     const ROOT: &str = "http://localhost:7001/.well-known/oauth-protected-resource";
@@ -1132,9 +1097,6 @@ fn the_metadata_location_keeps_the_resource_path_its_trailing_slash_and_its_quer
     }
 }
 
-/// RFC 9110 section 11.6.1: one WWW-Authenticate value may hold several challenges. The `Bearer` one is found
-/// wherever it stands (its scheme starts the value or follows a comma, never inside a quoted string), and only its
-/// own parameters are read.
 #[test]
 fn the_bearer_challenge_is_found_among_several_and_reads_only_its_own_parameters() {
     use crate::discover::bearer_params;
@@ -1173,9 +1135,6 @@ fn the_bearer_challenge_is_found_among_several_and_reads_only_its_own_parameters
     );
 }
 
-/// A client the server does not hold alone (a Client ID Metadata Document) is re-used from the caller's prior
-/// grant only with a server whose current metadata states RFC 9207 `iss`; otherwise the client is chosen as a fresh
-/// login chooses it, which here refuses (the mix-up defence).
 #[test]
 fn a_prior_grants_shared_client_is_reused_only_where_the_server_still_states_iss() {
     let config =
@@ -1205,8 +1164,6 @@ fn a_prior_grants_shared_client_is_reused_only_where_the_server_still_states_iss
     );
 }
 
-/// RFC 9728 section 3.3: a published resource covers the configured one only on the same scheme, host and port,
-/// and only through whole path segments; one with a query or a fragment covers nothing but itself.
 #[test]
 fn a_published_resource_covers_only_its_own_origin_and_whole_path_segments() {
     use crate::discover::covers;
@@ -1233,7 +1190,6 @@ fn a_published_resource_covers_only_its_own_origin_and_whole_path_segments() {
     ));
 }
 
-/// BEGIN records for the redirect URI `redirect`.
 fn begin_at(redirect: &str) -> Reply {
     login_records(&[
         (atag::L_CONNECT, "docs"),
@@ -1243,8 +1199,6 @@ fn begin_at(redirect: &str) -> Reply {
     ])
 }
 
-/// A remembered public client is re-used only for the same issuer, token endpoint and redirect URI, and forgetting
-/// one client of one issuer leaves every other.
 #[test]
 fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
     let b = binding(DISCOVERED);
@@ -1271,7 +1225,6 @@ fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
         );
     }
     assert_eq!(conn.registered.lock().unwrap().remembered.len(), 3);
-    // The first key again: re-used.
     let io = Script::new(5_000, "")
         .reply(200, &[], &prm(RESOURCE, AS, ""))
         .reply(200, &[], &server_metadata(AS, ""))
@@ -1282,7 +1235,6 @@ fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
         form::query_value(query_of(&url), "client_id").as_deref(),
         Some("dyn-1")
     );
-    // Forgetting is by issuer, token endpoint and client id together.
     let token_endpoint = format!("{AS}/token");
     crate::discover::forget(conn, "http://localhost:7003", &token_endpoint, "dyn-2");
     crate::discover::forget(conn, AS, &token_endpoint, "dyn-x");
@@ -1292,10 +1244,8 @@ fn a_remembered_client_is_keyed_by_server_token_endpoint_and_redirect_uri() {
     assert_eq!(conn.registered.lock().unwrap().remembered.len(), 2);
 }
 
-/// One instance remembers at most 32 registrations; the oldest is forgotten first.
 #[test]
 fn the_oldest_remembered_client_is_forgotten_first() {
-    /// One BEGIN on `b` for `redirect`, registering `client_id` when one is given: (registrations, client used).
     fn begin(b: &Binding, redirect: &str, client_id: Option<&str>) -> (usize, String) {
         let mut io = Script::new(5_000, "")
             .reply(200, &[], &prm(RESOURCE, AS, ""))
@@ -1343,8 +1293,6 @@ fn the_oldest_remembered_client_is_forgotten_first() {
     );
 }
 
-/// Only a token endpoint refusing the client itself (invalid_client, HTTP 401) forgets a remembered public client;
-/// an endpoint that was not reached keeps it. The COMPLETE refusal itself is unchanged.
 #[test]
 fn a_client_the_token_endpoint_refuses_is_forgotten_and_an_unreached_one_kept() {
     for (refusal, forgotten) in [
@@ -1475,18 +1423,13 @@ fn a_changed_discovery_issuer_pin_applies_to_stored_grants() {
     assert_eq!(io.posts().len(), 4);
 }
 
-/// The scope a discovered login asks for: core's L_SCOPE over the challenge's; the challenge's joined with the
-/// prior grant's, each once; configured `scopes` over the metadata's `scopes_supported`. A protected resource that
-/// names several authorization servers is served by the first.
 #[test]
 fn the_discovered_scope_follows_its_precedence_and_the_first_authorization_server_is_used() {
-    /// A challenge naming the resource's metadata and `scope`.
     fn challenge(scope: &str) -> String {
         format!(
             r#"Bearer resource_metadata="http://localhost:7001/.well-known/oauth-protected-resource/api", scope="{scope}""#
         )
     }
-    /// The scope one BEGIN asks for, and the authorization server metadata location it read first.
     fn scope_of(config: &str, prm_body: &str, records: &[(u16, &str)]) -> (Option<String>, String) {
         let io = Script::new(5_000, "")
             .reply(200, &[], prm_body)
@@ -1541,9 +1484,6 @@ fn the_discovered_scope_follows_its_precedence_and_the_first_authorization_serve
     );
 }
 
-/// A prior grant's client with a secret (a formerly configured confidential client, its `client_id` since removed
-/// from the config) is shared too: without RFC 9207 `iss` it is not re-used, and the login registers a client of
-/// its own; with `iss` it is re-used.
 #[test]
 fn a_prior_grants_confidential_client_is_reused_only_where_the_server_states_iss() {
     let prior = format!(

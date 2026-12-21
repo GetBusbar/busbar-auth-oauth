@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `application/x-www-form-urlencoded` bodies (RFC 6749 §3.2, appendix B) and URL query strings. Every byte
-//! outside the RFC 3986 unreserved set is percent-encoded (a space as `%20`), so a value can never end a pair or
-//! start another. The body is built in a zeroized buffer: it carries client secrets, assertions, subject and
-//! refresh tokens and PKCE verifiers.
+//! `application/x-www-form-urlencoded` bodies (RFC 6749 §3.2, appendix B) and query strings built directly in
+//! zeroized memory so secrets are never copied into ordinary heap strings.
 
 use busbar_plugin_sdk::secure::SecureVec;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
-/// Everything but RFC 3986 `unreserved` (ALPHA / DIGIT / `-` / `.` / `_` / `~`) is encoded.
+// Encode everything outside RFC 3986 `unreserved` (ALPHA / DIGIT / `-` / `.` / `_` / `~`).
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
 
-/// A form body or query string under construction, `name=value` pairs joined by `&`.
 pub(crate) struct Form {
     out: SecureVec,
 }
@@ -28,7 +25,6 @@ impl Form {
         }
     }
 
-    /// One pair. `value` may be secret; it is encoded straight into the zeroized buffer.
     pub(crate) fn pair(mut self, name: &str, value: &str) -> Self {
         if !self.out.is_empty() {
             self.out.push(b'&').expect("form allocation");
@@ -39,7 +35,6 @@ impl Form {
         self
     }
 
-    /// One pair when `value` is present.
     pub(crate) fn pair_opt(self, name: &str, value: Option<&str>) -> Self {
         match value {
             Some(v) => self.pair(name, v),
@@ -51,20 +46,18 @@ impl Form {
         &self.out
     }
 
-    /// The pairs as text (a query string; every byte is ASCII by construction).
     pub(crate) fn into_query(self) -> String {
         String::from_utf8_lossy(&self.out).into_owned()
     }
 }
 
-/// Appends the encoded `text` to `out` without an intermediate `String` (a secret is never copied out).
+// Stream encoded pieces directly into guarded memory to avoid intermediate heap copies of secrets.
 fn extend(out: &mut SecureVec, text: &str) {
     for piece in utf8_percent_encode(text, COMPONENT) {
         out.extend_from_slice(piece.as_bytes());
     }
 }
 
-/// The encoded value of the first matching form field, even when the value is unreadable.
 pub(crate) fn query_field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     let query = query.strip_prefix('?').unwrap_or(query);
     query.split('&').find_map(|pair| {
@@ -73,21 +66,15 @@ pub(crate) fn query_field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// Text of the first matching form field.
 #[cfg(test)]
 pub(crate) fn query_value(query: &str, name: &str) -> Option<String> {
     query_secret(query, name).map(|value| crate::io::credential_text(&value).to_owned())
 }
 
-/// A callback value that may carry an authorization code, guarded from its first decoded byte.
 pub(crate) fn query_secret(query: &str, name: &str) -> Option<SecureVec> {
     decode(query_field(query, name)?)
 }
 
-/// The optional non-empty `iss` of an authorization response.
-///
-/// # Errors
-/// The issuer occurs more than once, or its value is empty or invalid form-encoded UTF-8.
 pub(crate) fn query_issuer(query: &str) -> Result<Option<SecureVec>, &'static str> {
     let query = query.strip_prefix('?').unwrap_or(query);
     let mut value = None;
@@ -118,9 +105,7 @@ pub(crate) fn decode(text: &str) -> Option<SecureVec> {
     Some(decoded)
 }
 
-/// Check an authorization endpoint's own query, configured or discovered: no login parameter repeated,
-/// `response_mode` only `query` (COMPLETE reads a query callback), and one non-blank fixed `scope` only when
-/// `scope_allowed`.
+// Reject colliding login params and non-query response_mode (COMPLETE only reads query callbacks).
 pub(crate) fn authorization_query(query: &str, scope_allowed: bool) -> Result<(), &'static str> {
     let mut scope_seen = !scope_allowed;
     let mut response_mode_seen = false;
@@ -151,7 +136,6 @@ pub(crate) fn authorization_query(query: &str, scope_allowed: bool) -> Result<()
     Ok(())
 }
 
-/// Append the generated OAuth query to an endpoint, refusing existing names that the login also sends.
 pub(crate) fn with_query(base: &str, query: &str) -> Option<String> {
     let sep = if let Some((_, existing)) = base.split_once('?') {
         // Generated parameter names are unreserved ASCII. Only existing names need form decoding.
@@ -180,8 +164,6 @@ pub(crate) fn with_query(base: &str, query: &str) -> Option<String> {
     Some(url)
 }
 
-/// Appends `text` form-encoded (every byte outside the unreserved set percent-encoded) to `out`, a guarded buffer:
-/// a secret is never copied out.
 pub(crate) fn encode_into(out: &mut SecureVec, text: &str) {
     extend(out, text);
 }

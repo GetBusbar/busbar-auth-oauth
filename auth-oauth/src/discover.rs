@@ -1,30 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A discovered connection's authorization server (the protected-resource authorization profile: RFC 9728, RFC 8414, RFC 7591, RFC 8707), found at each BEGIN.
-//!
-//! 1. **Protected resource metadata** (RFC 9728): the `resource_metadata` URL of the member's `Bearer` challenge
-//!    (L_CHALLENGE) when it states one; else the well-known URI inserted into the configured `resource`
-//!    (`/.well-known/oauth-protected-resource<path>`), then at its root. The document's `resource` must be the
-//!    configured resource or an origin-and-path prefix of it, and it is sent unchanged as the resource indicator
-//!    (RFC 8707). Its first `authorization_servers` entry is the authorization server.
-//!    A resource that publishes no metadata is a revision 2025-03-26 server: its origin is the authorization server.
-//! 2. **Authorization server metadata** (RFC 8414 and OpenID Connect Discovery), in the order the revision names:
-//!    `/.well-known/oauth-authorization-server<path>`, `/.well-known/openid-configuration<path>`, then
-//!    `<path>/.well-known/openid-configuration` (the first two alone for an issuer with no path). The document's
-//!    `issuer` must equal the issuer it was fetched for, exactly (RFC 8414 section 3.3), and it must state PKCE
-//!    `S256` in `code_challenge_methods_supported`. Only a revision 2025-03-26 server that publishes none is given
-//!    the default endpoints `/authorize`, `/token` and `/register` at its origin.
-//! 3. **The client**: the configured `client_id` (with the instance's credential when it is a confidential client);
-//!    else the client the caller's prior grant registered with this same authorization server; else the configured
-//!    Client ID Metadata Document URL when the server states `client_id_metadata_document_supported`; else a
-//!    dynamic registration (RFC 7591) at its `registration_endpoint`. None of these refuses the login.
-//! 4. **The scope**: core's L_SCOPE; else the challenge's `scope`, joined with the prior grant's scope on a step-up
-//!    (SEP-2350); else the configured `scopes`; else the metadata's `scopes_supported`; else none is sent.
-//!
-//! Every URL dialled is an `http(s)` URL with no user information, plaintext only toward loopback, and every dial
-//! is a public document of the open web (core's guard judges it; an instance's `private_reach` is the only lift).
-//! Nothing here is logged; a refusal names what failed, never a URL or a value.
+//! Dynamic OAuth authorization-server discovery (RFC 9728, RFC 8414, OpenID Connect Discovery, RFC 7591, RFC 8707).
+//! All fetched URLs use `egress::OPEN_WEB`; refusals never echo URLs or secret values.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -43,17 +21,13 @@ use crate::config::{self, ClientAuth, Connection};
 use crate::connect::Found as Held;
 use crate::io::{credential_text, scrub_stack, Io, TokenCall};
 
-/// How the found client authenticates at the token endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TokenAuth {
-    /// A public client: `client_id` in the form body, no secret.
     None,
-    /// A confidential client (RFC 6749 section 2.3.1).
     Secret(ClientAuth),
 }
 
 impl TokenAuth {
-    /// The RFC 7591 `token_endpoint_auth_method` word.
     pub(crate) const fn word(self) -> &'static str {
         match self {
             TokenAuth::None => "none",
@@ -69,62 +43,44 @@ impl TokenAuth {
     }
 }
 
-/// The client a login presents to the authorization server.
 pub(crate) struct Client {
     pub id: String,
-    /// Present exactly when `auth` is a secret method.
     pub secret: Option<SecureVec>,
     pub auth: TokenAuth,
 }
 
-/// What one BEGIN found.
 pub(crate) struct Found {
-    /// The authorization server's issuer identifier, as its metadata states it (the origin of a revision
-    /// 2025-03-26 server that publishes none).
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    /// The resource indicator: the protected resource metadata's `resource`, or the configured resource.
     pub resource: String,
     pub client: Client,
     pub scope: Option<String>,
-    /// The server states `authorization_response_iss_parameter_supported` (RFC 9207): COMPLETE requires `iss`.
     pub iss_required: bool,
 }
 
-/// What BEGIN hands discovery.
 pub(crate) struct Ask<'a> {
     pub redirect_uri: &'a str,
-    /// Core's L_SCOPE, when it states one.
     pub scope: Option<&'a str>,
-    /// The member's `Bearer` challenge (L_CHALLENGE).
     pub challenge: Option<&'a str>,
-    /// The scope of the caller's stored grant (L_PRIOR_GRANT).
     pub prior_scope: Option<&'a str>,
-    /// The server and client the caller's stored grant came from (L_PRIOR_GRANT), when it was discovered.
     pub prior_found: Option<&'a Held>,
 }
 
-/// The request headers of a metadata GET: a JSON answer asked for, unencoded (it has no body, so no content type).
 const JSON_HEADERS: &[(&str, &[u8])] = &[
     ("accept", b"application/json"),
     ("accept-encoding", b"identity"),
 ];
-/// The request headers of a registration POST (RFC 7591 section 3.1): a JSON body, a JSON answer asked for,
-/// unencoded.
 const REGISTER_HEADERS: &[(&str, &[u8])] = &[
     ("content-type", b"application/json"),
     ("accept", b"application/json"),
     ("accept-encoding", b"identity"),
 ];
-/// The client name a dynamic registration states.
 const CLIENT_NAME: &str = "Busbar";
-/// The well-known suffixes (RFC 9728 section 3, RFC 8414 section 3, OpenID Connect Discovery section 4).
 const PRM: &str = "/.well-known/oauth-protected-resource";
 const OAUTH_AS: &str = "/.well-known/oauth-authorization-server";
 const OPENID: &str = "/.well-known/openid-configuration";
 
-/// RFC 9728 section 2, the members read.
 #[derive(Deserialize)]
 struct ResourceMetadata {
     #[serde(default)]
@@ -135,7 +91,6 @@ struct ResourceMetadata {
     scopes_supported: Option<Vec<String>>,
 }
 
-/// RFC 8414 section 2, the members read.
 #[derive(Deserialize, Default)]
 struct ServerMetadata {
     #[serde(default)]
@@ -156,7 +111,6 @@ struct ServerMetadata {
     authorization_response_iss_parameter_supported: Option<bool>,
 }
 
-/// RFC 7591 section 2, the request.
 #[derive(Serialize)]
 struct Registration<'a> {
     client_name: &'a str,
@@ -167,8 +121,6 @@ struct Registration<'a> {
     application_type: &'a str,
 }
 
-/// RFC 7591 section 3.2.1, the members read, borrowed from a guarded arena (the secret is guarded from its first
-/// decoded byte).
 #[derive(Deserialize)]
 struct Registered<'a> {
     #[serde(borrow)]
@@ -187,25 +139,20 @@ fn security(what: &'static str) -> Fail {
     Deny::SecurityCheck.because(what)
 }
 
-/// Whether `url` may be dialled or sent to a browser: http(s), an authority, no user information, no fragment,
-/// plaintext only toward loopback.
 pub(crate) fn usable(url: &str) -> bool {
     config::oauth_endpoint(url).is_ok() && !config::plaintext_off_loopback(url)
 }
 
-/// The origin of `url` as a URL prefix (`scheme://host[:port]`, the scheme's default port left out).
 fn origin(url: &Url) -> Option<String> {
     let origin = url.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
-/// `url`'s path without its trailing `/` (empty for the root).
 fn path_of(url: &Url) -> &str {
     url.path().trim_end_matches('/')
 }
 
-/// Whether `published` (a protected resource metadata `resource`) names `configured` or an origin-and-path prefix
-/// of it: same scheme, host and port, and a path that is the configured path or one of its segment prefixes.
+// RFC 9728 §3.3: `published` covers `configured` if equal or same-origin whole-segment path prefix.
 pub(crate) fn covers(published: &str, configured: &str) -> bool {
     if published == configured {
         return true;
@@ -227,11 +174,7 @@ pub(crate) fn covers(published: &str, configured: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The `Bearer` challenge's auth-params (RFC 9110 section 11.2: `name = token | quoted-string`, comma separated),
-/// names lower case; `None` when the value holds no `Bearer` challenge. A value may hold several challenges
-/// (RFC 9110 section 11.6.1): the `Bearer` one is found wherever its scheme stands (at the start or after a comma,
-/// never inside a quoted string), and its parameters end where the next challenge's scheme begins. A malformed
-/// tail ends the walk.
+// Parse RFC 9110 §11.2 / §11.6.1 `Bearer` auth-params from a possibly multi-challenge header value.
 pub(crate) fn bearer_params(challenge: &str) -> Option<Vec<(String, String)>> {
     let space = |c: char| c.is_ascii_whitespace();
     let mut rest = challenge;
@@ -244,7 +187,6 @@ pub(crate) fn bearer_params(challenge: &str) -> Option<Vec<(String, String)>> {
         }
         let name = &rest[..end];
         let Some(value) = rest[end..].trim_start_matches(space).strip_prefix('=') else {
-            // An auth-scheme: a challenge begins, and the one before it ends.
             if bearer.is_some() {
                 break;
             }
@@ -252,7 +194,7 @@ pub(crate) fn bearer_params(challenge: &str) -> Option<Vec<(String, String)>> {
                 bearer = Some(Vec::new());
             }
             rest = &rest[end..];
-            // A token68 credential after the scheme is no auth-param.
+            // Skip standalone token68 credential immediately after scheme.
             let next = rest.trim_start_matches(space);
             if !next.starts_with(',') {
                 if let Some(len) = token68_len(next) {
@@ -281,7 +223,6 @@ pub(crate) fn bearer_params(challenge: &str) -> Option<Vec<(String, String)>> {
     bearer
 }
 
-/// An RFC 9110 section 5.6.2 `tchar`: a character of a token (an auth-scheme or an auth-param name).
 fn is_tchar(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -303,8 +244,6 @@ fn is_tchar(c: char) -> bool {
         )
 }
 
-/// The length of the RFC 9110 section 11.2 `token68` that `text` starts with, when one stands there alone (the
-/// value ends, or a comma follows it).
 fn token68_len(text: &str) -> Option<usize> {
     let body = text
         .find(|c: char| {
@@ -319,8 +258,6 @@ fn token68_len(text: &str) -> Option<usize> {
     (tail.is_empty() || tail.starts_with(',')).then_some(padded)
 }
 
-/// One quoted-string's text after its opening quote (RFC 9110 section 5.6.4: `\` escapes the next octet), and
-/// what follows its closing quote; `None` when it is not closed or is not UTF-8.
 fn quoted_string(quoted: &str) -> Option<(String, &str)> {
     let bytes = quoted.as_bytes();
     let mut text = Vec::new();
@@ -341,7 +278,6 @@ fn quoted_string(quoted: &str) -> Option<(String, &str)> {
     None
 }
 
-/// The first value of `name` among `params`.
 fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
     params
         .iter()
@@ -349,8 +285,7 @@ fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// One metadata GET. `Ok(None)`: the server answered 4xx (no document here; the next candidate is tried). A 408
-/// or 429 is transient (the document may be there): it fails the login rather than reading as absent.
+// 4xx (except transient 408/429) maps to Ok(None) so callers try the next well-known candidate.
 async fn get<I: Io, T: for<'de> Deserialize<'de>>(
     io: &I,
     url: &str,
@@ -374,15 +309,12 @@ async fn get<I: Io, T: for<'de> Deserialize<'de>>(
             .map_err(|_| {
                 upstream("a metadata document is not the JSON object its specification defines")
             }),
-        // A 408 or 429 is transient (the document may be there): a failure, as a 5xx is, never "no document".
         400..=499 if !matches!(reply.status, 408 | 429) => Ok(None),
         _ => Err(upstream("a metadata document could not be fetched")),
     }
 }
 
-/// The protected resource metadata locations for `resource` when no challenge names one (RFC 9728 section 3.1):
-/// path-inserted first, then the root. The suffix goes between the host and the resource's path and query, and only
-/// a terminating slash directly after the host is removed: the path keeps its own trailing slash.
+// RFC 9728 §3.1: path-inserted well-known URL first, then root; preserve trailing slash on non-root paths.
 fn resource_metadata_urls(resource: &Url) -> Vec<String> {
     let Some(origin) = origin(resource) else {
         return Vec::new();
@@ -403,7 +335,7 @@ fn resource_metadata_urls(resource: &Url) -> Vec<String> {
     urls
 }
 
-/// The authorization server metadata locations for `issuer`, in the revision's order.
+// RFC 8414 §3 and OpenID Connect Discovery §4 metadata probe order.
 fn server_metadata_urls(issuer: &Url) -> Vec<String> {
     let Some(origin) = origin(issuer) else {
         return Vec::new();
@@ -420,9 +352,7 @@ fn server_metadata_urls(issuer: &Url) -> Vec<String> {
     }
 }
 
-/// Every non-blank scope of `lists`, de-duplicated in first-seen order, space joined; `None` when there is none.
 fn join_scopes<'a>(lists: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    // The server's list may be long (up to the response cap): membership is a set lookup, not a scan.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut joined: Vec<&str> = Vec::new();
     for list in lists {
@@ -435,7 +365,7 @@ fn join_scopes<'a>(lists: impl IntoIterator<Item = &'a str>) -> Option<String> {
     (!joined.is_empty()).then(|| joined.join(" "))
 }
 
-/// Find the authorization server of `conn`'s resource and the client to present to it (the module docs).
+// Discover the authorization server (RFC 9728 / RFC 8414) and client (RFC 7591) for `conn.resource`.
 pub(crate) async fn discover<I: Io>(
     io: &I,
     conn: &Connection,
@@ -445,10 +375,7 @@ pub(crate) async fn discover<I: Io>(
         Url::parse(&conn.resource).map_err(|_| upstream("the configured resource is not a URL"))?;
     let params = ask.challenge.and_then(bearer_params).unwrap_or_default();
 
-    // 1. Protected resource metadata. A challenge's `resource_metadata` is read only on the configured resource's
-    // own origin (a document elsewhere would vouch for the resource on its own say-so); any other is ignored and
-    // the well-known locations are read. A named document that is not there refuses the login: it is never
-    // taken for a revision 2025-03-26 server.
+    // Trust challenge `resource_metadata` only on the configured resource's origin; fail if named but missing.
     let named = param(&params, "resource_metadata").filter(|url| {
         Url::parse(url)
             .ok()
@@ -494,7 +421,7 @@ pub(crate) async fn discover<I: Io>(
                 })?;
             (issuer, published, prm.scopes_supported, false)
         }
-        // A revision 2025-03-26 server: no protected resource metadata; its origin is the authorization server.
+        // Revision 2025-03-26 fallback: resource origin acts as authorization server when no PRM is published.
         None => {
             let origin = origin(&resource_url)
                 .ok_or_else(|| upstream("the configured resource has no origin"))?;
@@ -502,14 +429,12 @@ pub(crate) async fn discover<I: Io>(
         }
     };
 
-    // A pinned issuer (the configured `issuer`): a login that finds any other server is a security check.
     if !conn.allows_issuer(&issuer) {
         return Err(security(
             "the resource names an authorization server other than the configured issuer",
         ));
     }
 
-    // 2. Authorization server metadata.
     let issuer_url =
         Url::parse(&issuer).map_err(|_| upstream("the authorization server is not a URL"))?;
     let mut metadata = None;
@@ -563,7 +488,6 @@ pub(crate) async fn discover<I: Io>(
         &metadata.token_endpoint,
         "the authorization server states no usable token_endpoint",
     )?;
-    // The configured form's query rules, before any registration: COMPLETE reads only a query callback.
     if let Some((_, query)) = authorization_endpoint.split_once('?') {
         crate::form::authorization_query(query, true).map_err(|_| {
             upstream(
@@ -572,8 +496,7 @@ pub(crate) async fn discover<I: Io>(
         })?;
     }
 
-    // 3. The scope: resolve and validate against any query-fixed authorization_endpoint scope BEFORE client
-    // selection / dynamic registration so an incompatible request never performs a wasted registration POST.
+    // Validate scope compatibility before dynamic registration so mismatches never perform a wasted POST.
     let scope = match ask.scope.filter(|s| !s.trim().is_empty()) {
         Some(scope) => Some(scope.to_owned()),
         None => match param(&params, "scope").filter(|s| !s.trim().is_empty()) {
@@ -596,7 +519,6 @@ pub(crate) async fn discover<I: Io>(
         }
     }
 
-    // 4. The client.
     let client = client(io, conn, ask, &issuer, &token_endpoint, &metadata).await?;
 
     Ok(Found {
@@ -624,7 +546,6 @@ impl RegistrationId {
     }
 }
 
-/// A public client this instance registered with one authorization server (RFC 7591), re-used by later logins.
 pub(crate) struct Remembered {
     id: RegistrationId,
     redirect_uri: String,
@@ -703,21 +624,14 @@ impl Drop for InFlightGuard<'_> {
 #[derive(Default)]
 pub(crate) struct Registrations {
     pub(crate) remembered: Vec<Remembered>,
-    /// Refused clients (any kind): a retained grant or the metadata document may still name one.
     rejected: Vec<RegistrationId>,
-    /// In-flight registrations keyed by `(issuer, token_endpoint, redirect_uri)` to coalesce concurrent cache misses.
+    // Coalesces concurrent registration cache misses per (issuer, token_endpoint, redirect_uri).
     in_flight: Vec<(RegistrationKey, Arc<Mutex<InFlightState>>)>,
 }
 
-/// The most registrations one instance remembers; the oldest is forgotten first.
 const REMEMBERED_MAX: usize = 32;
 
-/// The client a login presents (step 3 of the module docs).
-///
-/// A client that is not this server's alone (the configured one, a Client ID Metadata Document) is presented only
-/// to a server that states RFC 9207 `iss` in its authorization responses, which COMPLETE then requires: another
-/// server that relays the browser to this one with this login cannot have its code exchanged here (the mix-up
-/// attack). A configured client is presented only to the pinned issuer, which [`discover`] has already checked.
+// Require RFC 9207 `iss` for shared/metadata-document clients to prevent authorization-server mix-up attacks.
 async fn client<I: Io>(
     io: &I,
     conn: &Connection,
@@ -756,10 +670,7 @@ async fn client<I: Io>(
             },
         });
     }
-    // The client the caller's prior grant registered with this same authorization server (SEP-2352: a client is
-    // never presented to another one). A client the server may not hold alone (a Client ID Metadata Document: the
-    // configured one, or any client id that is an https URL; or a client with a secret) is re-used only while the
-    // server's current metadata states `iss`; otherwise the client is chosen as a fresh login chooses it.
+    // Reuse a prior grant's client only on the same server/callback; shared or confidential clients still require `iss`.
     if let Some(found) = ask.prior_found {
         let metadata_document = conn.client_id_metadata_document.as_deref()
             == Some(found.client_id.as_str())
@@ -767,12 +678,8 @@ async fn client<I: Io>(
                 .client_id
                 .get(..8)
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
-        let shared_client = metadata_document
-            // A confidential client: this instance remembers only public registrations, so one with a secret may
-            // be a formerly configured client the server does not hold alone.
-            || found.auth != TokenAuth::None
-            || found.client_secret.is_some();
-        // A registration names one callback: a grant registered for another (or not recording it) registers anew.
+        let shared_client =
+            metadata_document || found.auth != TokenAuth::None || found.client_secret.is_some();
         let same_callback =
             metadata_document || found.redirect_uri.as_deref() == Some(ask.redirect_uri);
         if found.issuer == issuer
@@ -790,7 +697,6 @@ async fn client<I: Io>(
     }
     if metadata.client_id_metadata_document_supported == Some(true) {
         if let Some(url) = &conn.client_id_metadata_document {
-            // A metadata-document client the token endpoint refused falls through to registration.
             if !rejected(conn, issuer, token_endpoint, url) {
                 return shared(Client {
                     id: url.clone(),
@@ -811,8 +717,6 @@ async fn client<I: Io>(
         Register(Arc<Mutex<InFlightState>>),
     }
     loop {
-        // A public client this instance already registered with this server, for this redirect URI, or an
-        // in-flight registration for the same `(issuer, token_endpoint, redirect_uri)` key.
         let action = conn.registered.lock().ok().map(|mut held| {
             if let Some(id) = held
                 .remembered
@@ -904,10 +808,7 @@ async fn client<I: Io>(
     }
 }
 
-/// Remember a public registration, at most one per (issuer, token endpoint, redirect URI). The lookup and the
-/// registration are not one critical section (the registration is a FETCH), so another login may have remembered
-/// a client for the same key meanwhile: that earlier one is kept (later logins already re-use it) and this one is
-/// not added. The oldest entry is forgotten first beyond [`REMEMBERED_MAX`].
+// Keep first-registered public client per (issuer, token_endpoint, redirect_uri); evict oldest beyond cap.
 fn remember(held: &mut Vec<Remembered>, entry: Remembered) {
     if held.iter().any(|r| {
         r.id.issuer == entry.id.issuer
@@ -922,7 +823,6 @@ fn remember(held: &mut Vec<Remembered>, entry: Remembered) {
     held.push(entry);
 }
 
-/// A pre-registered confidential client's secret, read by its handle: non-empty text, never echoed.
 pub(crate) async fn client_secret<I: Io>(
     io: &I,
     handle: busbar_plugin_sdk::need::SecretHandle,
@@ -936,9 +836,7 @@ pub(crate) async fn client_secret<I: Io>(
     Ok(secret)
 }
 
-/// A dynamic client registration (RFC 7591). The method asked for is the first of `none`,
-/// `client_secret_basic` and `client_secret_post` the server supports (RFC 8414's default when it states none is
-/// `client_secret_basic`); the server's answer decides.
+// RFC 7591 dynamic registration; default auth method when omitted from RFC 8414 metadata is `client_secret_basic`.
 async fn register<I: Io>(
     io: &I,
     conn: &Connection,
@@ -987,12 +885,10 @@ async fn register<I: Io>(
         ));
     }
     let client = registered(&reply.body, asked);
-    // The decode has returned: its dead frames held lanes of the client secret.
     scrub_stack();
     client
 }
 
-/// The registered client a registration response states.
 fn registered(body: &[u8], asked: &str) -> Result<Client, Fail> {
     let mut arena = SecureVec::zeroed(body.len());
     let answer: Registered<'_> = sonic_rs::from_slice_borrowed(body, &mut arena).map_err(|_| {
@@ -1007,7 +903,6 @@ fn registered(body: &[u8], asked: &str) -> Result<Client, Fail> {
         .client_secret
         .filter(|secret| !secret.is_empty())
         .map(|secret| SecureVec::from(secret.as_bytes()));
-    // A response that states no method was registered as asked; one that issued no secret either is a public client.
     let method = answer
         .token_endpoint_auth_method
         .unwrap_or(if secret.is_none() { "none" } else { asked });
@@ -1022,7 +917,6 @@ fn registered(body: &[u8], asked: &str) -> Result<Client, Fail> {
         )),
         _ => Ok(Client {
             id: answer.client_id.to_owned(),
-            // A public client keeps no secret, whatever the response carried.
             secret: if auth == TokenAuth::None {
                 None
             } else {
@@ -1033,8 +927,7 @@ fn registered(body: &[u8], asked: &str) -> Result<Client, Fail> {
     }
 }
 
-/// The `authorization` value of HTTP Basic client authentication (RFC 6749 section 2.3.1: the client id and
-/// secret each form-encoded, joined by `:` and base64-encoded), guarded.
+// RFC 6749 §2.3.1: form-encode client_id and client_secret before joining with `:` and base64-encoding.
 pub(crate) fn basic(id: &str, secret: &[u8]) -> Result<SecureVec, Fail> {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
@@ -1055,7 +948,6 @@ pub(crate) fn basic(id: &str, secret: &[u8]) -> Result<SecureVec, Fail> {
     }
 }
 
-/// Whether the token endpoint has refused this client (any kind) since this instance last registered it.
 fn rejected(conn: &Connection, issuer: &str, token_endpoint: &str, client_id: &str) -> bool {
     conn.registered.lock().is_ok_and(|held| {
         held.rejected
@@ -1064,7 +956,6 @@ fn rejected(conn: &Connection, issuer: &str, token_endpoint: &str, client_id: &s
     })
 }
 
-/// Stop re-using a refused client (public, confidential or metadata document), even when a prior grant names it.
 pub(crate) fn forget(conn: &Connection, issuer: &str, token_endpoint: &str, client_id: &str) {
     if let Ok(mut held) = conn.registered.lock() {
         held.remembered

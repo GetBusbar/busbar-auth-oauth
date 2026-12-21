@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! JSON Web Keys (RFC 7517), compact JWS (RFC 7515) and the JWK thumbprint (RFC 7638): pure data, no I/O. The
-//! verifier reads two kinds of key: the authorization server's key set (fetched in `open` and `refresh`, decoded
-//! once per fetch) and the public key a DPoP proof carries in its header (RFC 9449 section 4.2). Both become the
-//! host's [`Key`] form; the host verifies every signature (`HostExt::verify`), the plugin holds no primitive.
-//!
-//! Only asymmetric algorithms exist here (RFC 9068 section 4, RFC 9449 section 4.3 (5)): `none` and the HMAC family
-//! are not algorithms a key of this module fits.
+//! JWK (RFC 7517), compact JWS (RFC 7515), and JWK thumbprint (RFC 7638) decoding.
+//! Asymmetric algorithms only (RFC 9068 §4, RFC 9449 §4.3); `none` and `HS*` are rejected.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
@@ -19,15 +14,11 @@ use sonic_rs::{
     BorrowedRaw, JsonContainerTrait, JsonNumberTrait, JsonType, JsonValueTrait, Number, Value,
 };
 
-/// The byte width of the 2048-bit RSA minimum (RFC 7518 sections 3.3 and 3.5).
+// RFC 7518 §3.3 / §3.5 2048-bit RSA floor and host verifier 8192-bit ceiling.
 const RSA_MIN_MODULUS_BYTES: usize = 256;
-
-/// The 8192-bit verifier limit of `busbar-crypto-backend/src/sig.rs` (`rsa::params`) at host 03078d64.
 const RSA_MAX_SIGNING_MODULUS_BYTES: usize = 1024;
-/// Small JOSE objects can check names in place with a bounded number of comparisons.
 const MAX_LINEAR_MEMBERS: usize = 16;
 
-/// A JWS `alg` this module verifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alg {
     Rs256,
@@ -42,7 +33,6 @@ pub(crate) enum Alg {
 }
 
 impl Alg {
-    /// The algorithm a JOSE header's `alg` names, `None` for any other (`none` and `HS*` included).
     pub(crate) fn from_name(name: &str) -> Option<Alg> {
         Some(match name {
             "RS256" => Alg::Rs256,
@@ -58,7 +48,6 @@ impl Alg {
         })
     }
 
-    /// The host's verify algorithm.
     pub(crate) const fn sig(self) -> Sig {
         match self {
             Alg::Rs256 => Sig::Rs256,
@@ -73,8 +62,7 @@ impl Alg {
         }
     }
 
-    /// The exact signature length the algorithm defines, where it defines one (RFC 7518 section 3.4: ES256 is 64
-    /// bytes, ES384 96; RFC 8037 section 3.1: Ed25519 64).
+    // Fixed signature widths per RFC 7518 §3.4 (ES256/ES384) and RFC 8037 §3.1 (Ed25519).
     const fn signature_len(self) -> Option<usize> {
         match self {
             Alg::Es256 | Alg::EdDsa => Some(64),
@@ -84,21 +72,16 @@ impl Alg {
     }
 }
 
-/// The verify-ready public key material of one JWK.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Material {
-    /// RSA modulus and public exponent, big-endian.
     Rsa { n: Vec<u8>, e: Vec<u8> },
-    /// A P-256 point, uncompressed SEC1 (`0x04 || X || Y`).
+    // Uncompressed SEC1 EC points (`0x04 || X || Y`).
     P256(Vec<u8>),
-    /// A P-384 point, uncompressed SEC1.
     P384(Vec<u8>),
-    /// An Ed25519 public key (RFC 8037 `OKP`, 32 bytes).
     Ed25519(Vec<u8>),
 }
 
 impl Material {
-    /// The key in the host's form.
     pub(crate) fn key(&self) -> Key<'_> {
         match self {
             Material::Rsa { n, e } => Key::Rsa { n, e },
@@ -107,7 +90,6 @@ impl Material {
         }
     }
 
-    /// Whether `alg` is an algorithm this key verifies.
     pub(crate) fn fits(&self, alg: Alg) -> bool {
         match self {
             Material::Rsa { .. } => matches!(
@@ -121,7 +103,6 @@ impl Material {
     }
 }
 
-/// Whether `text` is base64url without padding, the alphabet every JWK key member uses.
 fn is_b64url(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -129,8 +110,6 @@ fn is_b64url(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Work a verify spends on JSON DOMs (a `Jws::parse` builds two, a uniqueness check builds one name set), counted
-/// per thread so a guard can bound what one verify does.
 #[cfg(test)]
 pub(crate) mod dom_work {
     use std::cell::Cell;
@@ -148,8 +127,7 @@ pub(crate) mod dom_work {
     }
 }
 
-/// JOSE objects and JWT claims require unique member names. Sonic preserves the original members, including
-/// duplicates, so validate before looking up values by name.
+// Sonic preserves duplicate object keys; reject duplicates before member lookup (RFC 7515 §4, RFC 7519 §4).
 fn unique_object(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
@@ -166,7 +144,6 @@ fn unique_object(value: &Value) -> bool {
     object.iter().all(|(name, _)| names.insert(name))
 }
 
-/// An optional string member. A present value must be a string.
 fn member<'v>(v: &'v Value, name: &str) -> Result<Option<&'v str>, &'static str> {
     match v.get(name) {
         None => Ok(None),
@@ -174,7 +151,6 @@ fn member<'v>(v: &'v Value, name: &str) -> Result<Option<&'v str>, &'static str>
     }
 }
 
-/// A key member that must be base64url, decoded.
 fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static str> {
     let text = member(v, name)?.ok_or("a key member is missing")?;
     if !is_b64url(text) {
@@ -186,13 +162,7 @@ fn bytes_of<'v>(v: &'v Value, name: &str) -> Result<(&'v str, Vec<u8>), &'static
     Ok((text, bytes))
 }
 
-/// The public key a JWK object holds, and its RFC 7638 thumbprint input (the required members, in lexicographic
-/// order, no whitespace).
-///
-/// # Errors
-/// Text naming why the object is not a usable public key (never echoing it): private or symmetric material,
-/// an unknown key type or curve, a member that is missing or not base64url, a coordinate of the wrong length, an RSA
-/// modulus under 2048 bits, or invalid RSA public integers.
+// Returns public key material and its canonical RFC 7638 thumbprint JSON input.
 pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str> {
     if !unique_object(jwk) {
         return Err("the key must be a JSON object with unique member names");
@@ -272,41 +242,29 @@ pub(crate) fn public_key(jwk: &Value) -> Result<(Material, String), &'static str
     }
 }
 
-/// One usable signing key of a key set.
 #[derive(Clone, Debug)]
 pub(crate) struct Jwk {
-    /// Matched against a JWS header's `kid`.
     pub kid: Option<String>,
-    /// The one algorithm the key is for (RFC 7517 section 4.4), when it names one.
     alg: Option<Alg>,
     pub material: Material,
 }
 
 impl Jwk {
-    /// Whether this key may verify a JWS signed with `alg`: its own `alg` absent or equal, and its type fitting.
     pub(crate) fn fits(&self, alg: Alg) -> bool {
         self.alg.is_none_or(|declared| declared == alg) && self.material.fits(alg)
     }
 }
 
-/// An authorization server's signing keys.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JwkSet {
     pub keys: Vec<Jwk>,
-    /// Identifiers of the skipped entries: recognized public keys reserved for encryption, and entries this
-    /// verifier cannot use. A refetch does not make either a key that verifies, so a token naming one is refused,
-    /// never answered KEYS_STALE.
+    // Track skipped kids so tokens naming non-signing keys are refused instead of triggering KEYS_STALE loops.
     skipped_kids: Vec<String>,
-    /// Entries skipped as not usable signing keys (RFC 7517 section 5: a consumer ignores keys it cannot use).
     pub skipped: usize,
 }
 
 impl JwkSet {
-    /// A key-set document. Entries that are not usable signing keys are skipped. A set with no signing keys is
-    /// accepted if the array is empty or every entry describes a supported public encryption key.
-    ///
-    /// # Errors
-    /// Text naming why the body is not a key set (never echoing it).
+    // Skip unusable entries (RFC 7517 §5); allow empty signing sets only if empty or solely public encryption keys.
     pub(crate) fn parse(body: &[u8]) -> Result<JwkSet, &'static str> {
         let value: Value =
             sonic_rs::from_slice(body).map_err(|_| "the key set is not a JSON document")?;
@@ -337,13 +295,11 @@ impl JwkSet {
         Ok(set)
     }
 
-    /// Whether the fetched set already names this key id: a signing key, or an entry it skipped.
     pub(crate) fn contains_kid(&self, kid: &str) -> bool {
         self.keys.iter().any(|key| key.kid.as_deref() == Some(kid))
             || self.skipped_kids.iter().any(|id| id == kid)
     }
 
-    /// The keys that fit `alg` and match `kid` when a key ID is given.
     pub(crate) fn candidates<'a>(
         &'a self,
         kid: Option<&'a str>,
@@ -355,7 +311,6 @@ impl JwkSet {
     }
 }
 
-/// Read an issuer or DPoP signing key and its thumbprint input. Explicit key metadata must permit verification.
 pub(crate) fn signing_key(entry: &Value) -> Result<(Jwk, String), &'static str> {
     let key_use = member(entry, "use")?;
     if key_use.is_some_and(|u| u != "sig") {
@@ -412,7 +367,6 @@ pub(crate) fn signing_key(entry: &Value) -> Result<(Jwk, String), &'static str> 
     Ok((key, thumb_input))
 }
 
-/// An explicitly encryption-only JWK in one of the supported public RSA or EC profiles.
 fn is_public_encryption_key(entry: &Value) -> bool {
     let key_use = entry.get("use");
     let key_ops = entry.get("key_ops");
@@ -465,25 +419,21 @@ fn is_public_encryption_key(entry: &Value) -> bool {
         })
 }
 
-/// Decode a compact JWS segment directly into guarded memory.
 fn decode(part: &str) -> Option<SecureVec> {
-    // JWS segments are unpadded (RFC 7515 section 2); the sdk codec also reads a padded one, so refuse padding here.
+    // RFC 7515 §2 requires unpadded base64url; reject `=` since the SDK codec accepts padding.
     if part.contains('=') {
         return None;
     }
     busbar_plugin_sdk::codec::base64url_decode(part.as_bytes())
 }
 
-/// A nonempty decoded signature of the length required by the selected algorithm.
 fn signature_of(segment: &str, alg: Alg) -> Option<SecureVec> {
     decode(segment).filter(|signature| {
         !signature.is_empty() && alg.signature_len().is_none_or(|len| signature.len() == len)
     })
 }
 
-/// The members of one JSON object as their original raw tokens, in document order, duplicates kept. Read with
-/// [`sonic_rs::from_slice_borrowed_native`], so the whole document is validated as a native DOM parse would
-/// validate it, and no DOM is built.
+// Borrowed raw object members in document order (preserving duplicates) without building a DOM.
 pub(crate) struct Members<'a> {
     entries: Vec<(&'a str, BorrowedRaw<'a>)>,
 }
@@ -511,12 +461,10 @@ impl<'de> Deserialize<'de> for Members<'de> {
 }
 
 impl<'a> Members<'a> {
-    /// The number of members, duplicates counted.
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// The raw value of the first member named `name`.
     pub(crate) fn get(&self, name: &str) -> Option<BorrowedRaw<'a>> {
         self.entries
             .iter()
@@ -524,7 +472,6 @@ impl<'a> Members<'a> {
             .map(|(_, raw)| *raw)
     }
 
-    /// Whether no member name repeats.
     pub(crate) fn unique(&self) -> bool {
         if self.entries.len() <= MAX_LINEAR_MEMBERS {
             return self.entries.iter().enumerate().all(|(index, (name, _))| {
@@ -536,19 +483,16 @@ impl<'a> Members<'a> {
         self.entries.iter().all(|(name, _)| names.insert(*name))
     }
 
-    /// Whether some member named `name` is the string `want`.
     pub(crate) fn any_text_is(&self, name: &str, want: &str) -> bool {
         self.entries
             .iter()
             .any(|(member, raw)| *member == name && text_of(*raw).is_some_and(|text| text == want))
     }
 
-    /// The string member named `name`.
     pub(crate) fn text(&self, name: &str) -> Option<Cow<'a, str>> {
         self.get(name).and_then(text_of)
     }
 
-    /// Whether the member named `name`, when present, is the boolean `true`.
     pub(crate) fn absent_or_true(&self, name: &str) -> bool {
         self.get(name)
             .is_none_or(|raw| raw.kind() == JsonType::Boolean && raw.as_json() == "true")
@@ -574,7 +518,6 @@ fn raw_member_uniqueness_across_small_and_large_objects() {
     }
 }
 
-/// The decoded text of a raw JSON string token: borrowed when it holds no escape.
 pub(crate) fn text_of(raw: BorrowedRaw<'_>) -> Option<Cow<'_, str>> {
     if raw.kind() != JsonType::String {
         return None;
@@ -589,19 +532,16 @@ pub(crate) fn text_of(raw: BorrowedRaw<'_>) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(text.to_owned()))
 }
 
-/// Which way a NumericDate with a fraction is taken to whole seconds.
 #[derive(Clone, Copy)]
 pub(crate) enum Round {
     Down,
     Up,
 }
 
-/// 2^64: the first whole number no u64 holds.
+// 2^64: smallest whole number outside u64.
 const BEYOND_U64: f64 = 18_446_744_073_709_551_616.0;
 
-/// A NumericDate (RFC 7519 section 2: seconds since the epoch, not necessarily an integer) in whole seconds: an
-/// integer exactly as written; any other finite, non-negative number below 2^64 rounded `round` (its f64 value).
-/// A negative date, or one no u64 holds, is `None`.
+// Convert RFC 7519 §2 NumericDate (possibly fractional) to whole seconds in u64 range.
 pub(crate) fn whole_seconds(number: &Number, round: Round) -> Option<u64> {
     if let Some(seconds) = number.as_u64() {
         return Some(seconds);
@@ -614,11 +554,9 @@ pub(crate) fn whole_seconds(number: &Number, round: Round) -> Option<u64> {
         Round::Down => value.floor(),
         Round::Up => value.ceil(),
     };
-    // In range, so the conversion is exact.
     (whole < BEYOND_U64).then_some(whole as u64)
 }
 
-/// [`whole_seconds`] of a raw JSON member; `None` when it is not a number.
 pub(crate) fn date_of(raw: BorrowedRaw<'_>, round: Round) -> Option<u64> {
     if raw.kind() != JsonType::Number {
         return None;
@@ -626,9 +564,7 @@ pub(crate) fn date_of(raw: BorrowedRaw<'_>, round: Round) -> Option<u64> {
     whole_seconds(&sonic_rs::from_str::<Number>(raw.as_json()).ok()?, round)
 }
 
-/// The three segments of a compact JWS, not yet decoded.
 pub(crate) struct Compact<'t> {
-    /// `<header>.<payload>` as presented: the bytes the signature covers.
     pub signing_input: &'t str,
     header: &'t str,
     payload: &'t str,
@@ -636,7 +572,6 @@ pub(crate) struct Compact<'t> {
 }
 
 impl<'t> Compact<'t> {
-    /// Split `text` into exactly three dot-separated segments, the first two nonempty.
     pub(crate) fn split(text: &'t str) -> Option<Compact<'t>> {
         let mut parts = text.split('.');
         let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
@@ -651,7 +586,6 @@ impl<'t> Compact<'t> {
         })
     }
 
-    /// The decoded header and payload, in guarded memory.
     pub(crate) fn decode(&self) -> Option<Claims> {
         let header = decode(self.header)?;
         let payload = decode(self.payload)?;
@@ -663,13 +597,11 @@ impl<'t> Compact<'t> {
         })
     }
 
-    /// A nonempty decoded signature of the length required by the selected algorithm.
     pub(crate) fn signature_for(&self, alg: Alg) -> Option<SecureVec> {
         signature_of(self.signature, alg)
     }
 }
 
-/// A JWS's decoded header and payload, and the arenas their escaped strings decode into.
 pub(crate) struct Claims {
     header: SecureVec,
     payload: SecureVec,
@@ -678,7 +610,6 @@ pub(crate) struct Claims {
 }
 
 impl Claims {
-    /// The members of the header and of the payload, both of which must be JSON objects.
     pub(crate) fn read(&mut self) -> Option<(Members<'_>, Members<'_>)> {
         let Claims {
             header,
@@ -698,9 +629,8 @@ impl Claims {
     }
 }
 
-/// A compact JWS with decoded claims and a borrowed signature segment.
+// DOM-backed compact JWS reader used for DPoP proofs only (access tokens use zero-DOM `Compact`).
 pub(crate) struct Jws<'t> {
-    /// `<header>.<payload>` as presented: the bytes the signature covers.
     pub signing_input: &'t str,
     pub header: Value,
     pub payload: Value,
@@ -708,11 +638,6 @@ pub(crate) struct Jws<'t> {
 }
 
 impl<'t> Jws<'t> {
-    /// Read a compact JWS with a JSON-object header and payload. This reads DPoP proofs only (an access token is
-    /// read by the borrowed [`Compact`] reader). The signature segment is kept undecoded: [`Jws::signature_for`]
-    /// judges it for the algorithm.
-    /// The base64 decoder writes into guarded bytes. Sonic's owned JSON values retain separate ordinary heap
-    /// copies of the decoded header and payload.
     pub(crate) fn parse(text: &'t str) -> Option<Jws<'t>> {
         let mut parts = text.split('.');
         let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
@@ -734,29 +659,25 @@ impl<'t> Jws<'t> {
         })
     }
 
-    /// Member names must be unique in both JOSE objects before their values are interpreted.
     pub(crate) fn has_unique_members(&self) -> bool {
         unique_object(&self.header) && unique_object(&self.payload)
     }
 
-    /// JWTs require base64url-encoded payloads (RFC 7797 section 7).
+    // RFC 7797 §7 requires base64url-encoded JWT payloads (`b64` absent or true).
     pub(crate) fn encoded_payload(&self) -> bool {
         self.header
             .get("b64")
             .is_none_or(|v| v.as_bool() == Some(true))
     }
 
-    /// A string member of the header.
     pub(crate) fn header_str(&self, name: &str) -> Option<&str> {
         self.header.get(name).and_then(|v| v.as_str())
     }
 
-    /// A string member of the payload.
     pub(crate) fn claim_str(&self, name: &str) -> Option<&str> {
         self.payload.get(name).and_then(|v| v.as_str())
     }
 
-    /// A NumericDate member of the payload (RFC 7519 section 2) in whole seconds, rounded `round` ([`whole_seconds`]).
     pub(crate) fn claim_date(&self, name: &str, round: Round) -> Option<u64> {
         self.payload
             .get(name)
@@ -764,7 +685,6 @@ impl<'t> Jws<'t> {
             .and_then(|n| whole_seconds(&n, round))
     }
 
-    /// A nonempty decoded signature of the length required by the selected algorithm.
     pub(crate) fn signature_for(&self, alg: Alg) -> Option<SecureVec> {
         signature_of(self.signature, alg)
     }

@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! BA-C1 and OP-C1: an auth plugin knows only how to talk to core. Its sources name no plane, no upstream product a
-//! plane serves and no type of a plane, and say nothing of what a plane does (core authenticates, then calls the
-//! plane; the two have no concept of each other). Its dependency-source allowlist names no other plugin's
-//! repository: it depends on none.
-//!
-//! The scan reads the files as text, word by word (a word is a run of ASCII letters and digits, compared without
-//! case), so `McpOAuthCfg` is the word `mcpoauthcfg` and `explanation` is not `plane`.
+//! Ensures auth plugin sources do not reference busbar planes, upstream products, or other plugin repositories.
 
 use std::path::{Path, PathBuf};
 
-/// The words no source of this repository may hold: the plane terms, the planes' upstream products and catalog
-/// templates, and the one plane type an earlier revision named.
 const BANNED: &[&str] = &[
     "plane",
     "planes",
@@ -31,15 +23,13 @@ const BANNED: &[&str] = &[
     "mcpoauthcfg",
 ];
 
-/// The word-list scans: this file lists the banned words, and the LR-185 abi-names scan lists the SDK wire
-/// paths (one of them the kind tag `plane::tag`), so these are the sources not scanned.
+// Exclude policy tests that necessarily list the banned words or SDK `plane::tag` path.
 const WORD_LISTS: &[&str] = &["tests/source_names_no_plane.rs", "tests/no_abi_names.rs"];
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every file under `dir` (recursively), sorted. A crate with no `tests` directory has none to scan.
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     if !dir.exists() {
         return;
@@ -65,7 +55,6 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The sources the scan reads: both crates' `src` and `tests`, and the settings schema.
 fn sources() -> Vec<PathBuf> {
     let logic = crate_dir();
     let image = logic.join("..").join("auth-oauth-plugin");
@@ -84,7 +73,6 @@ fn sources() -> Vec<PathBuf> {
     files
 }
 
-/// The banned words of `text`, each with its 1-based line.
 fn banned_words(text: &str) -> Vec<(usize, String)> {
     let mut found = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -185,8 +173,6 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         .rsplit_once('#')
         .expect("the locked ABI names its commit")
         .1;
-    // The runtime selector is the engine tag NAME (`engine-green`, docs/PLUGIN-PINNING.md) or, for a pinned
-    // build, a 40-hex revision. The SDK dependency and the lock's source must name that same selector.
     let resolved_host = std::env::var("BUSBAR_CORE_DEV_SHA")
         .ok()
         .filter(|sha| !sha.is_empty());

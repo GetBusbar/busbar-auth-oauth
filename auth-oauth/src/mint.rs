@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `outbound`: credentials for one upstream request. One call is at most one mint (IF section 12.2, round 23): one
-//! FETCH of the token endpoint, then `authorization: Bearer <token>` and `F_CACHE_S` = the issuer's `expires_in`
-//! (0 included), or FAILED with the endpoint's Retry-After as a fact, or REFUSED. This module keeps no cell, no
-//! ticket, no waiter, no schedule, no backoff and no timing constant: core owns the credential cache, its
-//! single-flight, its refresh-ahead margin, the failure window, the rate floor and the hold cap.
-//!
-//! `caller-connection` presents the caller's own grant (O_CALLER_GRANT) when its remaining validity is at least
-//! `F_MIN_VALID_S` (core's margin, a fact core states), and otherwise refreshes it (one FETCH) and answers the new
-//! grant as `GRANT_UPDATE`.
+//! Stateless outbound token minting and caller-grant refresh; core owns caching, single-flight, and retry windows.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::need::egress;
@@ -26,13 +18,10 @@ use crate::io::{credential_text, Io};
 use crate::jwt;
 use crate::token::{self, GrantUse, Rejected, Token};
 
-/// RFC 8693 section 3: an access token, the default `subject_token_type` and always the `requested_token_type`.
+// RFC 8693 §3 token types and §2.1 / RFC 7523 §2.1 grant types.
 pub(crate) const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-/// RFC 8693 section 3: a JWT, the other issued token type a call may present as a bearer.
 pub(crate) const JWT_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
-/// RFC 8693 section 2.1.
 const EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
-/// RFC 7523 section 2.1.
 const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 const BEARER_PREFIX: &[u8] = b"Bearer ";
@@ -47,9 +36,9 @@ pub(crate) enum CallerGrant {
     },
 }
 
-/// What one `outbound` call asks: the per-call down-scope (O_SCOPE, only for a STYLE_SCOPE style)
-/// and the caller's stored grant (O_CALLER_GRANT, only for a STYLE_CALLER style, already checked
-/// against core's `F_MIN_VALID_S` margin in production).
+// Per-request outbound parameters:
+// - `scope` (O_SCOPE) for `token-exchange` down-scoping
+// - `caller_grant` (O_CALLER_GRANT) for `caller-connection`, checked against `F_MIN_VALID_S`
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct Ask {
@@ -63,8 +52,8 @@ impl Ask {
         self.caller_grant.is_some()
     }
 
-    /// One outbound request's ask, as core sent it. A caller grant is validated for a connection without
-    /// eagerly allocating refresh-only metadata or `client_secret` before expiry is checked.
+    // Validate the caller grant without eagerly allocating refresh-only metadata
+    // or `client_secret` before expiry is checked.
     #[cfg(test)]
     pub(crate) fn new(
         binding: &Binding,
@@ -90,7 +79,7 @@ impl Ask {
         })
     }
 
-    /// Production path: prepares the borrowed caller grant against `now` before any refresh-only allocation.
+    // Prepare the caller grant against `now` before allocating refresh-only fields.
     pub(crate) fn new_at(
         binding: &Binding,
         scope: Option<&str>,
@@ -113,14 +102,11 @@ impl Ask {
     }
 }
 
-/// Room for the answer's record headers and the cache fact beyond the token and the grant.
 const RESERVE_SLACK: usize = 128;
 
-/// Where an outbound answer is written: core's outbound sink, or (the unit tests) a recorder.
 pub(crate) trait Present {
     fn header(&mut self, name: &str, value: &[u8]) -> Result<(), Full>;
     fn grant_update(&mut self, grant: &[u8]) -> Result<(), Full>;
-    /// Size the whole answer once, before the first write.
     fn reserve(&mut self, bytes: usize);
     fn cache_s(&mut self, seconds: u64) -> Result<(), Full>;
 }
@@ -140,8 +126,6 @@ impl Present for Outbound<'_> {
     }
 }
 
-/// The answer of one `outbound`: the bearer to present, how long it lives, and (a refreshed caller grant only)
-/// the grant core stores in place of the one it sent.
 pub(crate) struct Answer {
     pub token: SecureVec,
     pub cache_s: u64,
@@ -157,14 +141,12 @@ impl Answer {
         }
     }
 
-    /// `authorization: Bearer <token>`, the updated grant?, then the cache lifetime, in the frozen order. The
-    /// header line is assembled in guarded memory.
     pub(crate) fn write(&self, out: &mut impl Present) -> Result<(), Full> {
         let mut line = SecureVec::zeroed(BEARER_PREFIX.len() + self.token.len());
         let (prefix, token) = line.split_at_mut(BEARER_PREFIX.len());
         prefix.copy_from_slice(BEARER_PREFIX);
         token.copy_from_slice(&self.token);
-        // One allocation for the whole answer, so the token is never left in a grown-out copy.
+        // Reserve full capacity upfront so the token is never left in a grown-out allocation.
         out.reserve(
             line.len() + self.grant_update.as_ref().map_or(0, |grant| grant.len()) + RESERVE_SLACK,
         );
@@ -176,7 +158,6 @@ impl Answer {
     }
 }
 
-/// One mint for `binding`.
 pub(crate) async fn outbound<I: Io>(io: &I, binding: &Binding, ask: Ask) -> Result<Answer, Fail> {
     match binding {
         Binding::Jwt(cfg) => jwt_bearer(io, cfg).await,
@@ -186,17 +167,12 @@ pub(crate) async fn outbound<I: Io>(io: &I, binding: &Binding, ask: Ask) -> Resu
     }
 }
 
-/// The credential's bytes as text.
 fn secret_text<'a>(bytes: &'a SecureVec, what: &str) -> Result<&'a str, Fail> {
     core::str::from_utf8(bytes)
         .map_err(|_| config_refusal(format!("credential: the {what} is not UTF-8 text")))
 }
 
-/// An `oauth-client-credentials` credential split at its first `:` into a non-empty client id and secret (so a
-/// secret may contain `:`), as a mint sends it and as `open` judges it.
-///
-/// # Errors
-/// REFUSED `R_CONFIG` naming the shape, never a byte of the credential.
+// Split at first `:` so client_secret may itself contain `:`.
 pub(crate) fn client_pair(secret: &SecureVec) -> Result<(&str, &str), Fail> {
     let text = secret_text(secret, "client credential")?;
     match text.split_once(':') {
@@ -207,12 +183,7 @@ pub(crate) fn client_pair(secret: &SecureVec) -> Result<(&str, &str), Fail> {
     }
 }
 
-/// Check the credential fields used by this binding at open (boot, apply, `--validate`), with one SECRET
-/// read and no network request. The host verifies key structure when a mint requires signing. Styles whose
-/// credential is presented as it is (token exchange) or that take none (connection) are not judged here.
-///
-/// # Errors
-/// The SECRET Need's own failure; [`client_pair`]'s and [`jwt::vet`]'s refusals.
+// Validate credential syntax at open with one SECRET read and no network I/O.
 pub(crate) async fn vet<I: Io>(io: &I, binding: &Binding) -> Result<(), Fail> {
     match binding {
         Binding::Jwt(cfg) => {
@@ -243,8 +214,6 @@ async fn jwt_bearer<I: Io>(io: &I, cfg: &Jwt) -> Result<Answer, Fail> {
 }
 
 async fn client_credentials<I: Io>(io: &I, cfg: &Client) -> Result<Answer, Fail> {
-    // RFC 6749 section 2.3.1: the client id and secret ride in the form (client_secret_post) or in an HTTP Basic
-    // `authorization` header (client_secret_basic), as the binding's `token_endpoint_auth_method` states.
     let (form, basic) = {
         let secret = io.secret(cfg.credential).await.map_err(Fail::from)?;
         let (client_id, client_secret) = client_pair(&secret)?;
@@ -331,7 +300,6 @@ async fn token_exchange<I: Io>(io: &I, cfg: &Exchange, ask: &Ask) -> Result<Answ
     Ok(Answer::minted(token))
 }
 
-/// REFUSED `R_CONNECT_REQUIRED`: core deletes the grant and renders its "connect again" answer.
 fn connect_required(why: &'static str) -> Fail {
     Fail::refused_because(refused::R_CONNECT_REQUIRED, why)
 }
@@ -377,9 +345,6 @@ async fn connection<I: Io>(io: &I, cfg: &Connection, ask: Ask) -> Result<Answer,
     let form = Form::new()
         .pair("grant_type", "refresh_token")
         .pair("refresh_token", credential_text(refresh));
-    // A discovered grant refreshes at the server it came from, with the client it was issued to; a configured one
-    // at the configured server. The admissibility check above has already refused a grant of the other form, and
-    // a discovered one made for another resource.
     let exchange = match &binding {
         Some(GrantBinding::Found(found)) => {
             let (form, basic) = connect::client_auth(

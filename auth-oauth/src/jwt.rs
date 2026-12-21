@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `jwt-bearer` (RFC 7523): the assertion a service account signs. GENERIC, not Google-specific: the grant is
-//! `urn:ietf:params:oauth:grant-type:jwt-bearer`; the Google service-account JSON is a recognized container for
-//! the signing material (`client_email` is the assertion's `iss`, `private_key` the RS256 key, `token_uri` its
-//! `aud`, else the configured `token_uri`, else Google's). The plugin holds no signing primitive: the host signs
-//! (`Host::sign`), so the key is only ever PKCS#8 DER in a buffer wiped on drop.
-//!
-//! Key bytes never reach a Fail text or a log line: a malformed key is refused by CLASS (which field, which kind of
-//! malformation), never by the decoder's own message, which names a byte of the key.
+//! RFC 7523 `jwt-bearer` assertion builder signed via `Host::sign`.
+//! Refusals report error class only and never echo private-key bytes or decoder messages.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -21,13 +15,10 @@ use crate::config::{
 };
 use crate::io::{scrub_stack, Io};
 
-/// How long a signed assertion is valid (`exp - iat`): one hour, RFC 7523's common lifetime and 1.5.5's.
 pub(crate) const ASSERTION_LIFETIME_S: u64 = 3_600;
 
-/// The `scope` of an assertion when the binding states none: the Google Cloud service-account default.
 pub(crate) const DEFAULT_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
-/// The members of a service-account JSON this grant reads.
 #[derive(Deserialize)]
 struct ServiceAccount<'a> {
     #[serde(borrow)]
@@ -38,7 +29,6 @@ struct ServiceAccount<'a> {
     token_uri: Option<&'a str>,
 }
 
-/// The assertion's claim set, members in key order (`aud`, `exp`, `iat`, `iss`, `scope`, `sub`).
 #[derive(Serialize)]
 struct Claims<'a> {
     aud: &'a str,
@@ -46,42 +36,28 @@ struct Claims<'a> {
     iat: u64,
     iss: &'a str,
     scope: &'a str,
-    /// RFC 7523 section 3 `sub`, only when the operator states one: for a Google service account its mere
-    /// presence switches the grant into domain-wide delegation, so it is never defaulted.
+    // RFC 7523 §3 `sub`: never defaulted because its presence activates Google domain-wide delegation.
     #[serde(skip_serializing_if = "Option::is_none")]
     sub: Option<&'a str>,
 }
 
-/// What a mint needs of the service account: the endpoint to dial and the signed form
-/// value.
 pub(crate) struct Assertion {
-    /// The token endpoint to POST to: the binding's `token_uri`, else the service account's own.
     pub endpoint: String,
     pub signed: SecureVec,
 }
 
-/// Check service-account fields and decode the key bytes at open. The host checks their RSA key structure
-/// when signing a mint.
-///
-/// # Errors
-/// [`account`]'s refusals.
+// Validate fields and base64 key framing at open; the host validates RSA key structure at sign time.
 pub(crate) fn vet(cfg: &Jwt, credential: &[u8]) -> Result<(), Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
     account(cfg, credential, &mut decoded).map(drop)
 }
 
-/// The service account in `credential` (borrowing `decoded` as the parser's scratch) and its key as PKCS#8 DER.
-///
-/// # Errors
-/// REFUSED `R_CONFIG` for invalid service-account JSON, a blank `client_email`, an invalid `token_uri`,
-/// or an invalid key encoding. The refusal gives the error class only.
 fn account<'a>(
     cfg: &Jwt,
     credential: &'a [u8],
     decoded: &'a mut SecureVec,
 ) -> Result<(ServiceAccount<'a>, SecureVec), Fail> {
     let sa = sonic_rs::from_slice_borrowed::<ServiceAccount<'a>>(credential, decoded);
-    // The decode has returned (success or refusal): its dead frames held lanes of the private key.
     scrub_stack();
     let sa = sa.map_err(|_| config_refusal(NOT_A_SERVICE_ACCOUNT))?;
     if sa.client_email.trim().is_empty() {
@@ -96,7 +72,6 @@ fn account<'a>(
         if cfg.token_uri.is_none() {
             oauth_endpoint(audience)
                 .map_err(|why| config_refusal(format!("credential: token_uri {why}")))?;
-            // The credential's own token_uri is the endpoint dialed: the settings endpoints' plaintext rule.
             if plaintext_off_loopback(audience) {
                 return Err(config_refusal(
                     "credential: token_uri must use https: plaintext http is allowed only toward loopback",
@@ -108,17 +83,10 @@ fn account<'a>(
     Ok((sa, der))
 }
 
-/// The refusal of a credential that is not a service-account JSON (a key-file NAME, a PEM, any other text). It
-/// names the class and the remedy only, never a byte of the credential.
 const NOT_A_SERVICE_ACCOUNT: &str = "credential: service-account JSON is invalid: not a service-account key (\
      the jwt-bearer credential is the service-account JSON with client_email and private_key; a 1.5.5 key-file \
      name is not read as a path: name the file with an explicit file reference, api_key: {file: <path>})";
 
-/// The signed assertion for `now` under the service account in `credential`.
-///
-/// # Errors
-/// [`account`]'s refusals, `R_CONFIG` if the assertion cannot be encoded or its expiry overflows,
-/// and any host signing failure.
 pub(crate) fn assertion<I: Io>(
     io: &I,
     cfg: &Jwt,
@@ -127,7 +95,6 @@ pub(crate) fn assertion<I: Io>(
 ) -> Result<Assertion, Fail> {
     let mut decoded = SecureVec::zeroed(credential.len());
     let (sa, der) = account(cfg, credential, &mut decoded)?;
-    // The assertion's audience is the token endpoint the account names, else the one configured, else Google's.
     let audience = sa
         .token_uri
         .or(cfg.token_uri.as_deref())
@@ -161,7 +128,7 @@ pub(crate) fn assertion<I: Io>(
     })
 }
 
-/// Decode a PKCS#8 PEM or the bare base64 DER accepted by 1.5.5. The host validates the decoded key.
+// Accepts PKCS#8 PEM or bare base64 DER (1.5.5 compatibility); host validates RSA structure on sign.
 fn decode_pkcs8_key(key: &str) -> Result<SecureVec, Fail> {
     const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
     const END: &str = "-----END PRIVATE KEY-----";
@@ -197,7 +164,6 @@ fn decode_pkcs8_key(key: &str) -> Result<SecureVec, Fail> {
     }
 }
 
-/// Encode the segment directly into guarded scratch, then append it to the guarded assertion.
 fn append_base64(out: &mut SecureVec, bytes: &[u8]) -> Result<(), Fail> {
     let failed = || config_refusal("the assertion segment could not be encoded");
     let size = base64::encoded_len(bytes.len(), false).ok_or_else(failed)?;

@@ -1,37 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Per-caller OAuth connections (IF section 8.3, 12.12): `login` with `L_CONNECT` for a `caller-connection`
-//! instance, a public PKCE client.
-//!
-//! BEGIN mints the PKCE pair (RFC 7636): 32 bytes from the host DRBG (`random`) are the `code_verifier`, base64url
-//! without padding (43 characters, section 4.1), and the `code_challenge` is base64url-no-pad of its SHA-256 through
-//! the host `digest` (S256, section 4.2). A DRBG failure is FAILED; there is no fallback. BEGIN answers REDIRECT (the
-//! `authorization_endpoint` with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`,
-//! `code_challenge` + `code_challenge_method=S256`, `resource`) and STATE = (issuer, resource, verifier).
-//! COMPLETE takes the verifier only from STATE, checks the RFC 9207 `iss` against the configured issuer, FETCHes the
-//! token endpoint (`grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`,
-//! `resource`) and answers GRANT: this plugin's own encoding of (access token, refresh token, expiry, scope), opaque
-//! to core.
-//!
-//! Core mints the state key and the nonce and keeps STATE in a sealed server-side row, so the verifier never
-//! reaches the user agent. Core sends no PKCE of its own; this plugin mints the pair.
-//!
-//! **Discovered connections.** A connection that configures no authorization server finds it at each BEGIN
-//! ([`crate::discover`]: the member's challenge, L_CHALLENGE, and the caller's prior grant, L_PRIOR_GRANT, are
-//! read there) and seals what it found in STATE: the issuer, the resource indicator it sent, the token endpoint,
-//! the client and how that client authenticates, and whether the server promised RFC 9207 `iss`. COMPLETE
-//! exchanges the code with exactly that, and the GRANT carries the same so a refresh reaches the same server with
-//! the same client. A confidential client (a configured credential, or a registration that issued a secret)
-//! authenticates with HTTP Basic or in the form body (RFC 6749 section 2.3.1), as it was registered.
-//!
-//! **STATE layout.** One JSON object with the named members `issuer`, `resource` and `verifier` (all strings;
-//! `verifier` is the 43-character base64url code_verifier), and for a discovered connection also
-//! `token_endpoint`, `client_id`, `auth`, and the optional `client_secret` and `iss_required`. Either form
-//! carries the optional requested `scope`. JSON
-//! members are self-delimiting and named, so no value can run into another; a duplicate, unknown or missing member,
-//! a verifier of another length or alphabet, or bytes that are not this object are REFUSED SECURITY_CHECK at
-//! COMPLETE. The encoded STATE and its decode arena are held in the shared guarded byte owner, wiped on drop.
+//! Per-caller OAuth PKCE logins (RFC 7636, RFC 9207) and opaque stored grants.
+//! Verifiers ride only in core's sealed server-side STATE and never reach the user agent.
 
 use std::io::{self, Write};
 
@@ -48,17 +19,14 @@ use crate::form::{self, Form};
 use crate::io::{credential_text, scrub_stack, Io};
 use crate::token::{self, plain_word, GrantUse, Rejected};
 
-/// A caller's stored grant for one upstream. Core holds the encoded bytes and never reads them.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct Grant {
     pub access: SecureVec,
     pub refresh: Option<SecureVec>,
-    /// Epoch seconds at which the access token expires.
     pub expires_at: u64,
     pub scope: Option<String>,
 }
 
-/// Where a discovered connection's grant came from: what its refresh presents, to whom.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct Found {
     pub issuer: String,
@@ -67,11 +35,9 @@ pub(crate) struct Found {
     pub client_id: String,
     pub client_secret: Option<SecureVec>,
     pub auth: TokenAuth,
-    /// The login's callback, which a registration names; None in a grant written before it was recorded.
     pub redirect_uri: Option<String>,
 }
 
-/// The configured server and resource a non-discovered connection's grant is bound to.
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct Pinned {
     pub issuer: String,
@@ -89,23 +55,18 @@ impl Pinned {
     }
 }
 
-/// The upstream server binding stored alongside a caller-connection grant.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) enum GrantBinding {
-    /// A configured-form connection grant pinned to `(issuer, resource, token_endpoint)`.
     Pinned(Pinned),
-    /// A discovered-form connection grant carrying full discovered server and client metadata.
     Found(Found),
 }
 
 impl Found {
-    /// The token endpoint refused this client: later logins stop presenting it, whatever its kind.
     pub(crate) fn forget_rejected_client(&self, conn: &Connection) {
         discover::forget(conn, &self.issuer, &self.token_endpoint, &self.client_id);
     }
 }
 
-/// The encoded grant, borrowed.
 #[derive(Serialize)]
 struct WireRef<'a> {
     access: &'a str,
@@ -130,7 +91,6 @@ struct WireRef<'a> {
     redirect_uri: Option<&'a str>,
 }
 
-/// The encoded grant, borrowed from guarded input and the shared decoder's guarded arena.
 #[derive(Deserialize)]
 struct Wire<'a> {
     #[serde(borrow)]
@@ -156,10 +116,9 @@ struct Wire<'a> {
     redirect_uri: Option<&'a str>,
 }
 
-/// The serialized JSON byte limit within the published host's 64 KiB record, after its 16-byte IV and 32-byte MAC.
+// Host sealed record cap (64 KiB) minus 16-byte IV and 32-byte MAC.
 const MAX_STORED_GRANT: usize = 64 * 1024 - 16 - 32;
 
-/// Write serialized grant fragments directly into guarded storage within the host's limit.
 struct GrantWriter(SecureVec);
 
 impl Write for GrantWriter {
@@ -179,14 +138,11 @@ impl Write for GrantWriter {
 }
 
 impl Grant {
-    /// Encode the grant within the JSON byte limit of the host's sealed record.
     #[cfg(test)]
     pub(crate) fn encode(&self) -> Result<SecureVec, Fail> {
         self.encode_bound(None)
     }
 
-    /// Encode the grant within the host's sealed record limit, with its server binding (configured pin or
-    /// discovered server and client) beside the tokens.
     pub(crate) fn encode_bound(&self, binding: Option<&GrantBinding>) -> Result<SecureVec, Fail> {
         let (issuer, resource, token_endpoint) = match binding {
             None => (None, None, None),
@@ -234,13 +190,11 @@ impl Grant {
         Ok(writer.0)
     }
 
-    /// The grant `bytes` hold, or None when they are not one this plugin wrote.
     #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Grant> {
         Grant::decode_bound(bytes).map(|(grant, _)| grant)
     }
 
-    /// The grant `bytes` hold, or None when they are not one this plugin wrote, with a discovered connection's server and client when the grant states them.
     pub(crate) fn decode_found(bytes: &[u8]) -> Option<(Grant, Option<Found>)> {
         let (grant, binding) = Grant::decode_bound(bytes)?;
         let found = match binding {
@@ -250,14 +204,13 @@ impl Grant {
         Some((grant, found))
     }
 
-    /// Validated caller-grant preparation for one outbound request, postponing refresh-only allocations
-    /// (`client_secret`, `refresh`, and binding strings) until a refresh is actually needed.
     #[cfg(test)]
     pub(crate) fn validate_bound(bytes: &[u8]) -> bool {
         let mut decoded = SecureVec::zeroed(bytes.len());
         parse_bound_wire(bytes, &mut decoded).is_some()
     }
 
+    // Check binding and expiry before allocating refresh-only fields.
     pub(crate) fn prepare_outbound(
         bytes: &[u8],
         cfg: &Connection,
@@ -307,8 +260,6 @@ impl Grant {
         })))
     }
 
-    /// The grant `bytes` hold, or None when they are not one this plugin wrote, with its server binding
-    /// (configured pin or discovered server and client) when the grant states it.
     pub(crate) fn decode_bound(bytes: &[u8]) -> Option<(Grant, Option<GrantBinding>)> {
         let mut decoded = SecureVec::zeroed(bytes.len());
         let (wire, binding) = parse_bound_wire(bytes, &mut decoded)?;
@@ -388,14 +339,12 @@ fn parse_bound_wire<'a>(
     decoded: &'a mut SecureVec,
 ) -> Option<(Wire<'a>, Option<BorrowedBinding<'a>>)> {
     let wire = sonic_rs::from_slice_borrowed::<Wire<'_>>(bytes, decoded);
-    // No stack scrub here: this runs on every proxied request and the grant already lives in core's
-    // store and the request buffer (OAUTH-HOTPATH); the cold decodes scrub.
+    // Hot path: skip stack scrubbing here since the grant is already resident in core's store and request buffer.
     let wire = wire.ok()?;
     if wire.access.is_empty() {
         return None;
     }
-    // A grant states either no binding (legacy unpinned), a configured (issuer, resource, token_endpoint)
-    // pin, or a full discovered server+client tuple; any partial combination is rejected.
+    // Accept only unpinned, full configured pin, or full discovered tuple; reject partial bindings.
     let binding = match (
         wire.issuer,
         wire.resource,
@@ -445,13 +394,10 @@ fn parse_bound_wire<'a>(
     Some((wire, binding))
 }
 
-/// The random bytes one code_verifier draws (RFC 7636 section 4.1: 32 octets).
+// RFC 7636 §4.1: 32 random bytes base64url-encoded without padding (43 chars).
 const VERIFIER_BYTES: usize = 32;
-/// The code_verifier's length: base64url without padding of [`VERIFIER_BYTES`].
 const VERIFIER_LEN: usize = 43;
 
-/// STATE: what `login` needs of BEGIN at COMPLETE besides core's own values (the layout is in the module docs).
-/// Borrowed for both directions: encoded from BEGIN's values, decoded from guarded input into a guarded arena.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State<'a> {
@@ -461,7 +407,6 @@ struct State<'a> {
     resource: &'a str,
     #[serde(borrow)]
     verifier: &'a str,
-    // A discovered connection's server and client (absent for a configured one).
     #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
     token_endpoint: Option<&'a str>,
     #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
@@ -481,8 +426,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl State<'_> {
-    /// The STATE core seals.
-    /// Capped like a grant: an oversized STATE fails at BEGIN, before COMPLETE spends the code.
+    // Enforce the sealed record cap at BEGIN so an oversized state fails before COMPLETE spends the code.
     fn encode(&self) -> Result<SecureVec, Fail> {
         let mut writer = GrantWriter(SecureVec::new());
         sonic_rs::to_writer_io(&mut writer, self).map_err(|err| {
@@ -499,7 +443,6 @@ impl State<'_> {
     }
 }
 
-/// A code_verifier this plugin minted: exactly [`VERIFIER_LEN`] base64url characters.
 fn is_verifier(text: &str) -> bool {
     text.len() == VERIFIER_LEN
         && text
@@ -507,19 +450,15 @@ fn is_verifier(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// BEGIN's inputs.
 pub(crate) struct Begin {
     connect: bool,
     redirect_uri: Option<String>,
     state_key: Option<String>,
     scope: Option<String>,
-    /// L_CHALLENGE: the member's `Bearer` challenge (auth revision 2).
     challenge: Option<String>,
-    /// L_PRIOR_GRANT: the caller's stored grant (auth revision 2), guarded.
     prior_grant: Option<SecureVec>,
 }
 
-/// COMPLETE's inputs.
 pub(crate) struct Complete {
     connect: bool,
     callback_query: Option<SecureVec>,
@@ -527,16 +466,13 @@ pub(crate) struct Complete {
     redirect_uri: Option<String>,
 }
 
-/// One login step's input.
 pub(crate) enum LoginIn {
     Begin(Begin),
     Complete(Complete),
 }
 
 impl LoginIn {
-    /// The login records of `step`, walked in order: a framing fault or a text record that is not UTF-8 refuses
-    /// R_INVALID where the walk meets it, a record sent twice counts as the last one, a record this plugin does
-    /// not read is skipped unjudged. Only then is a step other than BEGIN and COMPLETE (a credential login) refused.
+    // Walk and validate all records before rejecting unsupported steps so framing/UTF-8 errors take precedence.
     pub(crate) fn parse<'a>(
         step: Step,
         records: impl IntoIterator<Item = LoginRecord<'a>>,
@@ -575,7 +511,6 @@ impl LoginIn {
                     complete.callback_query = Some(SecureVec::from(text(body)?.as_bytes()));
                 }
                 LoginRecord::State(body) => complete.state = Some(SecureVec::from(body)),
-                // Any other record falls here: this plugin mints its own PKCE pair.
                 _ => {}
             }
         }
@@ -590,20 +525,15 @@ impl LoginIn {
     }
 }
 
-/// A text login record's body, refused R_INVALID when it is not UTF-8.
 fn text(body: &[u8]) -> Result<&str, Fail> {
     core::str::from_utf8(body).map_err(|_| Fail::refused(refused::R_INVALID))
 }
 
-/// What `login` answers.
 pub(crate) enum LoginAnswer {
-    /// BEGIN: the authorization URL and the STATE core seals (it holds the code_verifier, so it is guarded).
     Redirect { url: String, state: SecureVec },
-    /// COMPLETE: the caller's grant.
     Grant(SecureVec),
 }
 
-/// One login step of a `caller-connection` instance.
 pub(crate) async fn login<I: Io>(
     io: &I,
     conn: &Connection,
@@ -634,8 +564,6 @@ fn internal(what: &'static str) -> Fail {
     Fail::failed_because(failed::F_INTERNAL, what)
 }
 
-/// A fresh code_verifier (RFC 7636 section 4.1): [`VERIFIER_BYTES`] from the host DRBG, base64url without padding.
-/// A DRBG failure is the host's FAILED; nothing is drawn any other way.
 fn new_verifier<I: Io>(io: &I) -> Result<SecureVec, Fail> {
     let mut drawn = SecureVec::zeroed(VERIFIER_BYTES);
     io.random(&mut drawn)?;
@@ -646,14 +574,12 @@ fn new_verifier<I: Io>(io: &I) -> Result<SecureVec, Fail> {
     }
 }
 
-/// The S256 code_challenge of `verifier` (RFC 7636 section 4.2): base64url-no-pad of SHA-256, hashed by the host.
 fn challenge_of<I: Io>(io: &I, verifier: &[u8]) -> Result<String, Fail> {
     Ok(busbar_plugin_sdk::codec::base64url_encode(
         &io.sha256(verifier)?,
     ))
 }
 
-/// The authorization server and client one login runs against: configured, or found at BEGIN.
 struct Server<'a> {
     issuer: &'a str,
     authorization_endpoint: &'a str,
@@ -689,7 +615,6 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
             },
         )
         .await;
-        // The prior grant's decode and a registration's have returned: their dead frames held token lanes.
         scrub_stack();
         Some(found?)
     } else {
@@ -722,8 +647,7 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
         .split_once('?')
         .and_then(|(_, query)| form::query_secret(query, "scope"));
     let fixed_scope = endpoint_scope.as_deref().map(credential_text);
-    // A scope the endpoint fixes is what is sent: a login asking for another is refused, never silently
-    // narrowed, and STATE records the scope actually sent.
+    // Never silently narrow a scope fixed in `authorization_endpoint`'s query; refuse mismatches.
     if let (Some(fixed), Some(asked)) = (fixed_scope, server.scope.as_deref()) {
         if !same_scope(fixed, asked) {
             return Err(if found.is_some() {
@@ -785,7 +709,7 @@ async fn begin<I: Io>(io: &I, conn: &Connection, input: &Begin) -> Result<LoginA
     Ok(LoginAnswer::Redirect { url, state })
 }
 
-/// Whether two space-separated scope lists name the same scopes (RFC 6749 section 3.3: order is not significant).
+// RFC 6749 §3.3: scope token order is not significant.
 pub(crate) fn same_scope(a: &str, b: &str) -> bool {
     fn names(s: &str) -> std::collections::BTreeSet<&str> {
         s.split(' ').filter(|n| !n.is_empty()).collect()
@@ -794,18 +718,14 @@ pub(crate) fn same_scope(a: &str, b: &str) -> bool {
     names(a) == names(b)
 }
 
-/// What COMPLETE sends the token endpoint, checked against the sealed STATE.
 struct Exchange {
     form: Form,
     token_endpoint: String,
-    /// A client authenticating with HTTP Basic: the guarded `authorization` value.
     basic: Option<SecureVec>,
-    /// The discovered server and client the grant records.
     found: Option<Found>,
     scope: Option<String>,
 }
 
-/// Check the sealed state and build the request before releasing the callback, state and decoded code.
 fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchange, Fail> {
     if !input.connect {
         return Err(only_connect());
@@ -819,8 +739,7 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
         .redirect_uri
         .as_deref()
         .ok_or_else(|| missing("the login carries no L_REDIRECT_URI"))?;
-    // The verifier comes only from STATE, which core sealed at BEGIN: a STATE without one, or one that is not
-    // this plugin's layout, fails the state check.
+    // Take the PKCE verifier strictly from sealed STATE.
     let sealed = input
         .state
         .as_deref()
@@ -831,8 +750,6 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
     if !is_verifier(state.verifier) {
         return Err(security("the login state holds no code verifier"));
     }
-    // A configured connection's STATE names its configured server; a discovered one's names the server BEGIN
-    // found for this connection's resource, and the client it presented there.
     let found = if conn.discovered {
         let (Some(token_endpoint), Some(client_id), Some(auth)) =
             (state.token_endpoint, state.client_id, state.auth)
@@ -857,7 +774,6 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
             client_id: client_id.to_owned(),
             client_secret,
             auth,
-            // The callback this login's client was registered (or re-used) for.
             redirect_uri: Some(redirect_uri.to_owned()),
         })
     } else {
@@ -871,8 +787,7 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
         None
     };
     let verifier = state.verifier;
-    // RFC 9207: a stated issuer must match the login's issuer, including on a provider refusal. Providers that
-    // omit it still work, unless their metadata promised it.
+    // RFC 9207: verify `iss` before handling error callbacks too; require it if advertised.
     let issuer = form::query_issuer(query).map_err(security)?;
     match issuer.as_deref() {
         Some(stated) if stated != state.issuer.as_bytes() => {
@@ -920,7 +835,6 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
     let code = form::query_secret(query, "code")
         .filter(|c| !c.is_empty())
         .ok_or_else(|| {
-            // A code that is present but does not decode to text is unreadable, not missing.
             missing(
                 if form::query_field(query, "code").is_some_and(|c| !c.is_empty()) {
                     "the authorization response carries an unreadable code"
@@ -954,9 +868,7 @@ fn authorization_code_form(conn: &Connection, input: Complete) -> Result<Exchang
     })
 }
 
-/// The client's authentication on a token request (RFC 6749 section 2.3.1): a public client names its
-/// `client_id` in the form; `client_secret_post` adds its secret there; `client_secret_basic` sends both in
-/// HTTP Basic instead.
+// RFC 6749 §2.3.1 token-endpoint client authentication.
 pub(crate) fn client_auth(
     form: Form,
     client_id: &str,
@@ -979,7 +891,6 @@ pub(crate) fn client_auth(
 
 async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<LoginAnswer, Fail> {
     let exchange = authorization_code_form(conn, input);
-    // The STATE decode has returned (success or refusal): its dead frames held lanes of the verifier.
     scrub_stack();
     let exchange = exchange?;
     let token = token::exchange_as(
@@ -988,7 +899,6 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         exchange.form,
         exchange.basic,
         if exchange.found.is_some() {
-            // A discovered token endpoint is a public document's host: the open web.
             busbar_plugin_sdk::need::egress::OPEN_WEB
         } else {
             busbar_plugin_sdk::need::egress::PROVIDER
@@ -998,7 +908,6 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
     )
     .await
     .map_err(|rejected| {
-        // An explicit client refusal invalidates the cached registration and prior-grant reuse.
         if let (Rejected::Client(_), Some(found)) = (&rejected, &exchange.found) {
             found.forget_rejected_client(conn);
         }
@@ -1013,7 +922,7 @@ async fn complete<I: Io>(io: &I, conn: &Connection, input: Complete) -> Result<L
         access: token.access,
         refresh: token.refresh,
         expires_at: io.now_s().saturating_add(token.expires_in),
-        // An authorization server that grants exactly what was asked may state no scope (RFC 6749 section 5.1).
+        // RFC 6749 §5.1: omitted response scope means the requested scope was granted.
         scope: token.scope.or(exchange.scope),
     };
     let binding = match exchange.found {

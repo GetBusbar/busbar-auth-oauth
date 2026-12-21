@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! One token-endpoint call and what it answered (RFC 6749 section 5): the POST, the status, the JSON token or the
-//! error. Nothing here is held between calls: a mint is one request, and a failed one is reported with the
-//! endpoint's own Retry-After as a fact (core keeps the window, IF section 12.2).
-//!
-//! HTTP diagnostics use the status and a sanitized OAuth `error` code (RFC 6749 section 5.2).
-//! Provider response bodies and secret values stay out of Fail text, logs, and error context.
+//! RFC 6749 §5 token-endpoint calls. Diagnostics carry status and sanitized OAuth error codes only;
+//! provider response bodies and secret values never enter Fail text or logs.
 
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
 use busbar_plugin_sdk::need::egress;
@@ -19,45 +15,32 @@ use crate::errors;
 use crate::form::Form;
 use crate::io::{credential_text, scrub_stack, Io, TokenCall, TokenReply};
 
-/// The `expires_in` assumed when a token endpoint states none (RFC 6749 section 5.1 makes it RECOMMENDED, not
-/// required). It is the issuer-silence default, not a refresh margin: core owns every margin.
+// Default `expires_in` when omitted by the issuer (RFC 6749 §5.1).
 pub(crate) const SILENT_EXPIRES_IN_S: u64 = 3_600;
 
-/// A token endpoint's successful answer.
 pub(crate) struct Token {
-    /// The access token. Never empty and always a valid header value.
     pub access: SecureVec,
-    /// Seconds the issuer says the access token lives (0 = already expired).
     pub expires_in: u64,
     pub refresh: Option<SecureVec>,
     pub scope: Option<String>,
-    /// A supplied scope was not a unique, syntactically valid OAuth scope string.
     pub invalid_scope_report: bool,
-    /// RFC 8693's `issued_token_type`, when the reply states one. A supplied non-string value
-    /// maps to `Some("")` so token exchange rejects it rather than treating it as omitted.
+    // Non-string `issued_token_type` (RFC 8693) maps to `Some("")` so token exchange rejects it.
     pub issued_token_type: Option<String>,
 }
 
-/// The caller's use of the token endpoint, which determines how its HTTP errors are reported.
 pub(crate) enum GrantUse {
     Outbound,
     Complete,
 }
 
-/// A token call that did not end in a token.
 pub(crate) enum Rejected {
-    /// The authorization server answered HTTP 400 `invalid_grant` (RFC 6749 section 5.2).
     InvalidGrant,
-    /// The token endpoint refused the client itself: OAuth `invalid_client` (RFC 6749 section 5.2) or HTTP 401.
-    /// The Fail is the one [`Rejected::Fail`] would carry; the variant tells a caller the client is not taken.
+    // `invalid_client` (RFC 6749 §5.2) or HTTP 401; signals callers to evict cached client registrations.
     Client(Fail),
-    /// Any other outcome, as the Fail the call answers.
     Fail(Fail),
 }
 
 impl Rejected {
-    /// The Fail for a style whose grant is not a stored one: `invalid_grant` is the issuer declining the
-    /// credential it was given.
     pub(crate) fn into_fail(self) -> Fail {
         match self {
             Rejected::InvalidGrant => Fail::refused_because(
@@ -76,7 +59,6 @@ impl From<Fail> for Rejected {
     }
 }
 
-/// One POST to the token endpoint. The form is wiped before the reply is interpreted.
 pub(crate) async fn exchange<I: Io>(
     io: &I,
     url: &str,
@@ -87,8 +69,6 @@ pub(crate) async fn exchange<I: Io>(
     exchange_as(io, url, form, None, egress::PROVIDER, max_body, grant_use).await
 }
 
-/// [`exchange`] for a client that authenticates with HTTP Basic (RFC 6749 section 2.3.1): `basic` is the guarded
-/// `authorization` header value. The form and the header are wiped before the reply is interpreted.
 pub(crate) async fn exchange_as<I: Io>(
     io: &I,
     url: &str,
@@ -105,6 +85,7 @@ pub(crate) async fn exchange_as<I: Io>(
     let mut call = TokenCall::token(url, form.bytes(), max_body, &headers);
     call.egress = egress;
     let reply = io.post(&call).await;
+    // Wipe request credentials before parsing the response.
     drop(headers);
     drop(basic);
     drop(form);
@@ -115,15 +96,10 @@ pub(crate) async fn exchange_as<I: Io>(
     parse(&reply.body).map_err(Rejected::Fail)
 }
 
-/// The Fail for a token endpoint that was not reached (or that the host refused to reach).
 fn unreached(e: NeedErr) -> Fail {
     Fail::from(e).with_error(errors::MINT_FAILED)
 }
 
-/// HTTP 400 `invalid_grant` is resolved by the caller. Outbound also preserves explicit credential refusals.
-/// The remaining non-2xx responses are upstream failures, with the endpoint's Retry-After when available.
-/// An answer that refuses the client itself (`invalid_client`, or HTTP 401) is [`Rejected::Client`], with the same
-/// Fail.
 fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected {
     let code = oauth_error(&reply.body);
     if reply.status == 400 && code.as_deref() == Some("invalid_grant") {
@@ -168,7 +144,6 @@ fn rejection_of(reply: &TokenReply, now_s: u64, grant_use: GrantUse) -> Rejected
     as_rejected(fail)
 }
 
-/// The `error` code of an RFC 6749 section 5.2 body, when it is a short plain word.
 fn oauth_error(body: &[u8]) -> Option<String> {
     let mut decoded = SecureVec::zeroed(body.len());
     let fields = response_fields(body, &mut decoded).ok()?;
@@ -177,7 +152,7 @@ fn oauth_error(body: &[u8]) -> Option<String> {
     plain_word(code).then(|| code.to_owned())
 }
 
-/// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text.
+// Allow only short ASCII error tokens into diagnostic messages.
 pub(crate) fn plain_word(code: &str) -> bool {
     !code.is_empty()
         && code.len() <= 64
@@ -186,15 +161,8 @@ pub(crate) fn plain_word(code: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// A successful reply's body as a [`Token`].
-///
-/// # Errors
-/// FAILED `F_PROTOCOL`: not JSON, no `access_token`, an empty one (BUSBAR-oauth-0002), one containing bytes outside visible
-/// ASCII (0001), a `token_type` that is not bearer.
 pub(crate) fn parse(body: &[u8]) -> Result<Token, Fail> {
     let token = parse_body(body);
-    // Every decode in the parse has returned (success or refusal): their dead frames held lanes of the
-    // access token. One scrub, on every path, not one per field.
     scrub_stack();
     token
 }
@@ -277,9 +245,7 @@ fn parse_body(body: &[u8]) -> Result<Token, Fail> {
     })
 }
 
-/// An `expires_in` read tolerantly: RFC 6749 states a number of seconds, and real issuers also send a decimal or a
-/// numeric string. A fraction truncates toward zero; a negative or non-finite value reads as already expired
-/// (`None`, which the caller states as 0).
+// Tolerate decimal and numeric-string `expires_in`; truncate fractions toward zero, treat negative/non-finite as expired.
 fn expires_in_s(value: BorrowedRaw<'_>) -> Option<u64> {
     let decoded;
     let text = match value.kind() {
@@ -327,7 +293,7 @@ fn decimal_secs(text: &str) -> Option<u64> {
     }))
 }
 
-/// Original raw members selected by their first decoded key, including a null/wrong-shaped value.
+// Keep first occurrence per key (including null/wrong-typed) to preserve first-key precedence.
 #[derive(Default)]
 struct ResponseFields<'a> {
     access: Option<BorrowedRaw<'a>>,
@@ -380,7 +346,7 @@ impl<'de> Deserialize<'de> for ResponseFields<'de> {
     }
 }
 
-/// Complete native depth/numeric/UTF validation precedes any response-field projection.
+// Validate full native depth/numeric/UTF-8 structure before projecting fields.
 fn response_fields<'a>(
     body: &'a [u8],
     decoded: &'a mut [u8],
@@ -397,7 +363,7 @@ fn response_fields<'a>(
     }
 }
 
-/// Unescaped strings copy directly from their validated JSON span. Escapes use a guarded arena.
+// Copy unescaped spans directly; decode JSON escapes inside a guarded arena.
 fn field_text(field: Option<BorrowedRaw<'_>>) -> Option<SecureVec> {
     let field = field?;
     if field.kind() != JsonType::String {

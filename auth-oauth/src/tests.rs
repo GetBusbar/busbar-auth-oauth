@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The mint, login and settings conversion use a scripted [`Io`]. The image-level cases (describe, open, migrate)
-//! run in CI from testing/conformance/cases.toml.
+//! Unit tests using a scripted [`Io`] host double.
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -117,8 +116,6 @@ fn rsa_signing_jwk_components_are_limited_to_the_host_verifier_widths() {
     assert!(set.contains_kid("encryption"));
 }
 
-/// Every style states a settings schema (D_STYLE_SCHEMA) that is a JSON object naming exactly the keys the style
-/// reads plus the 1.5.5 shared keys, and refusing any other.
 #[test]
 fn every_style_states_its_settings_schema() {
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
@@ -143,7 +140,6 @@ fn every_style_states_its_settings_schema() {
     }
 }
 
-/// One poll loop: every future the scripted Io returns is ready at once.
 fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = core::pin::pin!(f);
     let mut cx = Context::from_waker(Waker::noop());
@@ -154,7 +150,6 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-/// One FETCH as the scripted host saw it.
 #[derive(Clone)]
 struct Call {
     method: String,
@@ -164,7 +159,6 @@ struct Call {
 }
 
 impl Call {
-    /// The values of the request header `name`, in order.
     fn header(&self, name: &str) -> Vec<Vec<u8>> {
         self.headers
             .iter()
@@ -174,8 +168,6 @@ impl Call {
     }
 }
 
-/// A scripted host: the clock, one secret, a fake signature, queued DRBG results, a real SHA-256, and the token
-/// endpoint's replies in order. Every POST is recorded as (url, form body), and every FETCH as a [`Call`].
 struct Script {
     now: u64,
     after_post: Option<u64>,
@@ -214,7 +206,6 @@ impl Script {
         self
     }
 
-    /// The host's next DRBG draw fails.
     fn rng_down(self) -> Script {
         self.draws
             .lock()
@@ -326,7 +317,7 @@ impl Io for Script {
     }
 }
 
-/// Test-only pure-std FIPS 180-4 SHA-256 (zero external crypto crates).
+// Pure-std FIPS 180-4 SHA-256 for tests without external crypto crates.
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98,
@@ -470,7 +461,6 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// base64url without padding (RFC 7636 appendix A).
 fn b64url(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -493,7 +483,6 @@ fn mint_with(script: &Script, config: &str, ask: &Ask) -> Result<Answer, Fail> {
     block_on(mint::outbound(script, &binding(config), ask.clone()))
 }
 
-/// Core's outbound sink as records: what an answer writes through it, in order.
 struct Recorded(Reply);
 
 impl mint::Present for Recorded {
@@ -509,7 +498,6 @@ impl mint::Present for Recorded {
     }
 }
 
-/// What an answer wrote: (tag, body) of every record.
 fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
     let mut out = Recorded(Reply::new());
     answer.write(&mut out).unwrap();
@@ -521,7 +509,6 @@ fn written(answer: &Answer) -> Vec<(u16, Vec<u8>)> {
         .collect()
 }
 
-/// An outbound request's ask from its records, read as core's typed view reads them (the first of each).
 fn ask_of(binding: &Binding, bytes: &[u8]) -> Result<Ask, Fail> {
     let find = |want: u16| {
         Records::new(bytes)
@@ -608,9 +595,6 @@ fn client_credentials_use_the_configured_token_response_limit() {
     assert_eq!(io.posts().len(), 1);
 }
 
-/// RFC 6749 section 2.3.1: `token_endpoint_auth_method` chooses where the client credentials ride. Absent or
-/// `client_secret_post`, they are in the form and no `authorization` header is sent; `client_secret_basic` sends the
-/// form-encoded id and secret as HTTP Basic and leaves both out of the form.
 #[test]
 fn client_credentials_authenticate_in_the_form_or_with_http_basic_as_configured() {
     use base64::Engine as _;
@@ -652,7 +636,6 @@ fn client_credentials_authenticate_in_the_form_or_with_http_basic_as_configured(
         vec![format!("Basic {encoded}").into_bytes()]
     );
 
-    // An unknown method is refused at config, naming the field and never the value.
     let fail = fail_of(migrate::settle(with_method("SECRET-METHOD").as_bytes()));
     assert_eq!(
         (fail.status(), fail.code()),
@@ -738,7 +721,6 @@ fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
         assert_eq!(fail.code(), failed::F_PROTOCOL, "{body}");
         assert_eq!(fail.error(), number, "{body}");
     }
-    // A 2xx body stating an error names its plain code; an unreadable one is not echoed.
     for (body, text) in [
         (
             r#"{"error":"bad_refresh_token"}"#,
@@ -754,7 +736,6 @@ fn an_unusable_token_is_a_failed_mint_with_its_own_number() {
         assert_eq!(fail.error(), errors::EMPTY_ACCESS_TOKEN, "{body}");
         assert_eq!(fail.text(), text, "{body}");
     }
-    // Both ends of the range are a usable bearer value.
     let io = Script::new(1, "id:sec").reply(200, &[], r#"{"access_token":"!~"}"#);
     let answer = mint_with(&io, CLIENT, &Ask::default()).unwrap();
     assert_eq!(credential_text(&answer.token), "!~");
@@ -770,7 +751,6 @@ fn an_outage_states_the_status_and_the_retry_after_as_facts() {
     let facts: Vec<(u32, u64)> = fail.facts().collect();
     assert!(facts.contains(&(fact::FACT_RETRY_AFTER_S, 7)));
     assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, 503)));
-    // An HTTP-date is its distance from the clock.
     let dated = Script::new(784_111_000, "id:sec").reply(
         429,
         &[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")],
@@ -1167,7 +1147,6 @@ fn jwt_bearer_adds_sub_only_when_the_operator_states_one() {
         .unwrap();
     let claims = String::from_utf8(claims).unwrap();
     assert!(claims.contains(r#""scope":"s1""#) && claims.contains(r#""sub":"admin@corp.example""#));
-    // The binding's token_uri is dialled; the service account's own stays the audience.
     assert!(claims.contains(r#""aud":"urn:example:audience""#));
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
 }
@@ -1275,9 +1254,6 @@ fn a_malformed_service_account_is_refused_without_echoing_the_key() {
     }
 }
 
-/// AUTH-OAUTH-SELFMIGRATE §2 step 3 with LEGACY-KEYFILE-MARKER r1: a credential whose contents are not a
-/// service-account key (a `{file:}` reference to a PEM or any non-JSON file, never converted) is refused at the mint
-/// `R_CONFIG` "credential: service-account JSON is invalid: not a service-account key", with none of its contents echoed and nothing sent.
 #[test]
 fn a_credential_that_is_not_a_service_account_key_is_refused_without_echo() {
     for contents in [
@@ -1305,21 +1281,14 @@ fn a_credential_that_is_not_a_service_account_key_is_refused_without_echo() {
     }
 }
 
-/// A host with a generated service account whose `private_key` PEM wraps 64 unique fixture bytes, not an RSA key (no
-/// RSA arithmetic runs here: real RS256 signing is the host's and runs in engine conformance). Its `sign_rs256` is
-/// mocked as a deterministic key-bound digest ([`mock_sig`]) of the bytes it is handed, and its token endpoint is a
-/// mock authorization server that answers a token only for an assertion whose mock signature matches the fixture
-/// bytes and whose claims name the service account. That checks the plugin hands the host the PEM body, decoded, and
-/// the exact signing input; it does not check that a real RS256 signer accepts them.
+// Mock host signer using a key-bound digest over 64-byte fixture keys (real RS256 runs in conformance).
 struct RsaHost {
     now: u64,
     secret: SecureVec,
     public_key: Vec<u8>,
-    /// The claims of every assertion the endpoint verified, as JSON text.
     verified: Mutex<Vec<String>>,
 }
 
-/// The mock endpoint's address: the service account's own `token_uri`.
 const RSA_TOKEN_URI: &str = "https://idp.example/token";
 const RSA_CLIENT_EMAIL: &str = "generated@test.iam.example";
 
@@ -1444,9 +1413,6 @@ impl Io for RsaHost {
     }
 }
 
-/// The end-to-end mint with the mocked host signer ([`RsaHost`]): the plugin reads the generated service account,
-/// decodes its PEM body to the bytes the host signs with, and posts an assertion whose mock signature the mock
-/// authorization server checks against those bytes before it answers the token.
 #[test]
 fn a_generated_service_account_mints_a_token_from_a_host_signed_assertion() {
     let host = RsaHost::generate(1_700_000_000);
@@ -1469,7 +1435,6 @@ fn a_generated_service_account_mints_a_token_from_a_host_signed_assertion() {
     );
 }
 
-/// The mock endpoint is a real check: an assertion signed by any other key is refused, and so is the mint.
 #[test]
 fn an_assertion_signed_by_another_key_is_refused_by_the_mock_endpoint() {
     let mut host = RsaHost::generate(1_700_000_000);
@@ -1738,8 +1703,6 @@ fn login_records(records: &[(u16, &str)]) -> Reply {
     reply
 }
 
-/// A login request's records as core's typed view walks them (`LoginIn::records`): every record in order,
-/// duplicates included, `Malformed` once at a framing fault, which ends the walk.
 fn login_walk(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
     let mut walked = Vec::new();
     for rec in Records::new(bytes) {
@@ -1775,7 +1738,6 @@ fn step_of(step: u32) -> Step {
     }
 }
 
-/// A login step's input from its request bytes, parsed by the plugin over the typed walk.
 fn login_parse_bytes(step: u32, bytes: &[u8]) -> Result<LoginIn, Fail> {
     LoginIn::parse(step_of(step), login_walk(bytes))
 }
@@ -1794,9 +1756,6 @@ fn connection_cfg(config: &str) -> Binding {
 
 const HOST_CALLBACK: &str = "https://public.example/cb";
 
-/// BEGIN's code_challenge is S256 of the verifier it drew from the host and sealed in STATE, never core's (retired)
-/// L_CODE_CHALLENGE; COMPLETE over that STATE sends exactly that verifier, never core's (retired) L_CODE_VERIFIER,
-/// so the token endpoint's S256 check of the sent verifier matches the challenge the authorize URL carried.
 #[test]
 fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state() {
     let begin = login_records(&[
@@ -1823,7 +1782,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         let LoginAnswer::Redirect { url, state } = answer else {
             panic!("BEGIN answers a redirect");
         };
-        // The verifier is the host's 32 drawn bytes, base64url without padding (RFC 7636 section 4.1).
         let verifier = b64url(&drawn);
         assert_eq!(verifier.len(), 43);
         let challenge = b64url(&sha256(verifier.as_bytes()));
@@ -1845,7 +1803,6 @@ fn begin_mints_its_own_pkce_pair_and_complete_sends_the_verifier_sealed_in_state
         );
         assert_eq!(io.posts().len(), index, "BEGIN calls no endpoint");
 
-        // COMPLETE over the STATE core sealed: the verifier comes only from STATE.
         let input = complete_input("code=the-code&state=state-key", sealed);
         let answer = block_on(connect::login(
             &io,
@@ -1977,10 +1934,6 @@ fn login_without_l_connect_or_with_a_credential_step_is_unsupported() {
     assert_eq!(fail.code(), refused::R_UNSUPPORTED);
 }
 
-/// The login input is judged as the legacy parse judged it, walking every record in order before the step: a
-/// framing fault, or a redirect URI, state key, scope or callback query that is not UTF-8, refuses R_INVALID
-/// (no text) at any step, a credential one included, even after a readable record of the same kind; the STATE
-/// and the records this plugin does not read are taken as bytes, unjudged; a record sent twice counts as the last.
 #[test]
 fn login_input_is_judged_record_by_record_as_the_legacy_parse_judged_it() {
     let steps = [
@@ -2071,7 +2024,6 @@ fn complete_input(query: &str, state: &str) -> Reply {
     reply
 }
 
-/// A verifier as BEGIN mints one: 43 base64url characters.
 const STATE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const STATE: &str = r#"{"issuer":"https://as.example","resource":"https://rs.example","verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#;
 
@@ -2155,8 +2107,6 @@ fn complete_checks_state_and_issuer_and_classifies_callback_errors() {
     assert_eq!(foreign_state.code(), kind::SECURITY_CHECK);
     let no_state = run("code=c", "not json");
     assert_eq!(no_state.code(), kind::SECURITY_CHECK);
-    // A STATE that holds no verifier (core's L_CODE_VERIFIER is never a substitute), or one this plugin did not
-    // mint, fails the state check before anything is sent.
     let no_verifier = run(
         "code=c",
         r#"{"issuer":"https://as.example","resource":"https://rs.example"}"#,
@@ -2347,7 +2297,6 @@ fn legacy_shared_keys_a_style_does_not_read_are_dropped_with_a_report_line_each(
         String::from_utf8(settled.canonical.clone()).unwrap(),
         r#"{"style":"token-exchange","credential":{"$secret":2},"settings":{"token_url":"https://sts.example/t","resource":"r"}}"#
     );
-    // The canonical bag is a fixed point: nothing more is converted.
     let again = migrate::settle(&settled.canonical).unwrap();
     assert!(!again.changed && again.notes.is_empty());
     assert_eq!(again.canonical, settled.canonical);
@@ -2478,11 +2427,6 @@ fn a_service_account_scope_can_be_omitted_but_cannot_be_blank() {
     assert!(fail.text().contains("settings.scope"));
 }
 
-/// The engine's validation contract (config_validation_application: deferred_oauth_credential_does_not_hide_invalid_endpoint_settings,
-/// endpoint_userinfo_is_refused_without_echoing_credentials): a token endpoint is judged before any credential is
-/// read; a missing one says "no `token_url`", a foreign scheme "must use http or https", plaintext toward a host
-/// that is not loopback "must use https", and userinfo is refused; each refusal names the host and never the
-/// userinfo. Plaintext http toward loopback stays admitted here (core's acceptance judges that dial).
 #[test]
 fn a_token_endpoint_is_refused_naming_its_host_and_never_its_userinfo() {
     let bag = |url: &str| {
@@ -2658,7 +2602,6 @@ fn a_fixed_endpoint_scope_refuses_a_login_asking_for_another_and_states_what_was
         (fail.status(), fail.code()),
         (Status::REFUSED, refused::R_INVALID)
     );
-    // The same scope asked for is sent once, by the endpoint, and recorded.
     let io = Script::new(5_000, "").draw([4; 32]);
     let LoginAnswer::Redirect { url, state } = block_on(connect::login(
         &io,
@@ -2812,14 +2755,9 @@ fn incomplete_escaped_credentials_refuse_without_echoing_material() {
     assert!(Grant::decode(br#"{"access":"SECRET\u0031","expires_at":"wrong"}"#).is_none());
 }
 
-// LEGACY-KEYFILE-MARKER r2 with AUTH-OAUTH-SELFMIGRATE §2: the 1.5.5 key-file conversion, driven through `open`'s own
-// steps over the scripted host.
-
-/// The marked 1.5.5 binding as `open` receives it on the migrating open (bound: the credential is a handle).
 const JWT_MARKED: &str = r#"{"style":"jwt-bearer","credential":{"$secret":1},"settings":{},
     "$migrated":{"legacy":["/credential"]}}"#;
 
-/// `open` over a scripted host: the instance `config` opens as, and the report lines of its conversion.
 fn open_with<I: Io>(io: &I, config: &str) -> Result<(crate::OAuth, Vec<String>), Fail> {
     let mut oauth = crate::OAuth::settle(config.as_bytes())?;
     block_on(oauth.prepare(io))?;
@@ -2904,8 +2842,6 @@ fn a_marked_key_file_path_converts_and_the_instance_waits_for_the_restart() {
     }
 }
 
-/// A marked inline key is not converted: the slot is unchanged, so `open` answers no CONFIG (core settles the bag
-/// as bound, its marker stripped, #432), and it mints.
 #[test]
 fn a_marked_inline_key_is_not_converted_and_mints() {
     let io = Script::new(1_000, &format!(" \r\n{SERVICE_ACCOUNT}")).reply(200, &[], OK_TOKEN);
@@ -2940,9 +2876,6 @@ fn a_marked_empty_credential_is_refused_without_echo() {
     }
 }
 
-/// PM ruling (security): without the marker nothing is classified, so key bytes never reach the settled bag. A
-/// path-like or non-JSON credential is never converted: `open` refuses it (1.5.5 refused it at boot), echoing
-/// nothing, and the mint refuses it the same way.
 #[test]
 fn an_unmarked_credential_is_never_converted_and_a_non_key_is_refused_at_open_and_at_the_mint() {
     for resolved in [
@@ -2991,7 +2924,6 @@ fn a_marker_this_plugin_cannot_honour_is_refused_naming_it() {
 
 #[test]
 fn only_a_marked_jwt_bearer_credential_is_classified() {
-    // Each unmarked credential reads like a 1.5.5 key-file path and is otherwise well formed for its style.
     for (config, resolved) in [
         (CLIENT, "/abs/key.json:client-secret"),
         (EXCHANGE, "/abs/key.json"),
@@ -3002,15 +2934,12 @@ fn only_a_marked_jwt_bearer_credential_is_classified() {
         assert!(oauth.converted().is_none() && notes.is_empty(), "{config}");
         assert!(oauth.serving().is_ok(), "{config}");
     }
-    // An unmarked jwt-bearer path is not converted: it is not a service-account JSON, so `open` refuses it.
     let fail = fail_of(open_with(&Script::new(1, "/abs/key.json"), JWT));
     assert!(fail
         .text()
         .starts_with("credential: service-account JSON is invalid: not a service-account key"));
 }
 
-/// 1.5.5 refused a malformed provider credential at boot (`egress_auth::*::build`): `open` judges the credential
-/// as the mint reads it, with one SECRET read and no call or signature, echoing none of it.
 #[test]
 fn open_judges_the_credential_as_the_mint_reads_it() {
     const MALFORMED_CLIENT_PAIR: &str =
@@ -3066,17 +2995,12 @@ fn open_judges_the_credential_as_the_mint_reads_it() {
     }
 }
 
-/// The whole path with the mocked host signer ([`RsaHost`]): the 1.5.5 first boot converts the marked key-file name
-/// and does not mint; core writes the bag back (no marker) and restarts; the restarted boot binds the file reference
-/// to a handle again, resolves it to the generated service account, converts nothing, and mints a token from an
-/// assertion whose mock signature the mock authorization server checks against the service account's key bytes.
 #[test]
 fn a_converted_key_file_mints_with_the_generated_key_after_the_restart() {
     let first = Script::new(1_700_000_000, "/abs/key.json");
     let (converted, _) = open_with(&first, JWT_MARKED).unwrap();
     assert!(converted.serving().is_err());
     let written = String::from_utf8(converted.converted().map(<[u8]>::to_vec).unwrap()).unwrap();
-    // Core's binder replaces the reference at D_SECRET_PATH `/credential` with its handle, as on every open.
     let rebound = written.replace(r#"{"file":"/abs/key.json"}"#, r#"{"$secret":1}"#);
     assert_eq!(
         rebound, JWT,
@@ -3124,9 +3048,6 @@ fn verifier_schema_and_parser_treat_null_outbound_members_as_absent() {
     }
 }
 
-/// LEGACY-KEYFILE-MARKER r2 (W06 change, 2026-11-17): core runs no D_SCHEMA validator, so on the one marked open the
-/// plugin's own schema must admit core's `"$migrated": {"legacy": [<JSON pointer>…]}`, and only beside the
-/// jwt-bearer style.
 #[test]
 fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
@@ -3168,7 +3089,6 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
         items.get("const").and_then(|v| v.as_str()),
         Some("/credential")
     );
-    // Only beside jwt-bearer: a bag that carries the marker must name that style.
     assert_eq!(
         schema
             .get("if")
@@ -3371,7 +3291,6 @@ fn a_mint_reads_the_bound_handle_and_a_failed_secret_read_fails_the_mint() {
     }
 }
 
-/// D_ERRORS states exactly the numbers `docs/diagnostics.json` documents for this plugin (C-ERRORS).
 #[test]
 fn the_declared_error_numbers_are_the_documented_ones() {
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
@@ -3389,8 +3308,6 @@ fn the_declared_error_numbers_are_the_documented_ones() {
     assert_eq!(crate::ERRORS, documented.as_slice());
 }
 
-/// A jwt-bearer assertion's audience is the service account's own `token_uri`, else the configured `token_uri`, and
-/// only then Google's.
 #[test]
 fn jwt_bearer_audience_falls_back_to_the_configured_token_uri_before_googles() {
     use base64::Engine as _;
@@ -3412,7 +3329,6 @@ fn jwt_bearer_audience_falls_back_to_the_configured_token_uri_before_googles() {
     assert_eq!(io.posts()[0].0, "https://idp.example/t");
 }
 
-/// `grant`, holding `scope`.
 fn scoped_grant(access: &str, refresh: Option<&str>, expires_at: u64, scope: &str) -> SecureVec {
     Grant {
         access: SecureVec::from(access.as_bytes()),
@@ -3424,8 +3340,6 @@ fn scoped_grant(access: &str, refresh: Option<&str>, expires_at: u64, scope: &st
     .unwrap()
 }
 
-/// RFC 6749 section 6: a refresh answer that states no scope grants the scope already held, which the new grant
-/// keeps; one that states a scope replaces it.
 #[test]
 fn a_refresh_that_states_no_scope_keeps_the_held_grants_scope() {
     for (answer, want) in [

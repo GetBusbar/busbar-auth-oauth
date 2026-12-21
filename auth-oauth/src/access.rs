@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `verify`: the OAuth access tokens one external authorization server issues (RFC 9068 JWT access tokens), and
-//! their sender constraint (RFC 9449 DPoP). The answer states the verdict facts (E01): VF_AUDIENCE, the audience
-//! the token is bound to as opaque text (core compares it with the route's configured audience; this plugin never
-//! judges an audience); VF_BOUND, only when the token is sender-constrained AND its proof verified; VF_LIVE_UNTIL,
-//! the token's `exp`. This plugin never sees a credential Busbar issued: core judges those first.
-//!
-//! **Pure compute.** `verify` reads only the keys `open` and `refresh` fetched (the FETCH Need runs there, never
-//! here) and the request; the host verifies every signature. A key id the held set does not name is KEYS_STALE (core
-//! refreshes once and asks again); this module never refetches.
-//!
-//! **Sender constraint (RFC 9449).** A token whose `cnf` names a `jkt` is live only when presented under the `DPoP`
-//! scheme with exactly one `dpop` proof that is a `dpop+jwt` JWS under an asymmetric algorithm, carrying a public
-//! `jwk` whose RFC 7638 thumbprint is that `jkt`, signed by it, for this method (`htm`) and URL (`htu`, query and
-//! fragment ignored, scheme and host without case), not older than [`MAX_PROOF_AGE_S`] nor further ahead than
-//! [`CLOCK_SKEW_S`], with a `jti`, and an `ath` that is this token's hash. The proof's `jti` is single use: the answer
-//! carries a REPLAY claim core takes atomically before it admits the request, held for as long as the proof would
-//! still pass. A bound token presented as a bearer, a bound token without its proof, an unbound token presented
-//! under `DPoP` (RFC 9449 section 7.1) and a confirmation this plugin cannot verify (any `cnf` member but `jkt`) are
-//! refused: absence of VF_BOUND is never how a bound token is turned away.
+//! External OAuth access-token verification (RFC 9068) and DPoP sender-constraint checks (RFC 9449).
+//! `verify` is pure compute over keys fetched by `open`/`refresh`; bound tokens fail closed on missing or invalid proofs.
 
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -34,27 +17,17 @@ use crate::config::AccessCfg;
 use crate::io::KeysIo;
 use crate::jwks::{self, date_of, text_of, Alg, Compact, JwkSet, Jws, Members, Round};
 
-/// How old a DPoP proof's `iat` may be. RFC 9449 section 4.3 (10) leaves the window to the server; this is the
-/// window core's own issuer holds its proofs to (oauth-as `dpop::MAX_PROOF_AGE`, five minutes), so an external
-/// token's proof is held to the same.
+// Matches core's oauth-as DPoP limits; no clock-skew leeway is granted on `exp`.
 pub(crate) const MAX_PROOF_AGE_S: u64 = 300;
-/// How far a client's clock may be ahead before a proof's `iat`, or a token's `nbf`, is refused: core's issuer's
-/// allowance (oauth-as `CLOCK_SKEW_LEEWAY`, one minute). None is granted on `exp`.
 pub(crate) const CLOCK_SKEW_S: u64 = 60;
-/// The longest DPoP proof read (oauth-as `dpop::MAX_PROOF_BYTES`).
 pub(crate) const MAX_PROOF_BYTES: usize = 4_096;
-/// The longest proof `jti` accepted (oauth-as `dpop::MAX_JTI_BYTES`).
 pub(crate) const MAX_JTI_BYTES: usize = 128;
-/// The longest VF_AUDIENCE text (busbar-plugin-sdk auth `VF_AUDIENCE`: at most 512 bytes).
 const VF_AUDIENCE_MAX: usize = 512;
 
-/// The request line a token arrives on, and the proof's (lowercase).
 pub(crate) const AUTHORIZATION: &str = "authorization";
 pub(crate) const DPOP: &str = "dpop";
 
-/// The host's signature check and SHA-256 as `verify` sees them (sync: `verify` runs inside one host call).
 pub(crate) trait Crypto {
-    /// Ok(true) valid, Ok(false) not (`HostExt::verify`).
     fn verify(
         &self,
         sig: Sig,
@@ -62,11 +35,9 @@ pub(crate) trait Crypto {
         msg: &[u8],
         signature: &[u8],
     ) -> Result<bool, CryptoErr>;
-    /// The SHA-256 of `data` (`HostExt::digest`).
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr>;
 }
 
-/// The production crypto: the host's.
 pub(crate) struct HostCrypto<'h>(pub Ctx<'h>);
 
 impl Crypto for HostCrypto<'_> {
@@ -89,20 +60,14 @@ impl Crypto for HostCrypto<'_> {
     }
 }
 
-/// The parts of one inbound request `verify` reads.
 pub(crate) struct Request<'r> {
     pub method: &'r str,
-    /// As the client addressed it (`:authority`, else `Host`).
     pub authority: &'r str,
-    /// The path, without the query.
     pub path: &'r str,
-    /// Header names lowercase.
     pub headers: Headers<'r>,
-    /// The one clock reading of this verify (core's).
     pub now_s: u64,
 }
 
-/// Where a request's headers are read: the request core sent, or (the unit tests) a list.
 #[derive(Clone, Copy)]
 pub(crate) struct Headers<'r> {
     sent: Option<Sent<'r>>,
@@ -130,7 +95,6 @@ impl<'r> Request<'r> {
         }
     }
 
-    /// Every field value of header `name` before text decoding.
     fn raw_values(&self, name: &'static str) -> impl Iterator<Item = &'r [u8]> + '_ {
         let Headers { sent, list } = self.headers;
         sent.into_iter()
@@ -141,7 +105,6 @@ impl<'r> Request<'r> {
     }
 }
 
-/// A field value as header text, `None` when it holds a byte no header text holds.
 fn header_text(value: &[u8]) -> Option<&str> {
     if !value
         .iter()
@@ -152,24 +115,19 @@ fn header_text(value: &[u8]) -> Option<&str> {
     std::str::from_utf8(value).ok()
 }
 
-/// The scheme a token was presented under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scheme {
     Bearer,
     Dpop,
 }
 
-/// What the request's `authorization` lines come to.
 enum Presented<'r> {
-    /// No `Bearer` or `DPoP` line: not this plugin's credential.
     None,
     One(Scheme, &'r str),
-    /// More than one: which one is meant is not decidable.
     Several,
 }
 
-/// Every `Bearer` or `DPoP` line counts toward [`Presented::Several`], one whose token is not header text
-/// included; such a token is no credential this verifier reads, so alone it is [`Presented::None`].
+// Count every Bearer/DPoP line (even non-header-text tokens) toward `Several` to avoid smuggling.
 fn presented<'r>(req: &Request<'r>) -> Presented<'r> {
     let mut found = None;
     let mut lines = 0_usize;
@@ -198,27 +156,22 @@ fn presented<'r>(req: &Request<'r>) -> Presented<'r> {
     found.map_or(Presented::None, |(s, t)| Presented::One(s, t))
 }
 
-/// A replay claim: the proof's `jti` under its key, held for `ttl_s`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Replay {
     pub ttl_s: u64,
     pub key: String,
 }
 
-/// A live token: the identity and the verdict facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Live {
     pub subject: String,
     pub client_id: Option<String>,
     pub scope: Option<String>,
     pub expires_at: u64,
-    /// The one audience the token names, as written; `None` when it names several (or one too long to state).
     pub audience: Option<String>,
-    /// Present only for a sender-constrained token whose proof verified.
     pub bound: Option<Replay>,
 }
 
-/// Where a live answer is written after its subject: core's identity sink, or (the unit tests) a recorder.
 pub(crate) trait Admit {
     fn claim(&mut self, name: &str, value: &[u8]) -> Result<(), Full>;
     fn expires_at_s(&mut self, epoch_s: u64) -> Result<(), Full>;
@@ -250,7 +203,6 @@ impl<W: Sink> Admit for Identity<'_, W> {
 }
 
 impl Live {
-    /// After the subject: the claims, then the facts (expiry, live-until, audience?, bound?), then the replay claim?.
     pub(crate) fn write(&self, id: &mut impl Admit) -> Result<(), Full> {
         if let Some(client_id) = &self.client_id {
             id.claim("client_id", client_id.as_bytes())?;
@@ -271,18 +223,15 @@ impl Live {
     }
 }
 
-/// What judging one request comes to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Live(Live),
-    /// Not this issuer's token, and the words a debug line gives it.
     NotMine(Cow<'static, str>),
-    /// This issuer's token, and it fails: the refusal code and the words a log line gives it (never a token).
     Refused {
         code: Deny,
+        // Logged without echoing token bytes.
         why: String,
     },
-    /// The host should refresh the issuer's key set before trying again.
     KeysStale,
 }
 
@@ -293,8 +242,7 @@ fn bad(why: impl Into<String>) -> Verdict {
     }
 }
 
-/// A crypto answer as a signature verdict: invalid and malformed keys or signatures are a refusal of the token;
-/// a backend failure or an algorithm the backend refuses is the host's, never the token's.
+// Malformed keys/signatures refuse the token; host backend failures propagate as Fail.
 fn checked(answer: Result<bool, CryptoErr>) -> Result<bool, Fail> {
     match answer {
         Ok(valid) => Ok(valid),
@@ -303,10 +251,9 @@ fn checked(answer: Result<bool, CryptoErr>) -> Result<bool, Fail> {
     }
 }
 
-/// One verifier instance: its settings and the key set it holds. The set is replaced whole by a fetch; a verify
-/// clones an `Arc`, so no lock is held across a judgement.
 pub(crate) struct Resource {
     cfg: AccessCfg,
+    // Replaced whole on refresh; readers clone the Arc so no lock is held during verify.
     keys: RwLock<Option<Arc<JwkSet>>>,
 }
 
@@ -322,7 +269,6 @@ impl Resource {
         &self.cfg
     }
 
-    /// Hold `set` as the key set.
     pub(crate) fn hold_keys(&self, set: JwkSet) {
         let set = Arc::new(set);
         let displaced = {
@@ -339,12 +285,6 @@ impl Resource {
             .clone()
     }
 
-    /// Fetch the key set and hold it; the number of entries skipped as unusable. What was held stays on any
-    /// failure.
-    ///
-    /// # Errors
-    /// FAILED: the FETCH's own failure, a status that is not 2xx (`F_UPSTREAM`), a body that is not a key set
-    /// (`F_PROTOCOL`).
     pub(crate) async fn refresh_keys<K: KeysIo>(&self, io: &K) -> Result<usize, Fail> {
         let answer = io
             .get(&self.cfg.jwks_url, self.cfg.max_response)
@@ -363,11 +303,6 @@ impl Resource {
         Ok(skipped)
     }
 
-    /// Judge `req`.
-    ///
-    /// # Errors
-    /// FAILED `F_UNAVAILABLE` when no key set has been fetched and the token does not name a key.
-    /// Host crypto failures are propagated.
     pub(crate) fn judge<C: Crypto + ?Sized>(
         &self,
         crypto: &C,
@@ -512,8 +447,7 @@ impl Resource {
         }))
     }
 
-    /// The request's DPoP proof judged for `token`, bound to `jkt` (RFC 9449 section 4.3, then section 7.1's key
-    /// binding): the replay claim of a proof that holds, or why it does not.
+    // RFC 9449 §4.3 & §7.1 DPoP proof check.
     fn proof<C: Crypto + ?Sized>(
         &self,
         crypto: &C,
@@ -567,8 +501,7 @@ impl Resource {
         if !key.fits(alg) {
             return Ok(Err("the DPoP proof's key does not fit its algorithm"));
         }
-        // The key must be the one the token is bound to before its signature is checked: a proof by any other key
-        // costs no signature verification (an 8192-bit RSA key's included).
+        // Match `jkt` before verifying the signature so unbound proofs cannot trigger expensive RSA verification.
         let thumbprint = busbar_plugin_sdk::codec::base64url_encode(
             &crypto.sha256(thumb_input.as_bytes()).map_err(Fail::from)?,
         );
@@ -625,9 +558,7 @@ impl Resource {
     }
 }
 
-/// The raw payload `nbf` member, checked. Not-before dates before the Unix epoch precede every host clock
-/// reading. A NumericDate with a fraction rounds up (RFC 7519 section 2): the token is valid from the whole
-/// second after it.
+// Pre-epoch `nbf` precedes every host clock reading; fractional `nbf` rounds up toward refusal (RFC 7519 §2).
 fn check_not_before_raw(nbf: Option<BorrowedRaw<'_>>, now: u64) -> Result<(), &'static str> {
     let Some(nbf) = nbf else {
         return Ok(());
@@ -644,7 +575,6 @@ fn check_not_before_raw(nbf: Option<BorrowedRaw<'_>>, now: u64) -> Result<(), &'
     Err("the token's nbf is not a NumericDate")
 }
 
-/// The one audience text to state, or none when the token's audience is several or too long.
 fn audience_text(one: Option<Cow<'_, str>>) -> Result<Option<String>, &'static str> {
     match one {
         Some(text) if text.is_empty() => Err("the token names an empty audience"),
@@ -653,11 +583,7 @@ fn audience_text(one: Option<Cow<'_, str>>) -> Result<Option<String>, &'static s
     }
 }
 
-/// The raw payload `aud` member as the one audience to state: a string, or an array of exactly one string, as
-/// written. An array of multiple nonempty strings states none (core then admits it on no audience-bound route).
-///
-/// # Errors
-/// RFC 9068 section 2.2 makes `aud` required: absent, empty or not strings is a refusal.
+// RFC 9068 §2.2 requires `aud`; multi-valued `aud` returns `None` so audience-bound routes reject it.
 fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'static str> {
     let Some(aud) = aud else {
         return Err("the token names no audience");
@@ -694,11 +620,6 @@ fn audience_of_raw(aud: Option<BorrowedRaw<'_>>) -> Result<Option<String>, &'sta
     }
 }
 
-/// The token's confirmation from the raw payload: `None` when it has no `cnf`, the `jkt` when that is all it
-/// names.
-///
-/// # Errors
-/// A `cnf` that is not an object, or that names a confirmation method this plugin cannot verify.
 fn confirmation_raw(payload: &Members<'_>) -> Result<Option<String>, &'static str> {
     let Some(cnf) = payload.get("cnf") else {
         return Ok(None);
@@ -717,7 +638,7 @@ fn confirmation_raw(payload: &Members<'_>) -> Result<Option<String>, &'static st
     }
 }
 
-/// A proof is valid through its last permitted second. The replay store expires a claim at now + TTL.
+// Include the final valid second (`+ 1`) since replay entries expire at `now + ttl_s`.
 fn proof_ttl(iat: u64, now: u64) -> Option<u64> {
     let until = iat.saturating_add(MAX_PROOF_AGE_S);
     if now > until || iat > now.saturating_add(CLOCK_SKEW_S) {
@@ -726,7 +647,7 @@ fn proof_ttl(iat: u64, now: u64) -> Option<u64> {
     Some(until.saturating_sub(now).saturating_add(1))
 }
 
-/// RFC 9068 section 4: `typ` is `at+jwt` or `application/at+jwt` (media types compare without case).
+// RFC 9068 §4: `at+jwt` or `application/at+jwt` (case-insensitive).
 fn at_jwt(typ: Option<&str>) -> bool {
     let Some(typ) = typ else {
         return false;
@@ -738,8 +659,7 @@ fn at_jwt(typ: Option<&str>) -> bool {
     bare.eq_ignore_ascii_case("at+jwt")
 }
 
-/// Whether `htu` names this request's URL (RFC 9449 section 4.3 (9)): query and fragment ignored, the scheme
-/// `https` and the host compared without case, the default port the same as none, the path exactly.
+// RFC 9449 §4.3 (9): ignore query/fragment, compare scheme/host case-insensitively, drop `:443`, exact path.
 fn htu_matches(htu: &str, authority: &str, path: &str) -> bool {
     let htu = htu.split(['?', '#']).next().unwrap_or_default();
     let Some((scheme, rest)) = htu.split_once("://") else {
@@ -771,7 +691,6 @@ mod tests {
         MAX_PROOF_AGE_S,
     };
 
-    /// `read` over `json` as a raw member, the way the borrowed reader hands one over.
     fn with_raw<R>(json: &str, read: impl FnOnce(BorrowedRaw<'_>) -> R) -> R {
         let mut arena = SecureVec::zeroed(json.len());
         let raw =
