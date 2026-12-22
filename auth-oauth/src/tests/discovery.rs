@@ -5,7 +5,6 @@
 
 use super::*;
 use busbar_plugin_sdk::need::egress;
-use sonic_rs::JsonValueTrait;
 
 const RESOURCE: &str = "http://localhost:7001/api";
 const AS: &str = "http://localhost:7002/tenant1";
@@ -108,10 +107,10 @@ fn a_discovered_connection_reads_the_challenge_registers_completes_and_refreshes
             "http://localhost:7002/tenant1/register".to_owned(),
         ]
     );
-    let registration: sonic_rs::Value = sonic_rs::from_str(&io.posts()[3].1).unwrap();
+    let registration: serde_json::Value = serde_json::from_str(&io.posts()[3].1).unwrap();
     assert_eq!(
         registration,
-        sonic_rs::from_str::<sonic_rs::Value>(&format!(
+        serde_json::from_str::<serde_json::Value>(&format!(
             r#"{{"client_name":"Busbar","redirect_uris":["{HOST_CALLBACK}"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","application_type":"web"}}"#
         ))
         .unwrap()
@@ -179,7 +178,7 @@ fn a_discovered_connection_reads_the_challenge_registers_completes_and_refreshes
         b64url(&[7; 32])
     );
     assert_eq!(form::query_value(&body, "client_secret"), None);
-    let held: sonic_rs::Value = sonic_rs::from_str(&grant).unwrap();
+    let held: serde_json::Value = serde_json::from_str(&grant).unwrap();
     for (key, want) in [
         ("token_endpoint", "http://localhost:7002/tenant1/token"),
         ("client_id", "dyn-1"),
@@ -372,7 +371,7 @@ fn a_registered_or_configured_secret_client_authenticates_as_registered() {
         r#"Bearer resource_metadata="http://localhost:7001/.well-known/oauth-protected-resource/api""#,
     )];
     let (_, state) = run_begin(&io, DISCOVERED, &begin_with(&challenge)).unwrap();
-    let registration: sonic_rs::Value = sonic_rs::from_str(&io.posts()[2].1).unwrap();
+    let registration: serde_json::Value = serde_json::from_str(&io.posts()[2].1).unwrap();
     assert_eq!(
         registration
             .get("token_endpoint_auth_method")
@@ -1548,7 +1547,7 @@ fn a_step_up_with_a_changed_or_absent_redirect_uri_registers_a_new_client() {
         panic!("COMPLETE answers a grant");
     };
     let initial_text = std::str::from_utf8(&initial).unwrap();
-    let initial_json: sonic_rs::Value = sonic_rs::from_str(initial_text).unwrap();
+    let initial_json: serde_json::Value = serde_json::from_str(initial_text).unwrap();
     assert_eq!(
         initial_json.get("redirect_uri").and_then(|v| v.as_str()),
         Some(HOST_CALLBACK)
@@ -1564,7 +1563,7 @@ fn a_step_up_with_a_changed_or_absent_redirect_uri_registers_a_new_client() {
     let answer = mint_with(&refreshed_io, DISCOVERED, &ask).unwrap();
     let refreshed = answer.grant_update.unwrap();
     let refreshed_str = std::str::from_utf8(&refreshed).unwrap();
-    let refreshed_json: sonic_rs::Value = sonic_rs::from_str(refreshed_str).unwrap();
+    let refreshed_json: serde_json::Value = serde_json::from_str(refreshed_str).unwrap();
     assert_eq!(
         refreshed_json.get("redirect_uri").and_then(|v| v.as_str()),
         Some(HOST_CALLBACK)
@@ -1596,10 +1595,10 @@ fn a_step_up_with_a_changed_or_absent_redirect_uri_registers_a_new_client() {
         .unwrap();
     let (url, _) = begin_on(&changed_io, &b, &changed_records).unwrap();
     assert_eq!(registrations(&changed_io), 1);
-    let reg: sonic_rs::Value = sonic_rs::from_str(&changed_io.posts()[2].1).unwrap();
+    let reg: serde_json::Value = serde_json::from_str(&changed_io.posts()[2].1).unwrap();
     assert_eq!(
         reg,
-        sonic_rs::from_str::<sonic_rs::Value>(&format!(
+        serde_json::from_str::<serde_json::Value>(&format!(
             r#"{{"client_name":"Busbar","redirect_uris":["{changed_callback}"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"client_secret_basic","application_type":"web"}}"#
         ))
         .unwrap()
