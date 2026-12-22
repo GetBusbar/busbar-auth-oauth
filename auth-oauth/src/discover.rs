@@ -304,7 +304,7 @@ async fn get<I: Io, T: for<'de> Deserialize<'de>>(
     };
     let reply = io.post(&call).await.map_err(Fail::from)?;
     match reply.status {
-        200..=299 => sonic_rs::from_slice::<T>(&reply.body)
+        200..=299 => serde_json::from_slice::<T>(&reply.body)
             .map(Some)
             .map_err(|_| {
                 upstream("a metadata document is not the JSON object its specification defines")
@@ -859,7 +859,7 @@ async fn register<I: Io>(
         .ok_or_else(|| {
             upstream("the authorization server supports no token endpoint authentication this client can use")
         })?;
-    let body = sonic_rs::to_vec(&Registration {
+    let body = serde_json::to_vec(&Registration {
         client_name: CLIENT_NAME,
         redirect_uris: [redirect_uri],
         grant_types: ["authorization_code", "refresh_token"],

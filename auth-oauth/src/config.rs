@@ -226,7 +226,7 @@ pub(crate) struct Bag {
     pub verify: Option<VerifySettings>,
     // One-shot migration marker written by core; stripped by `migrate::settle` and never re-serialized.
     #[serde(default, rename = "$migrated", skip_serializing)]
-    pub migrated: Option<sonic_rs::Value>,
+    pub migrated: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -305,7 +305,7 @@ pub(crate) enum Instance {
 
 impl Instance {
     pub(crate) fn parse(bag: &[u8]) -> Result<Instance, Fail> {
-        let bag: Bag = sonic_rs::from_slice(bag).map_err(|_| config_refusal(SHAPES))?;
+        let bag: Bag = serde_json::from_slice(bag).map_err(|_| config_refusal(SHAPES))?;
         Instance::from_bag(&bag)
     }
 

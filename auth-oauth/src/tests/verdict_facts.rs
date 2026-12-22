@@ -158,12 +158,12 @@ fn rsa_public_key_requires_an_odd_exponent_in_range() {
 #[test]
 fn rsa_public_jwk_refuses_private_member_names() {
     let public = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"}}"#);
-    let jwk = sonic_rs::from_str(&public).unwrap();
+    let jwk = serde_json::from_str(&public).unwrap();
     assert!(crate::jwks::public_key(&jwk).is_ok());
 
     for name in ["p", "q", "dp", "dq", "qi", "oth"] {
         let entry = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB","{name}":null}}"#);
-        let jwk = sonic_rs::from_str(&entry).unwrap();
+        let jwk = serde_json::from_str(&entry).unwrap();
         assert_eq!(
             crate::jwks::public_key(&jwk).unwrap_err(),
             "the key carries private or symmetric material",
@@ -228,7 +228,7 @@ fn signing_key_declarations_limit_verification_for_embedded_keys() {
         (r#","key_ops":["wrapKey"]"#, false),
     ] {
         let entry = format!(r#"{{"kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB"{declaration}}}"#);
-        let key = sonic_rs::from_str(&entry).unwrap();
+        let key = serde_json::from_str(&entry).unwrap();
         assert_eq!(
             signing_key(&key).is_ok_and(|(key, _)| key.fits(Alg::Rs256)),
             verifies,
@@ -295,7 +295,7 @@ fn jose_objects_require_unique_names_even_for_unknown_members() {
     assert!(JwkSet::parse(br#"{"keys":[],"keys":[]}"#).is_err());
     let fields = format!(r#""kty":"RSA","n":"{RSA_MODULUS}","e":"AQAB""#);
     let bad = format!(r#"{{{fields},"kid":"first","kid":"second"}}"#);
-    let key = sonic_rs::from_str(&bad).unwrap();
+    let key = serde_json::from_str(&bad).unwrap();
     assert!(crate::jwks::public_key(&key).is_err());
     let only = format!(r#"{{"keys":[{bad}]}}"#);
     assert!(JwkSet::parse(only.as_bytes()).is_err());

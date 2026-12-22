@@ -39,7 +39,8 @@ fn rsa_jwk_modulus_requires_at_least_2048_bits() {
         let mut modulus = [1_u8; 256];
         modulus[0] = first_byte;
         let n = b64url(&modulus);
-        let jwk = sonic_rs::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
+        let jwk =
+            serde_json::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
         assert_eq!(
             crate::jwks::public_key(&jwk).is_ok(),
             accepted,
@@ -57,7 +58,8 @@ fn rsa_jwk_modulus_requires_odd_minimally_encoded_bytes() {
     padded.extend([1_u8; 255]);
     for bytes in [even.as_slice(), padded.as_slice()] {
         let n = b64url(bytes);
-        let key = sonic_rs::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
+        let key =
+            serde_json::from_str(&format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB"}}"#)).unwrap();
         assert!(crate::jwks::public_key(&key).is_err());
     }
 }
@@ -85,7 +87,7 @@ fn rsa_signing_jwk_components_are_limited_to_the_host_verifier_widths() {
     let oversized_exponent = format!(
         r#"{{"kty":"RSA","use":"sig","kid":"oversized-exponent","n":"{supported_n}","e":"{oversized_e}"}}"#
     );
-    assert!(signing_key(&sonic_rs::from_str(&supported).unwrap()).is_ok());
+    assert!(signing_key(&serde_json::from_str(&supported).unwrap()).is_ok());
     for (jwk, reason) in [
         (
             &oversized_modulus,
@@ -96,7 +98,7 @@ fn rsa_signing_jwk_components_are_limited_to_the_host_verifier_widths() {
             "the RSA public exponent is longer than 33 bits",
         ),
     ] {
-        let key = sonic_rs::from_str(jwk).unwrap();
+        let key = serde_json::from_str(jwk).unwrap();
         assert!(public_key(&key).is_ok());
         assert_eq!(signing_key(&key).unwrap_err(), reason);
     }
@@ -118,9 +120,8 @@ fn rsa_signing_jwk_components_are_limited_to_the_host_verifier_widths() {
 
 #[test]
 fn every_style_states_its_settings_schema() {
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
     for style in Style::ALL {
-        let schema: sonic_rs::Value = sonic_rs::from_str(style.settings_schema()).unwrap();
+        let schema: serde_json::Value = serde_json::from_str(style.settings_schema()).unwrap();
         assert_eq!(
             schema.get("additionalProperties").and_then(|v| v.as_bool()),
             Some(false),
@@ -131,7 +132,7 @@ fn every_style_states_its_settings_schema() {
             .get("properties")
             .and_then(|p| p.as_object())
             .unwrap();
-        let named: BTreeSet<&str> = properties.iter().map(|(k, _)| k).collect();
+        let named: BTreeSet<&str> = properties.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(named.len(), properties.len(), "{}", style.word());
         let mut want: BTreeSet<&str> = style.reads().iter().copied().collect();
         assert_eq!(want.len(), style.reads().len(), "{}", style.word());
@@ -468,7 +469,7 @@ fn b64url(bytes: &[u8]) -> String {
 
 fn binding(config: &str) -> Binding {
     let bag: crate::config::Bag =
-        sonic_rs::from_slice(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap();
+        serde_json::from_slice(migrate::settle(config.as_bytes()).unwrap().bag()).unwrap();
     Binding::from_bag(&bag).unwrap()
 }
 
@@ -1333,7 +1334,7 @@ impl RsaHost {
             private_key: &'a str,
             token_uri: &'a str,
         }
-        let json = sonic_rs::to_vec(&ServiceAccount {
+        let json = serde_json::to_vec(&ServiceAccount {
             kind: "service_account",
             client_email: RSA_CLIENT_EMAIL,
             private_key: &pem,
@@ -1523,7 +1524,7 @@ fn prepared_grant_skips_refresh_allocations_on_cache_hit() {
     const DISCOVERED_CONN: &str = r#"{"style":"caller-connection","settings":{"resource":"http://localhost:7001/api","redirect_uri":"https://busbar.example/cb"}}"#;
     let conn_binding = binding(DISCOVERED_CONN);
     let conn = conn_binding.connection().unwrap();
-    let grant = sonic_rs::json!({
+    let grant = serde_json::json!({
         "access": "cached-access",
         "refresh": "refresh-secret",
         "expires_at": 1_500,
@@ -1536,7 +1537,7 @@ fn prepared_grant_skips_refresh_allocations_on_cache_hit() {
         "auth": "client_secret_basic",
         "redirect_uri": "https://busbar.example/cb",
     });
-    let raw = sonic_rs::to_vec(&grant).unwrap();
+    let raw = serde_json::to_vec(&grant).unwrap();
 
     match Grant::prepare_outbound(&raw, conn, 1_000, 300).unwrap() {
         crate::connect::PreparedOutcome::Cached { access, cache_s } => {
@@ -3021,10 +3022,9 @@ fn a_converted_key_file_mints_with_the_generated_key_after_the_restart() {
 
 #[test]
 fn verifier_schema_and_parser_treat_null_outbound_members_as_absent() {
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
     let config = br#"{"verify":{"issuer":"as","jwks_url":"https://as.example/keys"},"style":null,"settings":null,"credential":null}"#;
     assert!(migrate::settle(config).is_ok());
-    let schema: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).unwrap();
+    let schema: serde_json::Value = serde_json::from_str(crate::SCHEMA).unwrap();
     let verifier = schema
         .get("oneOf")
         .unwrap()
@@ -3050,8 +3050,8 @@ fn verifier_schema_and_parser_treat_null_outbound_members_as_absent() {
 
 #[test]
 fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
-    let schema: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).expect("the schema is JSON");
+    let schema: serde_json::Value =
+        serde_json::from_str(crate::SCHEMA).expect("the schema is JSON");
     let marker = schema
         .get("properties")
         .and_then(|p| p.get("$migrated"))
@@ -3115,8 +3115,7 @@ fn the_schema_admits_the_core_marker_only_beside_jwt_bearer() {
 
 #[test]
 fn every_style_declares_required_settings_in_its_schema_and_root_schema() {
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
-    let root: sonic_rs::Value = sonic_rs::from_str(crate::SCHEMA).unwrap();
+    let root: serde_json::Value = serde_json::from_str(crate::SCHEMA).unwrap();
     let branch0 = &root["oneOf"].as_array().unwrap()[0];
     let rules = branch0["allOf"].as_array().unwrap();
     for (style, required_keys) in [
@@ -3124,7 +3123,8 @@ fn every_style_declares_required_settings_in_its_schema_and_root_schema() {
         (Style::TokenExchange, vec!["token_url", "resource"]),
         (Style::Connection, vec!["resource", "redirect_uri"]),
     ] {
-        let style_schema: sonic_rs::Value = sonic_rs::from_str(style.settings_schema()).unwrap();
+        let style_schema: serde_json::Value =
+            serde_json::from_str(style.settings_schema()).unwrap();
         assert_eq!(
             style_schema.get("type").and_then(|v| v.as_str()),
             Some("object"),
@@ -3293,9 +3293,8 @@ fn a_mint_reads_the_bound_handle_and_a_failed_secret_read_fails_the_mint() {
 
 #[test]
 fn the_declared_error_numbers_are_the_documented_ones() {
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
-    let catalog: sonic_rs::Value =
-        sonic_rs::from_slice(include_bytes!("../../docs/diagnostics.json"))
+    let catalog: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../docs/diagnostics.json"))
             .expect("a diagnostics catalog");
     let documented: Vec<u16> = catalog
         .as_array()
