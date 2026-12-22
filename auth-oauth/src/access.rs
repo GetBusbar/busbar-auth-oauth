@@ -12,7 +12,6 @@ use busbar_plugin_sdk::json::{BorrowedRaw, JsonType};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::{Deny, Header, Identity, Request as Sent, Sink};
 use busbar_plugin_sdk::typed::{failed, Ctx, Fail, Full};
-use sonic_rs::JsonValueTrait;
 
 use crate::config::AccessCfg;
 use crate::io::KeysIo;

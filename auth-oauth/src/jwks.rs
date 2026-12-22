@@ -10,8 +10,147 @@ use std::collections::{BTreeSet, HashSet};
 use busbar_plugin_sdk::host::{Key, Sig};
 use busbar_plugin_sdk::json::{BorrowedRaw, JsonType};
 use busbar_plugin_sdk::secure::SecureVec;
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use sonic_rs::{JsonContainerTrait, JsonNumberTrait, JsonValueTrait, Number, Value};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::Number;
+
+/// A JSON value that retains every object member in document order (including duplicate keys),
+/// so JOSE/JWK uniqueness checks see repeated member names before any lookup.
+#[derive(Clone, Debug)]
+pub(crate) enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub(crate) fn is_object(&self) -> bool {
+        matches!(self, Self::Object(_))
+    }
+
+    pub(crate) fn as_object(&self) -> Option<&[(String, Value)]> {
+        match self {
+            Self::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_number(&self) -> Option<&Number> {
+        match self {
+            Self::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        self.as_object()?
+            .iter()
+            .find_map(|(k, v)| (k == name).then_some(v))
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Value::Number(Number::from(v)))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Value::Number(Number::from(v)))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                if let Some((first_key, first_val)) = map.next_entry::<String, Value>()? {
+                    if first_key == "$serde_json::private::Number" {
+                        if let Value::String(ref raw) = first_val {
+                            let next = map.next_entry::<String, Value>()?;
+                            if next.is_none() {
+                                if let Ok(number) = serde_json::from_str::<Number>(raw) {
+                                    return Ok(Value::Number(number));
+                                }
+                            }
+                            entries.push((first_key, first_val));
+                            if let Some(entry) = next {
+                                entries.push(entry);
+                            }
+                        } else {
+                            entries.push((first_key, first_val));
+                        }
+                    } else {
+                        entries.push((first_key, first_val));
+                    }
+                }
+                while let Some(entry) = map.next_entry::<String, Value>()? {
+                    entries.push(entry);
+                }
+                Ok(Value::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
 
 // RFC 7518 §3.3 / §3.5 2048-bit RSA floor and host verifier 8192-bit ceiling.
 const RSA_MIN_MODULUS_BYTES: usize = 256;
@@ -266,7 +405,7 @@ impl JwkSet {
     // Skip unusable entries (RFC 7517 §5); allow empty signing sets only if empty or solely public encryption keys.
     pub(crate) fn parse(body: &[u8]) -> Result<JwkSet, &'static str> {
         let value: Value =
-            sonic_rs::from_slice(body).map_err(|_| "the key set is not a JSON document")?;
+            serde_json::from_slice(body).map_err(|_| "the key set is not a JSON document")?;
         if !unique_object(&value) {
             return Err("the key set must be an object with unique member names");
         }
@@ -563,7 +702,7 @@ pub(crate) fn date_of(raw: BorrowedRaw<'_>, round: Round) -> Option<u64> {
     if raw.kind() != JsonType::Number {
         return None;
     }
-    whole_seconds(&sonic_rs::from_str::<Number>(raw.as_json()).ok()?, round)
+    whole_seconds(&serde_json::from_str::<Number>(raw.as_json()).ok()?, round)
 }
 
 pub(crate) struct Compact<'t> {
@@ -650,8 +789,8 @@ impl<'t> Jws<'t> {
         }
         #[cfg(test)]
         dom_work::bump(2);
-        let header_value: Value = sonic_rs::from_slice(&decode(header)?).ok()?;
-        let payload_value: Value = sonic_rs::from_slice(&decode(payload)?).ok()?;
+        let header_value: Value = serde_json::from_slice(&decode(header)?).ok()?;
+        let payload_value: Value = serde_json::from_slice(&decode(payload)?).ok()?;
         if !header_value.is_object() || !payload_value.is_object() {
             return None;
         }
@@ -686,7 +825,7 @@ impl<'t> Jws<'t> {
         self.payload
             .get(name)
             .and_then(|v| v.as_number())
-            .and_then(|n| whole_seconds(&n, round))
+            .and_then(|n| whole_seconds(n, round))
     }
 
     pub(crate) fn signature_for(&self, alg: Alg) -> Option<SecureVec> {

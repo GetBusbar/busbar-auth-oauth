@@ -6,7 +6,6 @@
 
 use busbar_plugin_sdk::fail::Fail;
 use serde::Serialize;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use crate::config::{config_refusal, drop_unread, Bag, Binding, Instance, Settings, Style, SHAPES};
 use crate::io::Io;
@@ -33,7 +32,7 @@ impl Settled {
 }
 
 pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
-    let mut bag: Bag = sonic_rs::from_slice(config).map_err(|_| config_refusal(SHAPES))?;
+    let mut bag: Bag = serde_json::from_slice(config).map_err(|_| config_refusal(SHAPES))?;
     let mut notes = Vec::new();
     let mut changed = false;
     // Strip `$migrated` without marking `changed`; core strips it regardless when settling unchanged bags.
@@ -57,7 +56,7 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
         Some(marker) => legacy_slots(marker, style)?,
         None => false,
     };
-    let canonical = sonic_rs::to_vec(&bag)
+    let canonical = serde_json::to_vec(&bag)
         .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
     Ok(Settled {
         notes,
@@ -67,7 +66,7 @@ pub(crate) fn settle(config: &[u8]) -> Result<Settled, Fail> {
     })
 }
 
-fn legacy_slots(marker: &sonic_rs::Value, style: Option<Style>) -> Result<bool, Fail> {
+fn legacy_slots(marker: &serde_json::Value, style: Option<Style>) -> Result<bool, Fail> {
     let only_legacy = marker
         .as_object()
         .is_some_and(|members| members.len() == 1 && marker.get("legacy").is_some());
@@ -173,14 +172,14 @@ struct FileRef<'a> {
 
 impl Settled {
     fn convert_key_file(&mut self, path: &str) -> Result<(), Fail> {
-        let bag: Bag = sonic_rs::from_slice(&self.canonical)
+        let bag: Bag = serde_json::from_slice(&self.canonical)
             .map_err(|_| config_refusal("config: expected {style, credential, settings}"))?;
         let converted = FileBag {
             style: bag.style.as_deref().unwrap_or_default(),
             credential: FileRef { file: path },
             settings: &bag.settings,
         };
-        self.canonical = sonic_rs::to_vec(&converted)
+        self.canonical = serde_json::to_vec(&converted)
             .map_err(|_| config_refusal("config: the converted bag could not be written"))?;
         self.changed = true;
         self.notes.push(KEY_FILE_NOTE.to_owned());
