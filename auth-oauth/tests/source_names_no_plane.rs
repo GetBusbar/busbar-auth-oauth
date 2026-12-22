@@ -205,3 +205,24 @@ fn the_locked_sdk_matches_the_declared_runtime() {
         );
     }
 }
+
+#[test]
+fn the_contributing_guide_names_the_declared_sdk_tag() {
+    let runtime = include_str!("../../.busbar-ref")
+        .split_whitespace()
+        .next()
+        .expect("the runtime selector includes a tag or revision");
+    // CI writes the resolved engine commit into `.busbar-ref` before it builds; the guide names only the tag.
+    let by_rev = runtime.len() == 40 && runtime.bytes().all(|b| b.is_ascii_hexdigit());
+    let guide = include_str!("../../CONTRIBUTING.md");
+    if !by_rev {
+        assert!(
+            guide.contains(&format!("`{runtime}`")),
+            "CONTRIBUTING.md must name the `.busbar-ref` value `{runtime}`"
+        );
+    }
+    assert!(
+        !guide.contains("candidate"),
+        "CONTRIBUTING.md names a selector that `.busbar-ref` does not hold"
+    );
+}

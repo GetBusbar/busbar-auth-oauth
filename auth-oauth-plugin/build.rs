@@ -72,6 +72,8 @@ fn is_banned_ident(ident: &str) -> bool {
     })
 }
 
+// The nearest lock at or above this package. Built as a dependency, that is the lock of the checkout this package
+// came in, not the consuming workspace's: a consumer must gate its own lock (its own copy of this gate, or cargo-deny).
 fn find_lockfile(start: &Path) -> Option<PathBuf> {
     let mut dir = Some(start);
     while let Some(cur) = dir {
@@ -431,9 +433,12 @@ fn check_lock_bfs(
     dev_only_deps: &BTreeSet<String>,
     lock_path: &Path,
 ) {
-    let Ok(lock_text) = fs::read_to_string(lock_path) else {
-        return;
-    };
+    let lock_text = fs::read_to_string(lock_path).unwrap_or_else(|e| {
+        panic!(
+            "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: cannot read {}: {e}",
+            lock_path.display()
+        )
+    });
     let graph = parse_lock_graph(&lock_text);
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<Vec<String>> = VecDeque::new();
@@ -503,145 +508,329 @@ fn scan_source_file(path: &Path) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
-    let mut in_block_comment = false;
-    let mut pending_cfg_test = false;
-    let mut test_brace_depth: usize = 0;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let code = strip_comments(raw_line, &mut in_block_comment);
-        let trimmed = code.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if test_brace_depth > 0 {
-            for ch in trimmed.chars() {
-                if ch == '{' {
-                    test_brace_depth += 1;
-                } else if ch == '}' {
-                    test_brace_depth = test_brace_depth.saturating_sub(1);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") {
-            let r = rest.trim();
-            if r.contains('{') {
-                let opens = r.chars().filter(|&c| c == '{').count();
-                let closes = r.chars().filter(|&c| c == '}').count();
-                test_brace_depth = opens.saturating_sub(closes);
-                pending_cfg_test = false;
-            } else {
-                pending_cfg_test = !r.ends_with(';');
-            }
-            continue;
-        }
-        if pending_cfg_test {
-            if trimmed.starts_with("#[") {
-                continue;
-            }
-            if trimmed.contains('{') {
-                let opens = trimmed.chars().filter(|&c| c == '{').count();
-                let closes = trimmed.chars().filter(|&c| c == '}').count();
-                test_brace_depth = opens.saturating_sub(closes);
-                pending_cfg_test = false;
-                continue;
-            }
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-                continue;
-            }
-            continue;
-        }
-        if let Some(hit) = find_banned_reference(trimmed) {
-            panic!(
-                "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crypto reference '{}' at {}:{}",
-                hit,
-                path.display(),
-                idx + 1
-            );
-        }
+    if let Some((line, hit)) = find_banned_reference(&production_tokens(&tokenize(&text))) {
+        panic!(
+            "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crypto reference '{}' at {}:{}",
+            hit,
+            path.display(),
+            line
+        );
     }
 }
 
-fn strip_comments(line: &str, in_block_comment: &mut bool) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token<'a> {
+    Ident(&'a str),
+    PathSep,
+    Punct(u8),
+}
+
+// Code tokens with their 1-based lines; comments, lifetimes and string and char literals yield none.
+fn tokenize(text: &str) -> Vec<(usize, Token<'_>)> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut line = 1;
     let mut i = 0;
     while i < bytes.len() {
-        if *in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
+        let start = i;
+        let mut token = None;
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
             }
-            continue;
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(bytes, i),
+            b'"' => i = string_end(bytes, i),
+            b'\'' => i = quote_end(text, i),
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                i += 2;
+                token = Some(Token::PathSep);
+            }
+            b if is_ident_byte(b) => {
+                if let Some(end) = raw_string_end(bytes, i) {
+                    i = end;
+                } else {
+                    // The raw identifier `r#name` is the name `name`.
+                    if bytes[i..].starts_with(b"r#")
+                        && bytes.get(i + 2).is_some_and(|b| is_ident_byte(*b))
+                    {
+                        i += 2;
+                    }
+                    let name = i;
+                    i = ident_end(bytes, i);
+                    token = Some(Token::Ident(&text[name..i]));
+                }
+            }
+            b => {
+                i += 1;
+                if !b.is_ascii_whitespace() {
+                    token = Some(Token::Punct(b));
+                }
+            }
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
+        if let Some(token) = token {
+            tokens.push((line, token));
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
+        // A literal ending in a dangling escape may step past the end of the text.
+        i = i.min(bytes.len());
+        line += bytes[start..i].iter().filter(|b| **b == b'\n').count();
     }
-    out
+    tokens
 }
 
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
 }
 
-fn find_banned_reference(line: &str) -> Option<&str> {
-    if let Some(after) = line.strip_prefix("extern crate ") {
-        let name = after
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        if is_banned_ident(name) {
-            return Some(name);
-        }
+fn ident_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && is_ident_byte(bytes[i]) {
+        i += 1;
     }
-    let bytes = line.as_bytes();
-    let mut i = 0;
+    i
+}
+
+fn block_comment_end(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            let ident = &line[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j + 1 < bytes.len()
-                && bytes[j] == b':'
-                && bytes[j + 1] == b':'
-                && is_banned_ident(ident)
-            {
-                return Some(ident);
+        if bytes[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                break;
             }
         } else {
             i += 1;
         }
     }
+    i
+}
+
+// `open` is the opening quote of a string with escapes.
+fn string_end(bytes: &[u8], open: usize) -> usize {
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+// The end of the raw string (`r"`, `br#"`, `cr##"`, ...) starting at `start`, if one does.
+fn raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = &bytes[start..];
+    let prefix = if rest.starts_with(b"r") {
+        1
+    } else if rest.starts_with(b"br") || rest.starts_with(b"cr") {
+        2
+    } else {
+        return None;
+    };
+    let hashes = hash_run(&rest[prefix..]);
+    if rest.get(prefix + hashes) != Some(&b'"') {
+        return None;
+    }
+    let mut i = prefix + hashes + 1;
+    while i < rest.len() {
+        if rest[i] == b'"' && hash_run(&rest[i + 1..]) >= hashes {
+            return Some(start + i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn hash_run(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|b| **b == b'#').count()
+}
+
+// `open` is a single quote: the end of the char literal or the lifetime it opens.
+fn quote_end(text: &str, open: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut chars = text[open + 1..].chars();
+    match (chars.next(), chars.next()) {
+        (Some('\\'), _) => {
+            // The escaped character may itself be a quote.
+            let mut i = open + 3;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            i + 1
+        }
+        (Some(c), Some('\'')) => open + 1 + c.len_utf8() + 1,
+        _ => ident_end(bytes, open + 1),
+    }
+}
+
+const CFG_TEST: [Token<'static>; 7] = [
+    Token::Punct(b'#'),
+    Token::Punct(b'['),
+    Token::Ident("cfg"),
+    Token::Punct(b'('),
+    Token::Ident("test"),
+    Token::Punct(b')'),
+    Token::Punct(b']'),
+];
+
+// Everything outside the items marked `#[cfg(test)]`.
+fn production_tokens<'a>(tokens: &[(usize, Token<'a>)]) -> Vec<(usize, Token<'a>)> {
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let marked = (0..CFG_TEST.len()).all(|k| token_at(tokens, i + k) == Some(CFG_TEST[k]));
+        if marked {
+            i = item_end(tokens, i + CFG_TEST.len());
+        } else {
+            kept.push(tokens[i]);
+            i += 1;
+        }
+    }
+    kept
+}
+
+fn token_at<'a>(tokens: &[(usize, Token<'a>)], i: usize) -> Option<Token<'a>> {
+    tokens.get(i).map(|(_, token)| *token)
+}
+
+// The end of the bracketed group opening at `open`.
+fn group_end(tokens: &[(usize, Token<'_>)], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, (_, token)) in tokens.iter().enumerate().skip(open) {
+        match token {
+            Token::Punct(b'(' | b'[' | b'{') => depth += 1,
+            Token::Punct(b')' | b']' | b'}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+// The end of the item, statement, field, variant, parameter or match arm starting at `at`: past its body, `;` or
+// `,`, or at the bracket that closes the item around it.
+fn item_end(tokens: &[(usize, Token<'_>)], at: usize) -> usize {
+    let mut i = at;
+    loop {
+        i = match (token_at(tokens, i), token_at(tokens, i + 1)) {
+            (Some(Token::Punct(b'#')), Some(Token::Punct(b'['))) => group_end(tokens, i + 1),
+            (Some(Token::Ident("pub")), Some(Token::Punct(b'('))) => group_end(tokens, i + 1),
+            (Some(Token::Ident("pub")), _) => i + 1,
+            _ => break,
+        };
+    }
+    // Items and statements separate generics and bounds with commas; only the other forms end at one.
+    let comma_ends = !matches!(
+        token_at(tokens, i),
+        Some(Token::Ident(
+            "async"
+                | "const"
+                | "enum"
+                | "extern"
+                | "fn"
+                | "impl"
+                | "let"
+                | "mod"
+                | "static"
+                | "struct"
+                | "trait"
+                | "type"
+                | "union"
+                | "use"
+        ))
+    );
+    while let Some(token) = token_at(tokens, i) {
+        match token {
+            Token::Punct(b'{') => {
+                i = group_end(tokens, i);
+                // `S { .. } =>`, `use a::{..};`, `if .. {..} else {..}` and the like go on after a brace group.
+                let goes_on = matches!(
+                    token_at(tokens, i),
+                    Some(Token::Punct(b'=' | b'.' | b'?' | b';' | b',') | Token::Ident("else"))
+                );
+                if !goes_on {
+                    return i;
+                }
+            }
+            Token::Punct(b'(' | b'[') => i = group_end(tokens, i),
+            Token::Punct(b')' | b']' | b'}') => return i,
+            Token::Punct(b';') => return i + 1,
+            Token::Punct(b',') if comma_ends => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+// A banned crate named as a path segment (`ring::..`) or as the root of a `use` or `extern crate` item.
+fn find_banned_reference<'a>(tokens: &[(usize, Token<'a>)]) -> Option<(usize, &'a str)> {
+    for (i, (line, token)) in tokens.iter().enumerate() {
+        let Token::Ident(ident) = *token else {
+            continue;
+        };
+        let next = token_at(tokens, i + 1);
+        // `use` goes first: in `use ::ring as r;` it too is followed by a `::`.
+        let named = match ident {
+            "extern" if next == Some(Token::Ident("crate")) => match token_at(tokens, i + 2) {
+                Some(Token::Ident(name)) => Some(name),
+                _ => None,
+            },
+            "use" => banned_use_root(tokens, i + 1),
+            _ if next == Some(Token::PathSep) => Some(ident),
+            _ => None,
+        };
+        if let Some(name) = named.filter(|name| is_banned_ident(name)) {
+            return Some((*line, name));
+        }
+    }
     None
+}
+
+// The banned crate, if any, at a root of the `use` tree starting at `at`.
+fn banned_use_root<'a>(tokens: &[(usize, Token<'a>)], at: usize) -> Option<&'a str> {
+    match token_at(tokens, at)? {
+        Token::PathSep => banned_use_root(tokens, at + 1),
+        Token::Ident(name) => is_banned_ident(name).then_some(name),
+        Token::Punct(b'{') => {
+            let end = group_end(tokens, at);
+            let mut member = at + 1;
+            while member < end {
+                if let Some(name) = banned_use_root(tokens, member) {
+                    return Some(name);
+                }
+                while member < end && token_at(tokens, member) != Some(Token::Punct(b',')) {
+                    member = match token_at(tokens, member) {
+                        Some(Token::Punct(b'{')) => group_end(tokens, member),
+                        _ => member + 1,
+                    };
+                }
+                member += 1;
+            }
+            None
+        }
+        Token::Punct(_) => None,
+    }
 }
 
 fn main() {
     println!("cargo::rerun-if-changed=Cargo.toml");
     println!("cargo::rerun-if-changed=src");
+    println!("cargo::rerun-if-env-changed=BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV");
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let pkg_name = env::var("CARGO_PKG_NAME").expect("Cargo sets CARGO_PKG_NAME");
-    let include_dev = env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
-        || env::var("BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+    // This workspace's `.cargo/config.toml` sets the switch, so its own builds judge dev-dependencies; a build of
+    // this crate as a dependency elsewhere does not.
+    let include_dev = env::var("BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV").is_ok_and(|v| v == "1");
 
     let manifest_path = manifest_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)
@@ -669,10 +858,14 @@ fn main() {
         }
     }
 
-    if let Some(lock_path) = find_lockfile(&manifest_dir) {
-        println!("cargo::rerun-if-changed={}", lock_path.display());
-        check_lock_bfs(&pkg_name, &direct_deps, &dev_only_deps, &lock_path);
-    }
+    let lock_path = find_lockfile(&manifest_dir).unwrap_or_else(|| {
+        panic!(
+            "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: no Cargo.lock at or above {}",
+            manifest_dir.display()
+        )
+    });
+    println!("cargo::rerun-if-changed={}", lock_path.display());
+    check_lock_bfs(&pkg_name, &direct_deps, &dev_only_deps, &lock_path);
 
     scan_source_dir(&manifest_dir.join("src"));
 }

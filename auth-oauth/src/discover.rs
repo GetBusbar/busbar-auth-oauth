@@ -399,6 +399,8 @@ pub(crate) async fn discover<I: Io>(
         }
     }
 
+    let foreign_issuer =
+        || security("the resource names an authorization server other than the configured issuer");
     let (issuer, resource, prm_scopes, revision_2025_03_26) = match prm {
         Some(prm) => {
             let published = prm
@@ -410,15 +412,22 @@ pub(crate) async fn discover<I: Io>(
                     "the protected resource metadata names a resource other than the configured one",
                 ));
             }
-            let issuer = prm
+            let mut servers = prm
                 .authorization_servers
-                .and_then(|servers| servers.into_iter().next())
-                .filter(|issuer| {
-                    usable(issuer) && Url::parse(issuer).is_ok_and(|u| u.query().is_none())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|server| {
+                    usable(server) && Url::parse(server).is_ok_and(|u| u.query().is_none())
                 })
-                .ok_or_else(|| {
-                    upstream("the protected resource metadata names no usable authorization server")
-                })?;
+                .peekable();
+            if servers.peek().is_none() {
+                return Err(upstream(
+                    "the protected resource metadata names no usable authorization server",
+                ));
+            }
+            let issuer = servers
+                .find(|server| conn.allows_issuer(server))
+                .ok_or_else(foreign_issuer)?;
             (issuer, published, prm.scopes_supported, false)
         }
         // Revision 2025-03-26 fallback: resource origin acts as authorization server when no PRM is published.
@@ -430,9 +439,7 @@ pub(crate) async fn discover<I: Io>(
     };
 
     if !conn.allows_issuer(&issuer) {
-        return Err(security(
-            "the resource names an authorization server other than the configured issuer",
-        ));
+        return Err(foreign_issuer());
     }
 
     let issuer_url =
@@ -714,8 +721,11 @@ async fn client<I: Io>(
     enum Lookup {
         Remembered(String),
         Wait(Arc<Mutex<InFlightState>>),
-        Register(Arc<Mutex<InFlightState>>),
+        Register(Option<Arc<Mutex<InFlightState>>>),
     }
+    // Cleared once a registration this login waited on left no client to share: it then registers on its own, so
+    // the logins that waited together do not register one after another.
+    let mut coalesce = true;
     loop {
         let action = conn.registered.lock().ok().map(|mut held| {
             if let Some(id) = held
@@ -730,12 +740,15 @@ async fn client<I: Io>(
             {
                 return Lookup::Remembered(id);
             }
+            if !coalesce {
+                return Lookup::Register(None);
+            }
             if let Some((_, shared)) = held.in_flight.iter().find(|(k, _)| k == &key) {
                 return Lookup::Wait(Arc::clone(shared));
             }
             let shared = Arc::new(Mutex::new(InFlightState::default()));
             held.in_flight.push((key.clone(), Arc::clone(&shared)));
-            Lookup::Register(shared)
+            Lookup::Register(Some(shared))
         });
         match action {
             Some(Lookup::Remembered(id)) => {
@@ -753,15 +766,15 @@ async fn client<I: Io>(
                         auth: TokenAuth::None,
                     });
                 }
-                continue;
+                coalesce = false;
             }
             Some(Lookup::Register(shared)) => {
-                let mut guard = InFlightGuard {
+                let mut guard = shared.map(|shared| InFlightGuard {
                     conn,
                     key,
                     shared,
                     completed: false,
-                };
+                });
                 let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
                     return Err(upstream(
                         "the authorization server offers no client registration this connection can use; configure its \
@@ -792,7 +805,9 @@ async fn client<I: Io>(
                         );
                     }
                 }
-                guard.finish(public_id);
+                if let Some(guard) = &mut guard {
+                    guard.finish(public_id);
+                }
                 return Ok(client);
             }
             None => {

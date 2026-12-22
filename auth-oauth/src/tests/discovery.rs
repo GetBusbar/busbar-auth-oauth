@@ -976,6 +976,121 @@ fn concurrent_confidential_registrations_stay_isolated() {
     assert_eq!(conn.registered.lock().unwrap().remembered.len(), 0);
 }
 
+// Holds its login's `/register` POST until the test releases it.
+struct HeldRegister<'a> {
+    script: &'a Script,
+    posted: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> HeldRegister<'a> {
+    fn new(script: &'a Script) -> Self {
+        Self {
+            script,
+            posted: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn posted(&self) -> bool {
+        self.posted.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Io for HeldRegister<'_> {
+    fn now_s(&self) -> u64 {
+        self.script.now_s()
+    }
+
+    fn sign_rs256(&self, pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, Fail> {
+        self.script.sign_rs256(pkcs8, msg)
+    }
+
+    fn random(&self, buf: &mut [u8]) -> Result<(), Fail> {
+        self.script.random(buf)
+    }
+
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], Fail> {
+        self.script.sha256(data)
+    }
+
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        self.script.secret(handle).await
+    }
+
+    async fn post(&self, call: &TokenCall<'_>) -> Result<TokenReply, NeedErr> {
+        if call.url.ends_with("/register") {
+            self.posted.store(true, Ordering::SeqCst);
+            std::future::poll_fn(|_| {
+                if self.released.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        self.script.post(call).await
+    }
+}
+
+#[test]
+fn logins_that_waited_on_a_registration_they_cannot_share_register_at_once() {
+    let confidential = r#"{"client_id":"conf","client_secret":"shh","token_endpoint_auth_method":"client_secret_basic"}"#;
+    // The first registration either issues a confidential client or is refused.
+    for (status, body) in [(201, confidential), (503, "")] {
+        let b = binding(DISCOVERED);
+        let conn = b.connection().unwrap();
+        let script = |status: u16, body: &str| {
+            Script::new(5_000, "")
+                .reply(200, &[], &prm(RESOURCE, AS, ""))
+                .reply(200, &[], &server_metadata(AS, ""))
+                .reply(status, &[], body)
+                .draw([4; 32])
+        };
+        let scripts = [
+            script(status, body),
+            script(201, confidential),
+            script(201, confidential),
+        ];
+        let ios = scripts.each_ref().map(HeldRegister::new);
+        let begin = begin_with(&[]);
+        let mut logins = ios.each_ref().map(|io| {
+            Box::pin(connect::login(
+                io,
+                conn,
+                login_in(kind::LOGIN_BEGIN, &begin),
+            ))
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        for login in &mut logins {
+            assert!(login.as_mut().poll(&mut cx).is_pending());
+        }
+        let posted = || ios.each_ref().map(|io| io.posted());
+        assert_eq!(posted(), [true, false, false], "{status}: one registrant");
+
+        ios[0].release();
+        assert!(logins[0].as_mut().poll(&mut cx).is_ready());
+        for login in &mut logins[1..] {
+            assert!(login.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(posted(), [true, true, true], "{status}: both waiters");
+
+        for (io, login) in ios.iter().zip(&mut logins).skip(1) {
+            io.release();
+            assert!(matches!(
+                login.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(LoginAnswer::Redirect { .. }))
+            ));
+        }
+        assert_eq!(scripts.each_ref().map(registrations), [1, 1, 1]);
+    }
+}
+
 #[test]
 fn incompatible_fixed_endpoint_scope_is_refused_before_dynamic_registration() {
     let fixed_meta = server_metadata(AS, "").replace(
@@ -1480,6 +1595,48 @@ fn the_discovered_scope_follows_its_precedence_and_the_first_authorization_serve
     assert_eq!(
         server_url,
         "http://localhost:7002/.well-known/oauth-authorization-server/tenant1"
+    );
+}
+
+#[test]
+fn the_pinned_or_the_first_usable_authorization_server_is_used() {
+    let begin = |config: &str, servers: &str| {
+        let io = Script::new(5_000, "")
+            .reply(
+                200,
+                &[],
+                &format!(r#"{{"resource":"{RESOURCE}","authorization_servers":{servers}}}"#),
+            )
+            .reply(200, &[], &server_metadata(AS, ""))
+            .reply(201, &[], r#"{"client_id":"dyn-1"}"#)
+            .draw([4; 32]);
+        let result = run_begin(&io, config, &begin_with(&[]));
+        (result, urls(&io))
+    };
+    let pinned = discovered_with(&format!(r#""issuer":"{AS}""#));
+    let second = "http://localhost:7002/.well-known/oauth-authorization-server/tenant1";
+    for (config, servers) in [
+        (
+            pinned.as_str(),
+            format!(r#"["http://localhost:7003","{AS}"]"#),
+        ),
+        (DISCOVERED, format!(r#"["http://as.example","{AS}"]"#)),
+        (DISCOVERED, format!(r#"["{AS}?tenant=a","{AS}"]"#)),
+    ] {
+        let (result, urls) = begin(config, &servers);
+        assert!(result.is_ok(), "{servers}: {:?}", result.err());
+        assert_eq!(urls[1], second, "{servers}");
+    }
+
+    // A pin that no entry names is refused before any of them is read.
+    let (result, urls) = begin(
+        &pinned,
+        r#"["http://localhost:7003","http://localhost:7004"]"#,
+    );
+    let fail = fail_of(result);
+    assert_eq!(
+        (fail.status(), fail.code(), urls.len()),
+        (Status::REFUSED, kind::SECURITY_CHECK, 1)
     );
 }
 

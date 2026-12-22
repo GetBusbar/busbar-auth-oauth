@@ -91,10 +91,16 @@ secrets = [{ pointer = "/credential", value = "client:secret" }]
 
 [[migrate]]
 name = "refused: a connection with a credential"
-bag = '{"style":"caller-connection","credential":{"env":"X"},"settings":{}}'
+bag = '{"style":"caller-connection","credential":{"env":"X"},"settings":{"resource":"https://rs.example","redirect_uri":"https://busbar.example/cb"}}'
 expect = { refused = "R_CONFIG" }
 [migrate.needs]
 secrets = [{ pointer = "/credential", value = "client:secret" }]
+
+# The same settings without the credential, so the credential is the one thing the case above refuses.
+[[migrate]]
+name = "a discovered connection without a credential is current"
+bag = '{"style":"caller-connection","settings":{"resource":"https://rs.example","redirect_uri":"https://busbar.example/cb"}}'
+expect = { settled = {} }
 
 [[migrate]]
 name = "refused: a key the style does not read"
