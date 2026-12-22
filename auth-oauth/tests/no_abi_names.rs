@@ -198,3 +198,28 @@ fn the_source_names_no_sdk_wire_path() {
         found.join("\n")
     );
 }
+
+#[test]
+fn a_renamed_sdk_root_is_refused() {
+    for src in [
+        "use busbar_plugin_sdk as sdk; fn f() { sdk::ffi::x(); }",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::{fail::Fail, self as sdk};",
+        "extern crate busbar_plugin_sdk as sdk;",
+    ] {
+        assert!(!scan(src).is_empty(), "{src}");
+    }
+    assert!(scan("use busbar_plugin_sdk::auth::{self as kind};").is_empty());
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_source_after_it() {
+    assert!(!scan("fn r#type() {} use busbar_plugin_sdk::ffi::X;").is_empty());
+    assert!(!scan("use busbar_plugin_sdk::r#ffi::X;").is_empty());
+    for quoted in [
+        r###"const S: &str = r#"use busbar_plugin_sdk::ffi::X;"#;"###,
+        r###"const S: &[u8] = br#"use busbar_plugin_sdk::ffi::X;"#;"###,
+    ] {
+        assert!(scan(quoted).is_empty(), "{quoted}");
+    }
+}

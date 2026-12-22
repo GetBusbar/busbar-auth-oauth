@@ -2638,6 +2638,12 @@ fn a_discovered_issuer_pin_with_a_query_and_a_dotted_metadata_document_are_refus
         "https://busbar.example/oauth/../client.json",
         "https://busbar.example/./client.json",
         "https://busbar.example/oauth/%2E%2e/client.json",
+        // JSON escapes: the configured value holds the control character itself.
+        r"https://busbar.example/a/.\t./client.json",
+        r"https://busbar.example/client.json\n",
+        " https://busbar.example/client.json",
+        "https:busbar.example/client.json",
+        "https:busbar.example/a/../client.json",
     ] {
         let fail = fail_of(migrate::settle(
             with(&format!(r#""client_id_metadata_document":"{url}""#)).as_bytes(),
