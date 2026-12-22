@@ -37,13 +37,22 @@ enum Tok {
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+    for (i, (line, tok)) in toks.iter().enumerate() {
+        if *tok != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        if renamed(&toks, i) {
+            found.push((*line, format!("{ROOT} as")));
+        } else if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
         }
     }
     found
+}
+
+// Whether the name at `at` is given another one: an alias of the crate root would hide every path below it.
+fn renamed(toks: &[(usize, Tok)], at: usize) -> bool {
+    matches!(toks.get(at + 1), Some((_, Tok::Word(word))) if word == "as")
 }
 
 fn walk_tree(
@@ -55,7 +64,8 @@ fn walk_tree(
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            if banned(&prefix[1..]) {
+            let root_alias = prefix.len() == 2 && seg == "self" && renamed(toks, at);
+            if root_alias || banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
             }
             let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
@@ -118,14 +128,27 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    let next = ahead.next();
+                    if next == Some('"') {
+                        chars = ahead;
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    // The raw identifier `r#name` is the word `name`.
+                    let names = next.is_some_and(|c| c.is_alphabetic() || c == '_');
+                    if word == "r" && hashes == 1 && names {
+                        chars.next();
+                        word.clear();
+                        while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                            word.push(c);
+                        }
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }

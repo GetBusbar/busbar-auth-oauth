@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs");
+const PLUGIN_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "-plugin/build.rs");
 const INCLUDE_DEV: &str = "BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV";
 
 struct Package<'a> {
@@ -121,6 +122,15 @@ impl Drop for Gate {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.package);
     }
+}
+
+#[test]
+fn both_crates_run_the_same_gate() {
+    let read = |path: &str| fs::read_to_string(path).expect("read a build script");
+    assert!(
+        read(SCRIPT) == read(PLUGIN_SCRIPT),
+        "auth-oauth/build.rs and auth-oauth-plugin/build.rs must be identical"
+    );
 }
 
 #[test]
