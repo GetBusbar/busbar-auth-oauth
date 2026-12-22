@@ -53,7 +53,7 @@ dependencies = [
  "busbar-plugin-sdk",
  "percent-encoding",
  "serde",
- "sonic-rs",
+ "serde_json",
  "tikv-jemallocator",
  "url",
  "zeroize",
@@ -71,7 +71,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=fd5897400cf0f475968dfe7fbc53606b5c8ed672#fd5897400cf0f475968dfe7fbc53606b5c8ed672"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=78b746973103cad7b7053e82772a7e88e3cc7776#78b746973103cad7b7053e82772a7e88e3cc7776"
 dependencies = [
  "loom",
  "zerocopy",
@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=fd5897400cf0f475968dfe7fbc53606b5c8ed672#fd5897400cf0f475968dfe7fbc53606b5c8ed672"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=78b746973103cad7b7053e82772a7e88e3cc7776#78b746973103cad7b7053e82772a7e88e3cc7776"
 dependencies = [
  "arc-swap",
  "base64",
@@ -574,6 +574,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]

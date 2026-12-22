@@ -491,6 +491,9 @@ fn client_metadata_url(url: &str) -> Result<(), Fail> {
              user information",
         )
     };
+    // `Url::parse` drops whitespace and control characters and supplies a missing `//`, but the raw string is what we
+    // send, so refuse those forms first.
+    http_endpoint(url).map_err(|_| refuse())?;
     let parsed = Url::parse(url).map_err(|_| refuse())?;
     // Check dot-segments on the raw string because `Url::parse` normalizes them before we send it as `client_id`.
     let raw_path = url.split_once("://").map_or("", |(_, rest)| {

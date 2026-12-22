@@ -2,3 +2,6 @@
 # (src/custody_tests.rs counts copies in freed memory and is only meaningful with both decay settings).
 [env]
 _RJEM_MALLOC_CONF = "dirty_decay_ms:-1,muzzy_decay_ms:-1"
+# The shadow-crypto gate (build.rs of both crates) also judges dev-dependencies when this workspace builds.
+# deny.toml `exclude-dev` still leaves them out of cargo-deny.
+BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV = "1"
