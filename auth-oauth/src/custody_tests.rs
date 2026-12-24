@@ -126,7 +126,12 @@ fn ignored_grant_subtrees_keep_the_existing_typed_decoder_depth_policy() {
             de.end()?;
             Ok(v)
         });
-        assert_eq!(Grant::decode(body.as_bytes()).is_some(), previous.is_ok());
+        let expected_ok = previous.is_ok()
+            && !busbar_plugin_sdk::json::exceeds_max_depth(
+                body.as_bytes(),
+                busbar_plugin_sdk::json::MAX_JSON_DEPTH,
+            );
+        assert_eq!(Grant::decode(body.as_bytes()).is_some(), expected_ok);
         if let Ok(previous) = previous {
             assert_eq!((previous.access.as_str(), previous.expires_at), ("a", 1));
         }
@@ -167,14 +172,16 @@ fn token_response_keeps_the_original_native_document_numeric_and_depth_acceptanc
                     "[".repeat(depth),
                     "]".repeat(depth)
                 );
-                let native_ok = !busbar_plugin_sdk::json::exceeds_max_depth(body.as_bytes(), 254)
-                    && {
-                        let mut de = serde_json::Deserializer::from_slice(body.as_bytes());
-                        de.disable_recursion_limit();
-                        <serde_json::Value as serde::Deserialize>::deserialize(&mut de)
-                            .and_then(|_| de.end())
-                            .is_ok()
-                    };
+                let native_ok = !busbar_plugin_sdk::json::exceeds_max_depth(
+                    body.as_bytes(),
+                    busbar_plugin_sdk::json::MAX_JSON_DEPTH,
+                ) && {
+                    let mut de = serde_json::Deserializer::from_slice(body.as_bytes());
+                    de.disable_recursion_limit();
+                    <serde_json::Value as serde::Deserialize>::deserialize(&mut de)
+                        .and_then(|_| de.end())
+                        .is_ok()
+                };
                 assert_eq!(
                     token::parse(body.as_bytes()).is_ok(),
                     native_ok,
