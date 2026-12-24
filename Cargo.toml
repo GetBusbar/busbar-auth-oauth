@@ -67,7 +67,7 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 # busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by the `.busbar-ref` green tag;
 # Cargo.lock holds the resolved commit.
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "f9690be5b74a2cf3c497ce27426d7748e328dd97", version = "=1.6.0-rc.2", features = ["json"] }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "54b89734ae2a859cd07dd750f272b87ff3aafd01", version = "=1.6.0-rc.2", features = ["json"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
